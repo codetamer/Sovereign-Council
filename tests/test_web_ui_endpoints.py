@@ -194,3 +194,128 @@ async def test_firewall_resolution_endpoint(temp_workspace, monkeypatch):
         updated_logs = storage.get_ipc_audit_logs(sid)
         approved_log = [l for l in updated_logs if l.id == log_id][0]
         assert approved_log.firewall_decision == "APPROVED"
+
+
+@pytest.mark.anyio
+async def test_coordinator_message_and_history_endpoints(temp_workspace, monkeypatch):
+    """Test POST /api/coordinator/message and GET /api/coordinator/history."""
+    test_workspaces = temp_workspace / "workspaces"
+    test_workspaces.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_workspaces)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Send message to coordinator
+        msg_payload = {
+            "message": "List available arena templates and recommend one for security verification.",
+            "active_session_id": None,
+        }
+        res = await client.post("/api/coordinator/message", json=msg_payload)
+        assert res.status_code == 200
+        data = res.json()
+        assert "response" in data
+        assert isinstance(data["tool_calls"], list)
+
+        # 2. Fetch history
+        res_hist = await client.get("/api/coordinator/history")
+        assert res_hist.status_code == 200
+        history = res_hist.json()
+        assert len(history) >= 2  # user + assistant turns
+        assert any(h["role"] == "user" and "List available arena" in h["content"] for h in history)
+        assert any(h["role"] == "assistant" for h in history)
+
+
+@pytest.mark.anyio
+async def test_hot_add_and_remove_endpoints(temp_workspace, monkeypatch):
+    """Test POST /api/sessions/{sid}/seats/hot-add and hot-remove."""
+    test_workspaces = temp_workspace / "workspaces"
+    test_workspaces.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_workspaces)
+
+    from orchestrator.main import get_council_manager
+    mgr = get_council_manager()
+    runtime = await mgr.create_council(
+        name="Hot Mutation Council",
+        objective="Verify live roster mutations",
+        seats=[
+            {"id": "seat_1", "display_name": "Initial Seat", "provider": "mock", "model_id": "claude-3-7-sonnet-latest", "role_brief": "Worker"}
+        ],
+        start_immediately=False,
+    )
+    sid = runtime.session_id
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Hot-add seat
+        add_payload = {
+            "display_name": "Hot Added Auditor",
+            "provider": "mock",
+            "model_id": "deepseek-reasoner",
+            "role_brief": "Adversarial audit lens",
+        }
+        res_add = await client.post(f"/api/sessions/{sid}/seats/hot-add", json=add_payload)
+        assert res_add.status_code == 200
+        added_data = res_add.json()
+        assert added_data["status"] == "ok"
+        new_seat_id = added_data["seat"]["seat_id"]
+        assert new_seat_id is not None
+
+        # Verify seat appears in seats list
+        res_seats = await client.get(f"/api/sessions/{sid}/seats")
+        assert res_seats.status_code == 200
+        seats = res_seats.json()
+        seat_ids = [s["id"] for s in seats]
+        assert new_seat_id in seat_ids
+
+        # 2. Hot-remove seat
+        res_rem = await client.post(f"/api/sessions/{sid}/seats/{new_seat_id}/hot-remove", json={"reason": "Audit completed"})
+        assert res_rem.status_code == 200
+        rem_data = res_rem.json()
+        assert rem_data["status"] == "ok"
+
+        # Verify soft removal reflected
+        seat_rec = await runtime.storage.get_seat(new_seat_id)
+        assert seat_rec.status == "REMOVED"
+
+
+@pytest.mark.anyio
+async def test_handoff_resolve_endpoint(temp_workspace, monkeypatch):
+    """Test POST /api/sessions/{sid}/handoff/resolve for accept and reopen."""
+    test_workspaces = temp_workspace / "workspaces"
+    test_workspaces.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_workspaces)
+
+    from orchestrator.main import get_council_manager
+    mgr = get_council_manager()
+    runtime = await mgr.create_council(
+        name="Handoff Test Council",
+        objective="Verify handoff resolution",
+        seats=[{"id": "seat_1", "display_name": "Synthesizer", "provider": "mock", "model_id": "claude-3-7-sonnet-latest", "role_brief": "Lead"}],
+        start_immediately=False,
+    )
+    sid = runtime.session_id
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # Reopen council with note
+        res_reopen = await client.post(f"/api/sessions/{sid}/handoff/resolve", json={"action": "reopen", "note": "Fix typo in report"})
+        assert res_reopen.status_code == 200
+        assert res_reopen.json()["session_status"] == "RUNNING"
+
+        # Accept & archive council
+        res_accept = await client.post(f"/api/sessions/{sid}/handoff/resolve", json={"action": "accept"})
+        assert res_accept.status_code == 200
+        assert res_accept.json()["session_status"] == "COMPLETED"
+
+        # Verify DB status
+        sess_rec = await runtime.storage.get_session(sid)
+        assert sess_rec.status == "COMPLETED"
+
+
+def test_coordinator_websocket_endpoint():
+    """Verify /ws/coordinator connection and bidirectional messaging."""
+    from fastapi.testclient import TestClient
+    client = TestClient(app)
+    with client.websocket_connect("/ws/coordinator") as websocket:
+        init_data = websocket.receive_json()
+        assert init_data["type"] == "CONNECTED_COORDINATOR"
+        websocket.send_json({"action": "ping"})
+        pong = websocket.receive_json()
+        assert pong["type"] == "pong"

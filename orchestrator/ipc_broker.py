@@ -36,7 +36,7 @@ import hashlib
 import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union, Set
 
 import httpx
 
@@ -170,15 +170,23 @@ class ExecutionRiskFirewall:
 
         return FirewallDecision.ALLOWED, "Action allowed by default."
 
-    async def register_pending(self, request_id: str, request_data: Dict[str, Any], timeout_sec: float = 60.0) -> Tuple[bool, str]:
+    async def register_pending(
+        self,
+        request_id: str,
+        request_data: Dict[str, Any],
+        seat_id: Optional[str] = None,
+        timeout_sec: float = 60.0
+    ) -> Tuple[bool, str]:
         """
         Register an action that requires Observer approval and wait for resolution.
         """
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
 
+        effective_seat = seat_id or request_data.get("seat_id", "")
         self.pending_actions[request_id] = {
             "request_id": request_id,
+            "seat_id": effective_seat,
             "data": request_data,
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "timeout_sec": timeout_sec
@@ -192,6 +200,16 @@ class ExecutionRiskFirewall:
             self.pending_actions.pop(request_id, None)
             self.pending_futures.pop(request_id, None)
             return False, f"Approval request timed out after {timeout_sec}s."
+
+    def cancel_pending_for_seat(self, seat_id: str, reason: str = "Seat removed / socket unregistered") -> int:
+        """Cancel and reject any pending observer actions associated with a seat."""
+        cancelled = 0
+        for req_id, action_info in list(self.pending_actions.items()):
+            act_seat = action_info.get("seat_id") or action_info.get("data", {}).get("seat_id")
+            if act_seat == seat_id:
+                self.reject_action(req_id, reason=reason)
+                cancelled += 1
+        return cancelled
 
     def approve_action(self, request_id: str, note: str = "") -> bool:
         """Observer approves a pending action."""
@@ -967,9 +985,18 @@ class IPCBroker:
         self.market_handler = MarketHandler()
         self.preview_handler = PreviewHandler()
 
+        self._lock: Optional[asyncio.Lock] = None
         self._socket_servers: Dict[str, asyncio.Server] = {}
+        self._seat_tasks: Dict[str, Set[asyncio.Task]] = {}
+        self._seat_writers: Dict[str, Set[asyncio.StreamWriter]] = {}
         self._audit_subscribers: List[Callable[[Dict[str, Any]], None]] = []
         self._init_db()
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
 
     def _init_db(self):
         """Ensure SQLite WAL ipc_audit_log table exists."""
@@ -1045,22 +1072,120 @@ class IPCBroker:
 
     async def start_seat_socket(self, seat_id: str) -> str:
         """Start a dedicated Unix domain socket server for a given seat."""
-        self.run_dir.mkdir(parents=True, exist_ok=True)
-        sock_path = self.run_dir / f"seat_{seat_id}.sock"
+        return await self.register_seat_socket(self.session_id, seat_id)
 
-        if sock_path.exists():
+    async def register_seat_socket(
+        self,
+        session_id: Optional[str] = None,
+        seat_id: Optional[str] = None
+    ) -> str:
+        """
+        Creates and registers a live Unix domain socket (`seat_<seat_id>.sock`)
+        for a hot-added seat dynamically while the broker server is already running,
+        returning the socket path.
+        """
+        if seat_id is None and session_id is not None:
+            target_seat_id = session_id
+        elif seat_id is not None:
+            target_seat_id = seat_id
+        else:
+            raise ValueError("seat_id must be provided")
+
+        async with self.lock:
+            # If socket for this seat is already registered, safely unregister it first
+            if target_seat_id in self._socket_servers:
+                await self._unregister_seat_socket_locked(target_seat_id)
+
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            sock_path = self.run_dir / f"seat_{target_seat_id}.sock"
+
+            if sock_path.exists():
+                try:
+                    sock_path.unlink()
+                except Exception:
+                    pass
+
+            server = await asyncio.start_unix_server(
+                lambda r, w: self._handle_client(r, w, target_seat_id),
+                path=str(sock_path)
+            )
+            self._socket_servers[target_seat_id] = server
+            logger.info(f"IPC Broker registered dynamic socket for {target_seat_id} at {sock_path}")
+            return str(sock_path)
+
+    async def unregister_seat_socket(
+        self,
+        session_id: Optional[str] = None,
+        seat_id: Optional[str] = None
+    ) -> bool:
+        """
+        Safely closes and unlinks the Unix domain socket for a removed seat,
+        cancelling any pending requests from that socket and preventing subsequent connections.
+        """
+        if seat_id is None and session_id is not None:
+            target_seat_id = session_id
+        elif seat_id is not None:
+            target_seat_id = seat_id
+        else:
+            raise ValueError("seat_id must be provided")
+
+        async with self.lock:
+            return await self._unregister_seat_socket_locked(target_seat_id)
+
+    async def _unregister_seat_socket_locked(self, seat_id: str) -> bool:
+        """Internal lock-guarded unregistration logic."""
+        server = self._socket_servers.pop(seat_id, None)
+        had_server = server is not None
+
+        # 1. Stop server from accepting new connections
+        if server is not None:
+            server.close()
+
+        # 2. Cancel pending firewall approval requests for this seat
+        cancelled = self.firewall.cancel_pending_for_seat(seat_id)
+        if cancelled > 0:
+            # Brief yield to let _handle_client write the rejection response to the client
+            await asyncio.sleep(0.02)
+
+        # 3. Close open client streams
+        writers = list(self._seat_writers.pop(seat_id, set()))
+        for w in writers:
             try:
-                sock_path.unlink()
+                w.close()
+                if hasattr(w, "transport") and w.transport and not w.transport.is_closing():
+                    w.transport.abort()
             except Exception:
                 pass
 
-        server = await asyncio.start_unix_server(
-            lambda r, w: self._handle_client(r, w, seat_id),
-            path=str(sock_path)
-        )
-        self._socket_servers[seat_id] = server
-        logger.info(f"IPC Broker listening for {seat_id} on {sock_path}")
-        return str(sock_path)
+        # 4. Cancel active in-flight client tasks
+        tasks = list(self._seat_tasks.pop(seat_id, set()))
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        # 5. Wait for server socket to be completely closed
+        if server is not None:
+            try:
+                await server.wait_closed()
+            except Exception as e:
+                logger.warning(f"Error waiting for server closed on {seat_id}: {e}")
+
+        # 6. Safely unlink socket file
+        sock_path = self.run_dir / f"seat_{seat_id}.sock"
+        if not sock_path.exists() and (self.run_dir / seat_id).exists():
+            sock_path = self.run_dir / seat_id
+
+        had_file = sock_path.exists()
+        if had_file:
+            try:
+                sock_path.unlink()
+            except Exception as e:
+                logger.warning(f"Error unlinking socket {sock_path}: {e}")
+
+        logger.info(f"Unregistered seat socket for {seat_id} (had_server={had_server}, had_file={had_file})")
+        return had_server or had_file
 
     async def start_general_socket(self, sock_name: str = "council.sock") -> str:
         """Start a general Unix socket for backward compatibility or shared use."""
@@ -1077,108 +1202,136 @@ class IPCBroker:
             lambda r, w: self._handle_client(r, w, None),
             path=str(sock_path)
         )
-        self._socket_servers[sock_name] = server
+        async with self.lock:
+            self._socket_servers[sock_name] = server
         return str(sock_path)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, socket_seat_id: Optional[str]):
         """Handle incoming line-delimited JSON-RPC requests from the sandbox."""
-        while True:
-            line = await reader.readline()
-            if not line:
-                break
+        current_task = asyncio.current_task()
+        if socket_seat_id:
+            if socket_seat_id not in self._seat_tasks:
+                self._seat_tasks[socket_seat_id] = set()
+            if current_task:
+                self._seat_tasks[socket_seat_id].add(current_task)
+            if socket_seat_id not in self._seat_writers:
+                self._seat_writers[socket_seat_id] = set()
+            self._seat_writers[socket_seat_id].add(writer)
 
-            t_start = time.time()
-            try:
-                req = json.loads(line.decode("utf-8").strip())
-            except Exception as e:
-                resp = {"status": "error", "error": f"Invalid JSON payload: {e}"}
-                writer.write((json.dumps(resp) + "\n").encode("utf-8"))
-                await writer.drain()
-                continue
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
 
-            req_id = req.get("id", str(uuid.uuid4()))
-            module = req.get("module", "")
-            action = req.get("action", "")
-            args = req.get("args", {})
-            claimed_seat = req.get("seat_id", "unknown_seat")
-
-            # Security validation: Enforce seat identity
-            effective_seat = socket_seat_id or claimed_seat
-            if socket_seat_id and claimed_seat and claimed_seat != socket_seat_id:
-                resp = {
-                    "id": req_id,
-                    "status": "error",
-                    "error": f"Seat spoofing blocked: socket bound to {socket_seat_id}, but request claimed {claimed_seat}.",
-                    "firewall_decision": FirewallDecision.BLOCKED.value
-                }
-                writer.write((json.dumps(resp) + "\n").encode("utf-8"))
-                await writer.drain()
-                self.log_audit(socket_seat_id, module, action, args, FirewallDecision.BLOCKED, 0)
-                continue
-
-            # Evaluate against Execution Risk Firewall
-            decision, reason = self.firewall.evaluate(effective_seat, module, action, args)
-
-            if decision == FirewallDecision.BLOCKED:
-                resp = {
-                    "id": req_id,
-                    "status": "error",
-                    "error": f"Blocked by Execution Risk Firewall: {reason}",
-                    "firewall_decision": decision.value
-                }
-                latency = int((time.time() - t_start) * 1000)
-                self.log_audit(effective_seat, module, action, args, decision, latency)
-                writer.write((json.dumps(resp) + "\n").encode("utf-8"))
-                await writer.drain()
-                continue
-
-            if decision == FirewallDecision.PENDING_OBSERVER:
-                # Wait for Observer approval
-                approved, obs_reason = await self.firewall.register_pending(req_id, req, timeout_sec=60.0)
-                if not approved:
-                    resp = {
-                        "id": req_id,
-                        "status": "error",
-                        "error": f"Action rejected: {obs_reason}",
-                        "firewall_decision": FirewallDecision.REJECTED.value
-                    }
-                    latency = int((time.time() - t_start) * 1000)
-                    self.log_audit(effective_seat, module, action, args, FirewallDecision.REJECTED, latency)
+                t_start = time.time()
+                try:
+                    req = json.loads(line.decode("utf-8").strip())
+                except Exception as e:
+                    resp = {"status": "error", "error": f"Invalid JSON payload: {e}"}
                     writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                     await writer.drain()
                     continue
-                else:
-                    decision = FirewallDecision.APPROVED
 
-            # Execute handler
+                req_id = req.get("id", str(uuid.uuid4()))
+                module = req.get("module", "")
+                action = req.get("action", "")
+                args = req.get("args", {})
+                claimed_seat = req.get("seat_id", "unknown_seat")
+
+                # Security validation: Enforce seat identity
+                effective_seat = socket_seat_id or claimed_seat
+                if socket_seat_id and claimed_seat and claimed_seat != socket_seat_id:
+                    resp = {
+                        "id": req_id,
+                        "status": "error",
+                        "error": f"Seat spoofing blocked: socket bound to {socket_seat_id}, but request claimed {claimed_seat}.",
+                        "firewall_decision": FirewallDecision.BLOCKED.value
+                    }
+                    writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    await writer.drain()
+                    self.log_audit(socket_seat_id, module, action, args, FirewallDecision.BLOCKED, 0)
+                    continue
+
+                # Evaluate against Execution Risk Firewall
+                decision, reason = self.firewall.evaluate(effective_seat, module, action, args)
+
+                if decision == FirewallDecision.BLOCKED:
+                    resp = {
+                        "id": req_id,
+                        "status": "error",
+                        "error": f"Blocked by Execution Risk Firewall: {reason}",
+                        "firewall_decision": decision.value
+                    }
+                    latency = int((time.time() - t_start) * 1000)
+                    self.log_audit(effective_seat, module, action, args, decision, latency)
+                    writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    await writer.drain()
+                    continue
+
+                if decision == FirewallDecision.PENDING_OBSERVER:
+                    # Wait for Observer approval
+                    approved, obs_reason = await self.firewall.register_pending(
+                        req_id, req, seat_id=effective_seat, timeout_sec=60.0
+                    )
+                    if not approved:
+                        resp = {
+                            "id": req_id,
+                            "status": "error",
+                            "error": f"Action rejected: {obs_reason}",
+                            "firewall_decision": FirewallDecision.REJECTED.value
+                        }
+                        latency = int((time.time() - t_start) * 1000)
+                        self.log_audit(effective_seat, module, action, args, FirewallDecision.REJECTED, latency)
+                        writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        continue
+                    else:
+                        decision = FirewallDecision.APPROVED
+
+                # Execute handler
+                try:
+                    result = await self._route_request(module, action, args, effective_seat)
+                    latency = int((time.time() - t_start) * 1000)
+                    self.log_audit(effective_seat, module, action, args, decision, latency)
+                    resp = {
+                        "id": req_id,
+                        "status": "success",
+                        "result": result,
+                        "firewall_decision": decision.value,
+                        "error": None
+                    }
+                except Exception as e:
+                    latency = int((time.time() - t_start) * 1000)
+                    logger.error(f"Error processing bridge request {module}.{action}: {e}")
+                    self.log_audit(effective_seat, module, action, args, FirewallDecision.BLOCKED, latency)
+                    resp = {
+                        "id": req_id,
+                        "status": "error",
+                        "result": None,
+                        "error": str(e),
+                        "firewall_decision": decision.value
+                    }
+
+                writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+                await writer.drain()
+
+        except asyncio.CancelledError:
+            logger.info(f"IPC client handler cancelled for seat {socket_seat_id}")
+            raise
+        except Exception as e:
+            logger.warning(f"Error in IPC client handler for seat {socket_seat_id}: {e}")
+        finally:
+            if socket_seat_id:
+                if socket_seat_id in self._seat_tasks and current_task:
+                    self._seat_tasks[socket_seat_id].discard(current_task)
+                if socket_seat_id in self._seat_writers:
+                    self._seat_writers[socket_seat_id].discard(writer)
             try:
-                result = await self._route_request(module, action, args, effective_seat)
-                latency = int((time.time() - t_start) * 1000)
-                self.log_audit(effective_seat, module, action, args, decision, latency)
-                resp = {
-                    "id": req_id,
-                    "status": "success",
-                    "result": result,
-                    "firewall_decision": decision.value,
-                    "error": None
-                }
-            except Exception as e:
-                latency = int((time.time() - t_start) * 1000)
-                logger.error(f"Error processing bridge request {module}.{action}: {e}")
-                self.log_audit(effective_seat, module, action, args, FirewallDecision.BLOCKED, latency)
-                resp = {
-                    "id": req_id,
-                    "status": "error",
-                    "result": None,
-                    "error": str(e),
-                    "firewall_decision": decision.value
-                }
-
-            writer.write((json.dumps(resp) + "\n").encode("utf-8"))
-            await writer.drain()
-
-        writer.close()
-        await writer.wait_closed()
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
 
     async def _route_request(self, module: str, action: str, args: Dict[str, Any], seat_id: str) -> Any:
         """Route verified request to the corresponding bridge handler."""
@@ -1288,21 +1441,21 @@ class IPCBroker:
 
     async def close(self):
         """Clean shutdown of all socket servers, preview processes, and browsers."""
-        for name, server in list(self._socket_servers.items()):
-            server.close()
-            await server.wait_closed()
-        self._socket_servers.clear()
+        async with self.lock:
+            for seat_id in list(self._socket_servers.keys()):
+                await self._unregister_seat_socket_locked(seat_id)
+            self._socket_servers.clear()
 
-        await self.preview_handler.stop()
-        await self.browser_handler.close()
+            await self.preview_handler.stop()
+            await self.browser_handler.close()
 
-        # Unlink socket files
-        if self.run_dir.exists():
-            for p in self.run_dir.glob("*.sock"):
-                try:
-                    p.unlink()
-                except Exception:
-                    pass
+            # Unlink socket files
+            if self.run_dir.exists():
+                for p in self.run_dir.glob("*.sock"):
+                    try:
+                        p.unlink()
+                    except Exception:
+                        pass
 
 
 __all__ = [

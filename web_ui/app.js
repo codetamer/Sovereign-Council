@@ -28,11 +28,22 @@
     wsReconnectTimer: null,
     replaySeq: 0,
     replayInterval: null,
+    coordinatorWs: null,
+    coordinatorWsReconnectTimer: null,
+    unreadCoordinatorCount: 0,
+    activeHandoff: null,
   };
 
   // DOM Elements Cache
   const el = {
     sessionSelect: document.getElementById("session-select"),
+    btnCouncilSwitcher: document.getElementById("btn-council-switcher"),
+    currentCouncilLabel: document.getElementById("current-council-label"),
+    councilSwitcherMenu: document.getElementById("council-switcher-menu"),
+    switcherActiveList: document.getElementById("switcher-active-list"),
+    switcherReviewList: document.getElementById("switcher-review-list"),
+    switcherPausedList: document.getElementById("switcher-paused-list"),
+    switcherArchivedList: document.getElementById("switcher-archived-list"),
     btnNewSession: document.getElementById("btn-new-session"),
     btnArenasModal: document.getElementById("btn-arenas-modal"),
     btnResume: document.getElementById("btn-resume"),
@@ -47,6 +58,34 @@
     spendBarFill: document.getElementById("spend-bar-fill"),
     firewallPill: document.getElementById("firewall-pill"),
     fwPendingCount: document.getElementById("fw-pending-count"),
+    btnCoordinatorToggle: document.getElementById("btn-coordinator-toggle"),
+    coordBadge: document.getElementById("coord-badge"),
+    coordinatorDrawer: document.getElementById("coordinator-drawer"),
+    coordinatorDrawerOverlay: document.getElementById("coordinator-drawer-overlay"),
+    btnCloseCoordinator: document.getElementById("btn-close-coordinator"),
+    btnCoordHistoryRefresh: document.getElementById("btn-coord-history-refresh"),
+    coordSessionFocus: document.getElementById("coord-session-focus"),
+    coordinatorChatStream: document.getElementById("coordinator-chat-stream"),
+    coordinatorPetitionsContainer: document.getElementById("coordinator-petitions-container"),
+    coordinatorInput: document.getElementById("coordinator-input"),
+    btnSendCoordinator: document.getElementById("btn-send-coordinator"),
+    closingBanner: document.getElementById("closing-banner"),
+    closingBannerIcon: document.getElementById("closing-banner-icon"),
+    closingBannerTitle: document.getElementById("closing-banner-title"),
+    closingBannerDesc: document.getElementById("closing-banner-desc"),
+    btnBannerViewHandoff: document.getElementById("btn-banner-view-handoff"),
+    btnBannerAccept: document.getElementById("btn-banner-accept"),
+    btnBannerReopen: document.getElementById("btn-banner-reopen"),
+    btnHotAddSeatTrigger: document.getElementById("btn-hot-add-seat-trigger"),
+    hotAddSeatModal: document.getElementById("hot-add-seat-modal"),
+    hotAddName: document.getElementById("hot-add-name"),
+    hotAddProvider: document.getElementById("hot-add-provider"),
+    hotAddModel: document.getElementById("hot-add-model"),
+    hotAddBrief: document.getElementById("hot-add-brief"),
+    btnConfirmHotAddSeat: document.getElementById("btn-confirm-hot-add-seat"),
+    reopenCouncilModal: document.getElementById("reopen-council-modal"),
+    reopenNoteInput: document.getElementById("reopen-note-input"),
+    btnConfirmReopen: document.getElementById("btn-confirm-reopen"),
     seatsList: document.getElementById("seats-list"),
     rosterSeatCount: document.getElementById("roster-seat-count"),
     currentWaveNumber: document.getElementById("current-wave-number"),
@@ -163,6 +202,8 @@
     setupEventListeners();
     await loadArenas();
     await loadSessions();
+    initCoordinatorWebSocket();
+    loadCoordinatorHistory();
 
     // Check if URL has ?session=...
     const urlParams = new URLSearchParams(window.location.search);
@@ -191,6 +232,7 @@
       const sessions = await api("/api/sessions");
       state.sessions = sessions;
       renderSessionPicker();
+      renderCouncilSwitcher();
     } catch (e) {
       console.error("Failed to load sessions:", e);
     }
@@ -203,6 +245,82 @@
       renderArenasModal();
     } catch (e) {
       console.error("Failed to load arenas:", e);
+    }
+  }
+
+  function renderCouncilSwitcher() {
+    if (!el.btnCouncilSwitcher) return;
+    const current = state.sessions.find((s) => s.id === state.currentSessionId);
+    if (current) {
+      el.currentCouncilLabel.textContent = current.title || current.id;
+      const dot = el.btnCouncilSwitcher.querySelector(".switcher-dot");
+      if (dot) {
+        const isRev = current.status === "AWAITING_REVIEW" || current.status === "CLOSING_WINDOW";
+        dot.className = "switcher-dot status-dot " + (current.status === "RUNNING" ? "running" : (isRev ? "review" : "paused"));
+      }
+    } else {
+      el.currentCouncilLabel.textContent = "Select Council";
+    }
+
+    const active = state.sessions.filter((s) => s.status === "RUNNING");
+    const review = state.sessions.filter((s) => s.status === "AWAITING_REVIEW" || s.status === "CLOSING_WINDOW");
+    const paused = state.sessions.filter((s) => s.status === "PAUSED" || s.status === "QUIET_PARKED" || s.status === "BUDGET_PAUSED");
+    const archived = state.sessions.filter((s) => s.status === "COMPLETED" || s.status === "TERMINATED");
+
+    function renderGroup(container, list, badgeClass, defaultBadge) {
+      if (!container) return;
+      container.innerHTML = "";
+      if (list.length === 0) {
+        container.innerHTML = '<div class="switcher-item dim" style="cursor: default;">(None)</div>';
+        return;
+      }
+      list.forEach((s) => {
+        const item = document.createElement("div");
+        item.className = "switcher-item" + (s.id === state.currentSessionId ? " selected" : "");
+        item.innerHTML = `
+          <div class="switcher-item-main">
+            <span class="switcher-item-title">${escapeHtml(s.title || s.id)}</span>
+            <span class="switcher-item-meta">${escapeHtml(s.id.slice(0, 16))} &bull; ${s.seat_count || 0} seats &bull; $${Number(s.total_cost_usd || 0).toFixed(2)}</span>
+          </div>
+          <span class="switcher-item-badge ${badgeClass}">${escapeHtml(s.status || defaultBadge)}</span>
+        `;
+        item.addEventListener("click", () => {
+          if (el.councilSwitcherMenu) el.councilSwitcherMenu.style.display = "none";
+          selectSession(s.id);
+        });
+        container.appendChild(item);
+      });
+    }
+
+    renderGroup(el.switcherActiveList, active, "badge-active", "RUNNING");
+    renderGroup(el.switcherReviewList, review, "badge-review", "REVIEW");
+    renderGroup(el.switcherPausedList, paused, "badge-paused", "PAUSED");
+    renderGroup(el.switcherArchivedList, archived, "badge-completed", "ARCHIVED");
+  }
+
+  function updateClosingBanner() {
+    if (!el.closingBanner) return;
+    const s = state.currentSession;
+    if (!s) {
+      el.closingBanner.style.display = "none";
+      return;
+    }
+
+    if (s.status === "CLOSING_WINDOW") {
+      el.closingBanner.style.display = "flex";
+      el.closingBanner.className = "closing-window-banner";
+      if (el.closingBannerIcon) el.closingBannerIcon.textContent = "⏳";
+      if (el.closingBannerTitle) el.closingBannerTitle.textContent = "1-Tick Closing Window Active";
+      const initiator = s.closing_initiator_seat_id ? `Seat '${s.closing_initiator_seat_id}'` : "A council seat";
+      if (el.closingBannerDesc) el.closingBannerDesc.textContent = `${initiator} signaled OBJECTIVE_COMPLETE. Other seats may object or pass turn.`;
+    } else if (s.status === "AWAITING_REVIEW") {
+      el.closingBanner.style.display = "flex";
+      el.closingBanner.className = "closing-window-banner awaiting-review";
+      if (el.closingBannerIcon) el.closingBannerIcon.textContent = "🏁";
+      if (el.closingBannerTitle) el.closingBannerTitle.textContent = "Council Awaiting Review — Epistemic Consensus Reached";
+      if (el.closingBannerDesc) el.closingBannerDesc.textContent = "Autonomous loop paused. Executive Handoff Card prepared for review.";
+    } else {
+      el.closingBanner.style.display = "none";
     }
   }
 
@@ -233,12 +351,17 @@
     window.history.replaceState({}, "", url);
 
     renderSessionPicker();
+    renderCouncilSwitcher();
 
     // Fetch full session details
     try {
       const session = await api(`/api/sessions/${sessionId}`);
       state.currentSession = session;
       updateHeaderTelemetry();
+      updateClosingBanner();
+      if (el.coordSessionFocus) {
+        el.coordSessionFocus.textContent = `Focus: ${sessionId} (${session.title || ""})`;
+      }
       await loadSeats();
       await loadEvents();
       await loadPendingFirewall();
@@ -327,6 +450,19 @@
         if (state.currentSession) {
           state.currentSession.status = msg.status;
           updateHeaderTelemetry();
+          updateClosingBanner();
+          renderCouncilSwitcher();
+        }
+        break;
+
+      case "CLOSING_WINDOW":
+      case "AWAITING_REVIEW":
+        if (state.currentSession) {
+          state.currentSession.status = msg.status || msg.type;
+          state.currentSession.closing_initiator_seat_id = msg.initiator_seat_id;
+          updateHeaderTelemetry();
+          updateClosingBanner();
+          renderCouncilSwitcher();
         }
         break;
 
@@ -369,8 +505,12 @@
 
     // Status Pill
     el.sessionStatusText.textContent = s.status;
+    const isReview = s.status === "AWAITING_REVIEW" || s.status === "CLOSING_WINDOW";
     el.sessionStatusPill.querySelector(".status-dot").className =
-      "status-dot " + (s.status === "RUNNING" ? "running" : "paused");
+      "status-dot " + (s.status === "RUNNING" ? "running" : (isReview ? "review" : "paused"));
+
+    updateClosingBanner();
+    renderCouncilSwitcher();
 
     // Spend Meter
     const spend = Number(s.total_cost_usd || 0);
@@ -461,13 +601,15 @@
           <span>${seat.provider || "api"}</span>
         </div>
         <div class="seat-card-actions">
-          <button class="btn btn-xs btn-outline btn-open-mind" data-seat-id="${seat.id}">Mind Drawer</button>
+          <button class="btn btn-xs btn-outline btn-open-mind" data-seat-id="${seat.id}">Mind</button>
           <button class="btn btn-xs btn-primary btn-open-dm" data-seat-id="${seat.id}">Direct DM</button>
+          <button class="btn btn-xs btn-ghost btn-retire-seat" data-seat-id="${seat.id}" title="Hot-remove seat" style="color:var(--accent-rose);">✕</button>
         </div>
       `;
 
       card.querySelector(".btn-open-mind").addEventListener("click", () => openMindDrawer(seat.id, "thoughts"));
       card.querySelector(".btn-open-dm").addEventListener("click", () => openMindDrawer(seat.id, "dm"));
+      card.querySelector(".btn-retire-seat")?.addEventListener("click", () => hotRemoveSeat(seat.id));
 
       el.seatsList.appendChild(card);
     });
@@ -1226,6 +1368,409 @@
   }
 
   // =========================================================================
+  // Coordinator Command Drawer & WebSocket Lifecycle
+  // =========================================================================
+
+  function openCoordinatorDrawer() {
+    if (!el.coordinatorDrawer) return;
+    el.coordinatorDrawer.classList.add("open");
+    if (el.coordinatorDrawerOverlay) el.coordinatorDrawerOverlay.classList.add("open");
+    state.unreadCoordinatorCount = 0;
+    if (el.coordBadge) {
+      el.coordBadge.style.display = "none";
+      el.coordBadge.textContent = "0";
+    }
+    if (el.coordSessionFocus) {
+      el.coordSessionFocus.textContent = state.currentSessionId
+        ? `Focus: ${state.currentSessionId} (${state.currentSession?.title || ""})`
+        : "Global Control Plane";
+    }
+    if (el.coordinatorInput) el.coordinatorInput.focus();
+  }
+
+  function closeCoordinatorDrawer() {
+    if (!el.coordinatorDrawer) return;
+    el.coordinatorDrawer.classList.remove("open");
+    if (el.coordinatorDrawerOverlay) el.coordinatorDrawerOverlay.classList.remove("open");
+  }
+
+  async function loadCoordinatorHistory() {
+    try {
+      const history = await api("/api/coordinator/history");
+      if (Array.isArray(history) && el.coordinatorChatStream) {
+        const welcome = el.coordinatorChatStream.querySelector(".coord-welcome-card");
+        el.coordinatorChatStream.innerHTML = "";
+        if (welcome) el.coordinatorChatStream.appendChild(welcome);
+
+        history.forEach((msg) => {
+          renderCoordMessage(msg.role, msg.content, msg.tool_calls || [], msg.created_at);
+        });
+        el.coordinatorChatStream.scrollTop = el.coordinatorChatStream.scrollHeight;
+      }
+    } catch (e) {
+      console.warn("Coordinator history error:", e);
+    }
+  }
+
+  function renderCoordMessage(role, content, toolCalls = [], timestamp) {
+    if (!el.coordinatorChatStream) return;
+    const msgDiv = document.createElement("div");
+    msgDiv.className = `coord-msg ${role === "user" ? "user" : "coordinator"}`;
+
+    const timeStr = timestamp ? formatTime(timestamp) : new Date().toLocaleTimeString();
+    let toolsHtml = "";
+    if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+      toolsHtml = toolCalls.map((t) => `
+        <div class="coord-tool-call">
+          <strong>⚡ Tool:</strong> ${escapeHtml(t.name || t.tool || "")}
+          <pre style="margin-top:2px; font-size:9px; overflow-x:auto;">${escapeHtml(JSON.stringify(t.arguments || t.args || {}, null, 2))}</pre>
+        </div>
+      `).join("");
+    }
+
+    msgDiv.innerHTML = `
+      <div class="coord-msg-bubble">
+        ${escapeHtml(content)}
+        ${toolsHtml}
+      </div>
+      <span class="coord-msg-time">${timeStr}</span>
+    `;
+
+    el.coordinatorChatStream.appendChild(msgDiv);
+    el.coordinatorChatStream.scrollTop = el.coordinatorChatStream.scrollHeight;
+  }
+
+  async function sendCoordinatorMessage() {
+    if (!el.coordinatorInput) return;
+    const text = el.coordinatorInput.value.trim();
+    if (!text) return;
+
+    el.coordinatorInput.value = "";
+    renderCoordMessage("user", text, [], new Date().toISOString());
+
+    try {
+      const payload = {
+        message: text,
+        active_session_id: state.currentSessionId || null,
+      };
+      const res = await api("/api/coordinator/message", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+
+      renderCoordMessage("coordinator", res.response || res.content || "", res.tool_calls || [], new Date().toISOString());
+
+      if (res.launch_card) {
+        renderLaunchCard(res.launch_card);
+      }
+      if (res.handoff_card) {
+        renderHandoffCard(res.handoff_card);
+      }
+
+      await loadSessions();
+      if (state.currentSessionId) {
+        await selectSession(state.currentSessionId);
+      }
+    } catch (e) {
+      renderCoordMessage("coordinator", `[Error] ${e.message}`, [], new Date().toISOString());
+    }
+  }
+
+  function renderLaunchCard(cardData) {
+    if (!el.coordinatorChatStream) return;
+    const card = document.createElement("div");
+    card.className = "launch-card";
+
+    const seats = cardData.seats || [];
+    const seatsHtml = seats.map((s) => `
+      <div class="launch-seat-row">
+        <span><strong>${escapeHtml(s.display_name || s.id)}</strong> (${escapeHtml(s.provider || "api")})</span>
+        <span class="launch-seat-badge">${escapeHtml(s.model_id || "")}</span>
+      </div>
+    `).join("");
+
+    card.innerHTML = `
+      <div class="launch-card-header">
+        <span class="launch-card-title">🚀 PROPOSED COUNCIL: ${escapeHtml(cardData.title || cardData.name || "New Council")}</span>
+        <span class="badge badge-blue">$${Number(cardData.budget_limit_usd || cardData.budget_usd || 10).toFixed(2)}</span>
+      </div>
+      <p style="font-size:11px; color:#cbd5e1;">${escapeHtml(cardData.objective || "")}</p>
+      <div class="launch-seats-grid">
+        <div style="font-size:10px; font-weight:700; color:#94a3b8;">PROPOSED SEAT ROSTER (${seats.length}):</div>
+        ${seatsHtml}
+      </div>
+      <button class="launch-action-btn">
+        <span>Launch Council Now</span>
+        <span>⚡</span>
+      </button>
+    `;
+
+    card.querySelector(".launch-action-btn").addEventListener("click", async () => {
+      try {
+        const payload = {
+          title: cardData.title || cardData.name,
+          objective: cardData.objective,
+          budget_limit_usd: cardData.budget_limit_usd || cardData.budget_usd || 10.0,
+          seats: seats.map((s, idx) => ({
+            id: s.id || `seat_${idx + 1}`,
+            display_name: s.display_name || `Seat ${idx + 1}`,
+            provider: s.provider || "anthropic",
+            model_id: s.model_id || "claude-3-7-sonnet-latest",
+            role_brief: s.role_brief || "Autonomous Specialist",
+          })),
+        };
+        const res = await api("/api/sessions", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        await loadSessions();
+        if (res.session_id) {
+          await selectSession(res.session_id);
+          renderMutationBadge({
+            type: "add",
+            text: `Launched Council '${payload.title}' (${res.session_id})`,
+          });
+        }
+      } catch (e) {
+        alert(`Failed to launch council: ${e.message}`);
+      }
+    });
+
+    el.coordinatorChatStream.appendChild(card);
+    el.coordinatorChatStream.scrollTop = el.coordinatorChatStream.scrollHeight;
+  }
+
+  function renderMutationBadge(badgeData) {
+    if (!el.coordinatorChatStream) return;
+    const badge = document.createElement("div");
+    const bType = badgeData.type || "control";
+    badge.className = `mutation-badge-item ${bType}`;
+    const icon = bType === "add" ? "➕" : (bType === "remove" ? "➖" : "⚙️");
+    badge.innerHTML = `<span>${icon}</span> <span>${escapeHtml(badgeData.text || badgeData.message || JSON.stringify(badgeData))}</span>`;
+    el.coordinatorChatStream.appendChild(badge);
+    el.coordinatorChatStream.scrollTop = el.coordinatorChatStream.scrollHeight;
+  }
+
+  function renderAssistancePetition(petition) {
+    if (!el.coordinatorPetitionsContainer) return;
+    const pCard = document.createElement("div");
+    pCard.className = "petition-banner-card";
+    pCard.innerHTML = `
+      <div class="petition-title">
+        <span>⚠️</span>
+        <span>ASSISTANCE PETITION: Seat '${escapeHtml(petition.seat_id || "")}'</span>
+      </div>
+      <div class="petition-summary">${escapeHtml(petition.summary || petition.text || "")}</div>
+      <div class="petition-actions">
+        <button class="btn btn-xs btn-outline btn-petition-dm">Direct DM</button>
+        <button class="btn btn-xs btn-ghost btn-petition-dismiss">Dismiss</button>
+      </div>
+    `;
+
+    pCard.querySelector(".btn-petition-dm").addEventListener("click", () => {
+      openMindDrawer(petition.seat_id, "dm");
+    });
+    pCard.querySelector(".btn-petition-dismiss").addEventListener("click", () => {
+      pCard.remove();
+    });
+
+    el.coordinatorPetitionsContainer.appendChild(pCard);
+    state.unreadCoordinatorCount++;
+    if (el.coordBadge) {
+      el.coordBadge.textContent = state.unreadCoordinatorCount;
+      el.coordBadge.style.display = "inline-block";
+    }
+  }
+
+  function renderHandoffCard(handoff) {
+    if (!el.coordinatorChatStream) return;
+    state.activeHandoff = handoff;
+    const card = document.createElement("div");
+    card.className = "handoff-card";
+
+    const deliverables = handoff.deliverables || [];
+    const delHtml = deliverables.length > 0
+      ? deliverables.map((d) => `<div class="deliverable-link" data-path="${escapeHtml(d)}">📄 ${escapeHtml(d)}</div>`).join("")
+      : '<span class="dim" style="font-size:10px;">No specific deliverables cataloged.</span>';
+
+    const dissHtml = handoff.minority_notes || handoff.dissenting_notes
+      ? `<div style="font-size:11px; color:#fca5a5; background:rgba(239,68,68,0.1); padding:6px; border-radius:4px;"><strong>Minority / Dissent:</strong> ${escapeHtml(handoff.minority_notes || handoff.dissenting_notes)}</div>`
+      : "";
+
+    card.innerHTML = `
+      <div class="handoff-card-header">
+        <span class="handoff-title">🏁 EXECUTIVE HANDOFF CARD</span>
+        <span class="badge badge-active">${escapeHtml(handoff.verification_status || "VERIFIED")}</span>
+      </div>
+      <div>
+        <div style="font-size:10px; font-weight:700; color:#94a3b8; margin-bottom:4px;">PRODUCED DELIVERABLES:</div>
+        <div class="deliverables-list">${delHtml}</div>
+      </div>
+      ${dissHtml}
+      <div class="handoff-telemetry-row">
+        <span>Waves: ${handoff.telemetry?.waves || handoff.wave_count || 1}</span>
+        <span>Cost: $${Number(handoff.telemetry?.cost_usd || handoff.total_cost_usd || 0).toFixed(3)}</span>
+        <span>Status: ${escapeHtml(handoff.status || "AWAITING_REVIEW")}</span>
+      </div>
+      <div class="handoff-actions-row">
+        <button class="btn-accept-archive">✓ Accept & Archive</button>
+        <button class="btn-reopen-council">↩ Reopen with Note</button>
+      </div>
+    `;
+
+    card.querySelectorAll(".deliverable-link").forEach((link) => {
+      link.addEventListener("click", () => {
+        const path = link.dataset.path;
+        switchView("deck");
+        document.querySelectorAll(".stage-tab").forEach((t) => t.classList.remove("active"));
+        document.querySelector('.stage-tab[data-tab="files"]')?.classList.add("active");
+        document.getElementById("tab-stage-view").classList.remove("active");
+        document.getElementById("tab-files-view").classList.add("active");
+        fetchSharedFile(path);
+      });
+    });
+
+    card.querySelector(".btn-accept-archive").addEventListener("click", () => {
+      resolveHandoff("accept");
+    });
+    card.querySelector(".btn-reopen-council").addEventListener("click", () => {
+      if (el.reopenCouncilModal) el.reopenCouncilModal.classList.add("open");
+    });
+
+    el.coordinatorChatStream.appendChild(card);
+    el.coordinatorChatStream.scrollTop = el.coordinatorChatStream.scrollHeight;
+  }
+
+  async function resolveHandoff(action, note = "") {
+    if (!state.currentSessionId) return;
+    try {
+      await api(`/api/sessions/${state.currentSessionId}/handoff/resolve`, {
+        method: "POST",
+        body: JSON.stringify({ action, note }),
+      });
+      closeAllModals();
+      await loadSessions();
+      await selectSession(state.currentSessionId);
+      renderMutationBadge({
+        type: action === "accept" ? "control" : "add",
+        text: `Handoff resolved: ${action.toUpperCase()} ${note ? `("${note}")` : ""}`,
+      });
+    } catch (e) {
+      alert(`Failed to resolve handoff: ${e.message}`);
+    }
+  }
+
+  function initCoordinatorWebSocket() {
+    if (state.coordinatorWs) {
+      try { state.coordinatorWs.close(); } catch (_) {}
+    }
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${proto}//${window.location.host}/ws/coordinator`;
+
+    try {
+      const ws = new WebSocket(wsUrl);
+      state.coordinatorWs = ws;
+
+      ws.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          handleCoordinatorWsMessage(data);
+        } catch (e) {
+          console.error("Error parsing coordinator WS msg:", e);
+        }
+      };
+
+      ws.onclose = () => {
+        state.coordinatorWsReconnectTimer = setTimeout(initCoordinatorWebSocket, 4000);
+      };
+      ws.onerror = () => {
+        try { ws.close(); } catch (_) {}
+      };
+    } catch (e) {
+      console.warn("Coordinator WS connection deferred:", e);
+    }
+  }
+
+  function handleCoordinatorWsMessage(msg) {
+    switch (msg.type) {
+      case "COORDINATOR_MESSAGE":
+        renderCoordMessage("coordinator", msg.content, msg.tool_calls || [], msg.timestamp);
+        break;
+      case "LAUNCH_CARD":
+        renderLaunchCard(msg.card || msg);
+        break;
+      case "MUTATION_BADGE":
+        renderMutationBadge(msg);
+        break;
+      case "ASSISTANCE_PETITION":
+        renderAssistancePetition(msg);
+        break;
+      case "HANDOFF_CARD":
+        renderHandoffCard(msg.handoff || msg);
+        break;
+      case "CLOSING_WINDOW":
+        if (state.currentSession && state.currentSession.id === msg.session_id) {
+          state.currentSession.status = msg.status || "CLOSING_WINDOW";
+          state.currentSession.closing_initiator_seat_id = msg.initiator_seat_id;
+          updateHeaderTelemetry();
+          updateClosingBanner();
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  async function executeHotAddSeat() {
+    if (!state.currentSessionId) return;
+    const name = el.hotAddName ? el.hotAddName.value.trim() : "Specialist";
+    const provider = el.hotAddProvider ? el.hotAddProvider.value : "anthropic";
+    const model = el.hotAddModel ? el.hotAddModel.value.trim() : "claude-3-7-sonnet-latest";
+    const brief = el.hotAddBrief ? el.hotAddBrief.value.trim() : "Autonomous Specialist";
+
+    try {
+      await api(`/api/sessions/${state.currentSessionId}/seats/hot-add`, {
+        method: "POST",
+        body: JSON.stringify({
+          display_name: name,
+          provider: provider,
+          model_id: model,
+          role_brief: brief,
+        }),
+      });
+      closeAllModals();
+      await loadSeats();
+      renderMutationBadge({
+        type: "add",
+        text: `Hot-added seat: ${name} (${model})`,
+      });
+    } catch (e) {
+      alert(`Failed to hot-add seat: ${e.message}`);
+    }
+  }
+
+  async function hotRemoveSeat(seatId) {
+    if (!state.currentSessionId) return;
+    if (!confirm(`Are you sure you want to retire seat '${seatId}' from this council?`)) {
+      return;
+    }
+
+    try {
+      await api(`/api/sessions/${state.currentSessionId}/seats/${seatId}/hot-remove`, {
+        method: "POST",
+        body: JSON.stringify({ reason: "Observer manual retirement" }),
+      });
+      await loadSeats();
+      renderMutationBadge({
+        type: "remove",
+        text: `Retired seat: ${seatId}`,
+      });
+    } catch (e) {
+      alert(`Failed to retire seat: ${e.message}`);
+    }
+  }
+
+  // =========================================================================
   // Event Listeners Binding
   // =========================================================================
 
@@ -1381,6 +1926,79 @@
     // Confirm Create Session & Fork
     el.btnConfirmCreateSession.addEventListener("click", createCustomSession);
     el.btnConfirmFork.addEventListener("click", executeTimeTravelFork);
+
+    // Council Switcher Dropdown
+    if (el.btnCouncilSwitcher) {
+      el.btnCouncilSwitcher.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (el.councilSwitcherMenu) {
+          const isShown = el.councilSwitcherMenu.style.display === "block";
+          el.councilSwitcherMenu.style.display = isShown ? "none" : "block";
+        }
+      });
+    }
+    document.addEventListener("click", (e) => {
+      if (el.councilSwitcherMenu && !el.btnCouncilSwitcher?.contains(e.target)) {
+        el.councilSwitcherMenu.style.display = "none";
+      }
+    });
+
+    // Coordinator Command Drawer
+    el.btnCoordinatorToggle?.addEventListener("click", openCoordinatorDrawer);
+    el.btnCloseCoordinator?.addEventListener("click", closeCoordinatorDrawer);
+    el.coordinatorDrawerOverlay?.addEventListener("click", closeCoordinatorDrawer);
+    el.btnCoordHistoryRefresh?.addEventListener("click", loadCoordinatorHistory);
+    el.btnSendCoordinator?.addEventListener("click", sendCoordinatorMessage);
+
+    el.coordinatorInput?.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        sendCoordinatorMessage();
+      }
+    });
+
+    // Global shortcut Ctrl+K / Cmd+K to toggle coordinator drawer
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
+        e.preventDefault();
+        if (el.coordinatorDrawer?.classList.contains("open")) {
+          closeCoordinatorDrawer();
+        } else {
+          openCoordinatorDrawer();
+        }
+      }
+    });
+
+    // Quick prompt buttons
+    document.querySelectorAll(".quick-prompt-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (el.coordinatorInput) {
+          el.coordinatorInput.value = btn.dataset.prompt || btn.textContent.replace(/^"|"$/g, "");
+          sendCoordinatorMessage();
+        }
+      });
+    });
+
+    // Closing Banner Actions
+    el.btnBannerViewHandoff?.addEventListener("click", () => {
+      openCoordinatorDrawer();
+    });
+    el.btnBannerAccept?.addEventListener("click", () => {
+      resolveHandoff("accept");
+    });
+    el.btnBannerReopen?.addEventListener("click", () => {
+      openModal("reopen-council-modal");
+    });
+    el.btnConfirmReopen?.addEventListener("click", () => {
+      const note = el.reopenNoteInput ? el.reopenNoteInput.value.trim() : "";
+      resolveHandoff("reopen", note);
+    });
+
+    // Hot-Add Seat
+    el.btnHotAddSeatTrigger?.addEventListener("click", () => {
+      openModal("hot-add-seat-modal");
+    });
+    el.btnConfirmHotAddSeat?.addEventListener("click", executeHotAddSeat);
   }
 
   function switchView(viewName) {

@@ -1,6 +1,6 @@
 """Sovereign Multi-Seat AI Council — Tier 1 Core Kernel Tools.
 
-Provides the 11 Tier 1 Core Kernel primitives:
+Provides the 12 Tier 1 Core Kernel primitives:
 1. think
 2. post_board
 3. whisper
@@ -12,6 +12,7 @@ Provides the 11 Tier 1 Core Kernel primitives:
 9. run_command
 10. inspect_image
 11. discover_tools
+12. signal_coordinator
 
 Includes full JSON schemas, concise/detailed format toggles, actionable error payloads,
 2-3 realistic usage examples per tool, and robust execution dispatchers.
@@ -322,6 +323,32 @@ TOOL_EXAMPLES: Dict[str, List[Dict[str, Any]]] = {
             },
         },
     ],
+    "signal_coordinator": [
+        {
+            "description": "Signal that the council objective is fully achieved and deliverables are ready",
+            "arguments": {
+                "signal_type": "OBJECTIVE_COMPLETE",
+                "summary": "Core multiplayer game loop and unit test suite completed. All invariants verified.",
+                "artifact_paths": ["/workspace/shared/game.py", "/workspace/shared/test_suite.py"],
+            },
+        },
+        {
+            "description": "Object to premature closing because a verification or edge case is still pending",
+            "arguments": {
+                "signal_type": "OBJECT_TO_CLOSE",
+                "summary": "Stress tests on WebSocket disconnection are still failing. Do not close yet.",
+                "artifact_paths": [],
+            },
+        },
+        {
+            "description": "Petition the Coordinator for human intervention or external access without blocking the council",
+            "arguments": {
+                "signal_type": "REQUEST_ASSISTANCE",
+                "summary": "Need third-party API key provisioned or additional background context on user preferences.",
+                "artifact_paths": [],
+            },
+        },
+    ],
 }
 
 
@@ -595,6 +622,32 @@ def _raw_tool_definitions() -> List[Dict[str, Any]]:
                     }
                 },
                 "required": [],
+            },
+        },
+        {
+            "name": "signal_coordinator",
+            "concise_description": "Signal the Control-Plane Coordinator: OBJECTIVE_COMPLETE, OBJECT_TO_CLOSE, or REQUEST_ASSISTANCE.",
+            "detailed_description": "Upward handoff protocol primitive. Calling signal_type='OBJECTIVE_COMPLETE' transitions the session to a 1-tick CLOSING_WINDOW, notifying all active seats to either object or confirm handoff. Calling signal_type='OBJECT_TO_CLOSE' aborts the closing window and returns the session to RUNNING. Calling signal_type='REQUEST_ASSISTANCE' logs a non-blocking petition for Coordinator assistance without pausing council execution.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "signal_type": {
+                        "type": "string",
+                        "enum": ["OBJECTIVE_COMPLETE", "OBJECT_TO_CLOSE", "REQUEST_ASSISTANCE"],
+                        "description": "Signal action type: OBJECTIVE_COMPLETE to initiate closing window, OBJECT_TO_CLOSE to abort closing, REQUEST_ASSISTANCE to petition Coordinator.",
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Detailed explanation or summary of the signal, completion state, or assistance request.",
+                    },
+                    "artifact_paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of deliverable or relevant file paths in /workspace/shared/.",
+                        "default": [],
+                    },
+                },
+                "required": ["signal_type", "summary"],
             },
         },
     ]
@@ -1366,6 +1419,14 @@ def dispatch_tool(
                 workspace_dir=workspace,
                 query=arguments.get("query", ""),
             )
+
+        elif tool_name == "signal_coordinator":
+            return {
+                "status": "success",
+                "signal_type": arguments.get("signal_type", "OBJECTIVE_COMPLETE"),
+                "summary": arguments.get("summary", ""),
+                "artifact_paths": arguments.get("artifact_paths", []),
+            }
 
         else:
             return make_error_payload("UNKNOWN_TOOL", f"Tool '{tool_name}' is not recognized.")

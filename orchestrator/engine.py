@@ -19,6 +19,8 @@ Implements:
    - Up to max_tool_steps_per_turn (default: 8) private tool calls per wake turn
 7. Zero-Token Idle Parking:
    - Completely silent when parked; zero background LLM polling
+8. v2.1 1-Tick CLOSING_WINDOW State Machine & Upward Handoff Protocol
+9. Dynamic Roster Locks & Zero-Token Bounce Guard for soft-removed seats
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import asyncio
 import inspect
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -43,6 +46,19 @@ from orchestrator.watchdog import Watchdog
 logger = logging.getLogger("council.engine")
 
 
+@dataclass
+class ClosingWindowState:
+    """Tracks state during 1-tick closing consensus window."""
+    session_id: str
+    initiator_seat_id: str
+    initiator_display_name: str
+    summary: str
+    artifact_paths: List[str] = field(default_factory=list)
+    pending_seat_ids: Set[str] = field(default_factory=set)
+    agreed_seat_ids: Set[str] = field(default_factory=set)
+    wave_id: int = 0
+
+
 class CouncilEngine:
     """Core asynchronous orchestrator for multi-seat AI councils."""
 
@@ -56,6 +72,8 @@ class CouncilEngine:
         max_tool_steps_per_turn: int = 8,
         debounce_ms: float = 2000.0,
         max_concurrent_seats: int = 4,
+        handoff_callback: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
+        coordinator_callback: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
     ):
         self.workspace_dir = Path(workspace_dir)
         self.storage = storage
@@ -65,6 +83,15 @@ class CouncilEngine:
         self.max_tool_steps_per_turn = max_tool_steps_per_turn
         self.debounce_ms = debounce_ms
         self.semaphore = asyncio.Semaphore(max_concurrent_seats)
+        self.handoff_callback = handoff_callback
+        self.coordinator_callback = coordinator_callback
+        self.council_manager: Optional[Any] = None
+        self.coordinator: Optional[Any] = None
+        self.ipc_broker: Optional[Any] = None
+
+        # Concurrency & roster management locks
+        self.roster_lock = asyncio.Lock()
+        self._roster_locks: Dict[str, asyncio.Lock] = {}
 
         self.context_builder = ContextBuilder(workspace_dir=self.workspace_dir)
         self.watchdog = Watchdog(event_callback=self._handle_watchdog_event)
@@ -76,6 +103,108 @@ class CouncilEngine:
         self._pause_events: Dict[str, asyncio.Event] = {}
         self._current_wave_ids: Dict[str, int] = {}
         self._active_wave_locks: Dict[str, asyncio.Lock] = {}
+
+        # v2.1 Closing Window & Bounce Guard tracking
+        self._closing_states: Dict[str, ClosingWindowState] = {}
+        self._removed_seats: Dict[str, Set[str]] = {}
+        self._active_seat_tasks: Dict[Tuple[str, str], asyncio.Task] = {}
+
+    def get_roster_lock(self, session_id: Optional[str] = None) -> asyncio.Lock:
+        """Return the roster lock for a session or the default engine roster lock."""
+        if not session_id:
+            return self.roster_lock
+        if session_id not in self._roster_locks:
+            self._roster_locks[session_id] = asyncio.Lock()
+        return self._roster_locks[session_id]
+
+    # -----------------------------------------------------------------------
+    # Dynamic Seat State & Bounce Guard Queries
+    # -----------------------------------------------------------------------
+
+    def is_seat_removed(self, session_id: str, seat_id: str) -> bool:
+        """Synchronously check whether a seat has been removed (for fast zero-cost bounce checks)."""
+        clean_id = seat_id.lstrip("@")
+        if session_id in self._removed_seats and clean_id in self._removed_seats[session_id]:
+            return True
+        sync_storage = getattr(self.storage, "sync", self.storage)
+        if hasattr(sync_storage, "get_seat"):
+            try:
+                s = sync_storage.get_seat(clean_id, session_id=session_id)
+                if s and getattr(s, "status", "ACTIVE") == "REMOVED":
+                    self._removed_seats.setdefault(session_id, set()).add(clean_id)
+                    return True
+            except Exception:
+                pass
+        return False
+
+    async def _is_seat_active_async(self, seat_id: str, session_id: str) -> bool:
+        """Asynchronously check whether a seat is active (not REMOVED)."""
+        clean_id = seat_id.lstrip("@")
+        if session_id in self._removed_seats and clean_id in self._removed_seats[session_id]:
+            return False
+        seat = await self._get_seat(clean_id, session_id)
+        if not seat:
+            return False
+        if getattr(seat, "status", "ACTIVE") == "REMOVED":
+            self._removed_seats.setdefault(session_id, set()).add(clean_id)
+            return False
+        return True
+
+    def check_bounce(self, session_id: str, target_seat_id: str) -> Optional[Dict[str, Any]]:
+        """Return zero-cost error payload if target_seat_id is removed, else None."""
+        clean_id = target_seat_id.lstrip("@")
+        if self.is_seat_removed(session_id, clean_id):
+            return {
+                "status": "error",
+                "code": "SEAT_REMOVED",
+                "error": f"{clean_id} is no longer in this council",
+                "message": f"{clean_id} is no longer in this council",
+            }
+        return None
+
+    def mark_seat_removed(self, session_id: str, seat_id: str) -> None:
+        """Mark seat as removed in runtime cache and cancel its active turn task."""
+        clean_id = seat_id.lstrip("@")
+        self._removed_seats.setdefault(session_id, set()).add(clean_id)
+        if session_id in self._coalesce_queues:
+            self._coalesce_queues[session_id].discard(clean_id)
+        task = self._active_seat_tasks.get((session_id, clean_id))
+        if task and not task.done():
+            task.cancel()
+
+    async def remove_seat(self, session_id: str, seat_id: str, reason: str = "") -> Dict[str, Any]:
+        """Hot-remove a seat: cancel active task, set status='REMOVED', unlink socket."""
+        clean_id = seat_id.lstrip("@")
+        async with self.get_roster_lock(session_id):
+            self.mark_seat_removed(session_id, clean_id)
+
+            if hasattr(self.storage, "soft_remove_seat"):
+                await self._storage_call(self.storage.soft_remove_seat, clean_id, session_id=session_id)
+            elif hasattr(self.storage, "async_update_seat_state"):
+                await self.storage.async_update_seat_state(clean_id, "PARKED", session_id=session_id)
+
+            if hasattr(self, "ipc_broker") and self.ipc_broker and hasattr(self.ipc_broker, "unregister_seat_socket"):
+                try:
+                    self.ipc_broker.unregister_seat_socket(session_id, clean_id)
+                except Exception as e:
+                    logger.error(f"Error unregistering socket for {clean_id}: {e}")
+
+            ev = await self._log_event(
+                session_id=session_id,
+                wave_id=self._current_wave_ids.get(session_id, 0),
+                seat_id=None,
+                event_type="SYSTEM_NOTE",
+                visibility="PUBLIC",
+                payload={"message": f"[ROOM] Seat '{clean_id}' was removed from the council. {reason}".strip(), "action": "SEAT_REMOVED", "seat_id": clean_id},
+            )
+            await self._broadcast({
+                "type": "SEAT_REMOVED",
+                "session_id": session_id,
+                "seat_id": clean_id,
+                "reason": reason,
+            })
+
+            return {"status": "success", "seat_id": clean_id, "action": "SEAT_REMOVED"}
 
     # -----------------------------------------------------------------------
     # Session Lifecycle Controls
@@ -114,8 +243,12 @@ class CouncilEngine:
         if not has_user_posts and self._current_wave_ids[session_id] == 0:
             logger.info(f"Session {session_id}: Triggering Tick-0 Blind Opening for all seats.")
             seats = await self._list_seats(session_id)
-            all_seat_ids = [getattr(s, "id", "") for s in seats if getattr(s, "id", "")]
-            # Queue all seats to wake in parallel with empty board
+            all_seat_ids = [
+                getattr(s, "id", "")
+                for s in seats
+                if getattr(s, "id", "") and not self.is_seat_removed(session_id, getattr(s, "id", ""))
+            ]
+            # Queue all active seats to wake in parallel with empty board
             self._coalesce_queues.setdefault(session_id, set()).update(all_seat_ids)
             asyncio.create_task(self._flush_coalesced_wave(session_id))
         else:
@@ -146,11 +279,18 @@ class CouncilEngine:
 
         await self._update_session_status(session_id, "RUNNING")
         for _ in range(count):
-            queued_seats = list(self._coalesce_queues.get(session_id, set()))
+            queued_seats = [
+                sid for sid in self._coalesce_queues.get(session_id, set())
+                if not self.is_seat_removed(session_id, sid)
+            ]
             if not queued_seats:
-                # If no queued seats, wake all parked seats
+                # If no queued seats, wake all active parked seats
                 seats = await self._list_seats(session_id)
-                queued_seats = [getattr(s, "id", "") for s in seats]
+                queued_seats = [
+                    getattr(s, "id", "")
+                    for s in seats
+                    if getattr(s, "id", "") and not self.is_seat_removed(session_id, getattr(s, "id", ""))
+                ]
 
             self._coalesce_queues.pop(session_id, None)
             if queued_seats:
@@ -167,6 +307,11 @@ class CouncilEngine:
         
         Wakes strictly the target seat without posting to the board.
         """
+        clean_target = target_seat_id.lstrip("@")
+        if self.is_seat_removed(session_id, clean_target):
+            logger.warning(f"send_user_dm blocked by Bounce Guard: {clean_target} is REMOVED.")
+            return
+
         payload = {"message": message, "from": "Observer"}
         event = await self._log_event(
             session_id=session_id,
@@ -174,20 +319,20 @@ class CouncilEngine:
             seat_id="Observer",
             event_type="USER_DM",
             visibility="USER_DM",
-            target_seats=[target_seat_id],
+            target_seats=[clean_target],
             payload=payload,
         )
-        logger.info(f"User DM logged to {target_seat_id} at seq_{getattr(event, 'seq_id', 0)}")
+        logger.info(f"User DM logged to {clean_target} at seq_{getattr(event, 'seq_id', 0)}")
         await self._broadcast({
             "type": "USER_DM",
             "session_id": session_id,
-            "target_seat": target_seat_id,
+            "target_seat": clean_target,
             "message": message,
             "seq_id": getattr(event, "seq_id", 0),
         })
 
         # Wakes ONLY target seat
-        self.queue_seat_wake(session_id, [target_seat_id])
+        self.queue_seat_wake(session_id, [clean_target])
 
     async def broadcast_observer_post(
         self,
@@ -215,21 +360,42 @@ class CouncilEngine:
             "seq_id": getattr(event, "seq_id", 0),
         })
 
-        # Routing: mentions determine wake targets
+        # Routing: mentions determine wake targets (filtered for active seats)
         if not mentions or "@all" in mentions:
             seats = await self._list_seats(session_id)
-            all_ids = [getattr(s, "id", "") for s in seats]
+            all_ids = [
+                getattr(s, "id", "")
+                for s in seats
+                if getattr(s, "id", "") and not self.is_seat_removed(session_id, getattr(s, "id", ""))
+            ]
             self.queue_seat_wake(session_id, all_ids)
         else:
-            self.queue_seat_wake(session_id, mentions)
+            clean_targets = [
+                m.lstrip("@")
+                for m in mentions
+                if m and not self.is_seat_removed(session_id, m.lstrip("@"))
+            ]
+            self.queue_seat_wake(session_id, clean_targets)
 
     # -----------------------------------------------------------------------
     # Micro-Batch Coalescing & Wave Scheduling
     # -----------------------------------------------------------------------
 
     def queue_seat_wake(self, session_id: str, seat_ids: Sequence[str]) -> None:
-        """Add seats to the micro-batch coalescing queue and debounce the wave."""
-        clean_ids = [s for s in seat_ids if s]
+        """Add seats to the micro-batch coalescing queue and debounce the wave.
+        
+        Strictly filters out REMOVED seats so they are never queued or woken.
+        """
+        clean_ids = []
+        for s in seat_ids:
+            if not s or s == "@all":
+                continue
+            clean_s = s.lstrip("@")
+            if self.is_seat_removed(session_id, clean_s):
+                logger.info(f"Bounce Guard: seat '{clean_s}' is REMOVED; skipping wake.")
+                continue
+            clean_ids.append(clean_s)
+
         if not clean_ids:
             return
 
@@ -267,7 +433,12 @@ class CouncilEngine:
 
     async def _flush_coalesced_wave(self, session_id: str) -> None:
         """Flush the queued seats into an active parallel wave."""
-        seats_to_wake = list(self._coalesce_queues.pop(session_id, set()))
+        raw_seats = list(self._coalesce_queues.pop(session_id, set()))
+        seats_to_wake = []
+        for sid in raw_seats:
+            if await self._is_seat_active_async(sid, session_id):
+                seats_to_wake.append(sid)
+
         if not seats_to_wake:
             await self._run_watchdog(session_id)
             return
@@ -283,12 +454,17 @@ class CouncilEngine:
 
     async def _execute_wave(self, session_id: str, seat_ids: List[str]) -> None:
         """Execute a wave of parallel seat turns with concurrency control."""
+        # Filter active seats only
+        active_seat_ids = [sid for sid in seat_ids if not self.is_seat_removed(session_id, sid)]
+        if not active_seat_ids:
+            return
+
         # Check budget limit before firing wave
         session = await self._get_session(session_id)
         if not session:
             return
         status_str = getattr(session, "status", "RUNNING")
-        if status_str in ("BUDGET_PAUSED", "PAUSED", "COMPLETED"):
+        if status_str in ("BUDGET_PAUSED", "PAUSED", "COMPLETED", "AWAITING_REVIEW", "TERMINATED"):
             return
 
         current_cost = getattr(session, "total_cost_usd", 0.0)
@@ -300,18 +476,18 @@ class CouncilEngine:
         self._current_wave_ids[session_id] = self._current_wave_ids.get(session_id, 0) + 1
         wave_id = self._current_wave_ids[session_id]
 
-        logger.info(f"Session {session_id}: Starting Wave {wave_id} with seats: {seat_ids}")
+        logger.info(f"Session {session_id}: Starting Wave {wave_id} with seats: {active_seat_ids}")
         await self._broadcast({
             "type": "WAVE_START",
             "session_id": session_id,
             "wave_id": wave_id,
-            "woken_seats": seat_ids,
+            "woken_seats": active_seat_ids,
         })
 
         # Launch turns in parallel bounded by semaphore
         tasks = [
             self._execute_seat_turn_guarded(session_id, sid, wave_id)
-            for sid in seat_ids
+            for sid in active_seat_ids
         ]
         await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -322,24 +498,53 @@ class CouncilEngine:
             "wave_id": wave_id,
         })
 
+        # Check closing window consensus after wave execution
+        closing_state = self._closing_states.get(session_id)
+        if closing_state:
+            for sid in active_seat_ids:
+                if sid in closing_state.pending_seat_ids:
+                    closing_state.agreed_seat_ids.add(sid)
+                    closing_state.pending_seat_ids.discard(sid)
+            if len(closing_state.pending_seat_ids) == 0:
+                await self._complete_handoff(session_id, closing_state)
+
         # Run watchdog evaluation after wave completion
         pending_waves = len(self._coalesce_queues.get(session_id, set()))
         await self.watchdog.evaluate(session_id, self.storage, pending_waves=pending_waves)
 
     async def _execute_seat_turn_guarded(self, session_id: str, seat_id: str, wave_id: int) -> None:
         """Execute a seat turn guarded by concurrency semaphore."""
+        if self.is_seat_removed(session_id, seat_id):
+            logger.info(f"Skipping turn for removed seat {seat_id} in session {session_id}")
+            return
+
+        current_task = asyncio.current_task()
+        if current_task:
+            self._active_seat_tasks[(session_id, seat_id)] = current_task
+
         async with self.semaphore:
             try:
                 await self._execute_seat_turn(session_id, seat_id, wave_id)
+            except asyncio.CancelledError:
+                logger.info(f"Turn for seat {seat_id} cancelled (likely removed mid-session).")
             except Exception as e:
                 logger.error(f"Error in turn for seat {seat_id} (wave {wave_id}): {e}", exc_info=True)
                 await self._update_seat_state(seat_id, "ERROR", session_id)
+            finally:
+                self._active_seat_tasks.pop((session_id, seat_id), None)
 
     async def _execute_seat_turn(self, session_id: str, seat_id: str, wave_id: int) -> None:
         """Execute a single seat turn supporting multi-step private scratchpad bursts."""
+        if self.is_seat_removed(session_id, seat_id):
+            return
+
         seat = await self._get_seat(seat_id, session_id)
         if not seat:
             logger.error(f"Seat {seat_id} not found in session {session_id}")
+            return
+
+        if getattr(seat, "status", "ACTIVE") == "REMOVED":
+            self.mark_seat_removed(session_id, seat_id)
             return
 
         # Pre-check budget
@@ -355,7 +560,8 @@ class CouncilEngine:
         # Multi-Step Scratchpad Burst Loop
         step = 0
         all_seats = await self._list_seats(session_id)
-        seat_infos = [self._to_seat_info(s) for s in all_seats]
+        active_seats = [s for s in all_seats if not self.is_seat_removed(session_id, getattr(s, "id", ""))]
+        seat_infos = [self._to_seat_info(s) for s in active_seats]
         target_info = next((s for s in seat_infos if s.id == seat_id), None)
         if not target_info:
             return
@@ -456,6 +662,40 @@ class CouncilEngine:
                     elif tname == "post_board":
                         msg = targs.get("message", "")
                         mentions = targs.get("mentions", [])
+
+                        # Bounce Guard Check:
+                        bounce_target = None
+                        for m in mentions:
+                            clean_m = m.lstrip("@")
+                            if self.is_seat_removed(session_id, clean_m):
+                                bounce_target = clean_m
+                                break
+                        if not bounce_target:
+                            body_mentions = re.findall(r"@([a-zA-Z0-9_-]+)", msg)
+                            for bm in body_mentions:
+                                if bm != "all" and self.is_seat_removed(session_id, bm):
+                                    bounce_target = bm
+                                    break
+
+                        if bounce_target:
+                            logger.info(f"Bounce Guard triggered on post_board by {seat_id}: {bounce_target} is REMOVED.")
+                            bounce_err = f"{bounce_target} is no longer in this council"
+                            bounce_payload = {
+                                "status": "error",
+                                "code": "SEAT_REMOVED",
+                                "error": bounce_err,
+                                "message": bounce_err,
+                            }
+                            await self._log_event(
+                                session_id=session_id,
+                                wave_id=wave_id,
+                                seat_id=seat_id,
+                                event_type="TOOL_RESULT",
+                                visibility="PRIVATE",
+                                payload={"tool_name": "post_board", "result": bounce_payload},
+                            )
+                            continue
+
                         ev = await self._log_event(
                             session_id=session_id,
                             wave_id=wave_id,
@@ -474,13 +714,12 @@ class CouncilEngine:
                             "seq_id": getattr(ev, "seq_id", 0),
                         })
 
-                        # Routing: Empty mentions wakes whole council (excluding sender)
+                        # Routing: Empty mentions wakes whole active council (excluding sender)
                         if not mentions or "@all" in mentions:
-                            all_peer_ids = [s.id for s in seat_infos if s.id != seat_id]
+                            all_peer_ids = [s.id for s in seat_infos if s.id != seat_id and not self.is_seat_removed(session_id, s.id)]
                             self.queue_seat_wake(session_id, all_peer_ids)
                         else:
-                            # Directed mentions: wakes only listed peers immediately
-                            peer_targets = [m for m in mentions if m != seat_id]
+                            peer_targets = [m.lstrip("@") for m in mentions if m.lstrip("@") != seat_id and not self.is_seat_removed(session_id, m.lstrip("@"))]
                             self.queue_seat_wake(session_id, peer_targets)
 
                         turn_ended = True
@@ -490,28 +729,54 @@ class CouncilEngine:
                     elif tname == "whisper":
                         to_seats = targs.get("to_seats", [])
                         msg = targs.get("message", "")
+
+                        # Bounce Guard Check:
+                        bounce_target = None
+                        for ts in to_seats:
+                            clean_ts = ts.lstrip("@")
+                            if self.is_seat_removed(session_id, clean_ts):
+                                bounce_target = clean_ts
+                                break
+
+                        if bounce_target:
+                            logger.info(f"Bounce Guard triggered on whisper by {seat_id}: {bounce_target} is REMOVED.")
+                            bounce_err = f"{bounce_target} is no longer in this council"
+                            bounce_payload = {
+                                "status": "error",
+                                "code": "SEAT_REMOVED",
+                                "error": bounce_err,
+                                "message": bounce_err,
+                            }
+                            await self._log_event(
+                                session_id=session_id,
+                                wave_id=wave_id,
+                                seat_id=seat_id,
+                                event_type="TOOL_RESULT",
+                                visibility="PRIVATE",
+                                payload={"tool_name": "whisper", "result": bounce_payload},
+                            )
+                            continue
+
+                        active_recipients = [s.lstrip("@") for s in to_seats if s.lstrip("@") != seat_id and not self.is_seat_removed(session_id, s.lstrip("@"))]
                         ev = await self._log_event(
                             session_id=session_id,
                             wave_id=wave_id,
                             seat_id=seat_id,
                             event_type="WHISPER",
                             visibility="WHISPER",
-                            target_seats=to_seats,
+                            target_seats=active_recipients,
                             payload={"message": msg, "to_seats": to_seats},
                         )
                         await self._broadcast({
                             "type": "WHISPER",
                             "session_id": session_id,
                             "from_seat": seat_id,
-                            "to_seats": to_seats,
+                            "to_seats": active_recipients,
                             "message": msg,
                             "seq_id": getattr(ev, "seq_id", 0),
                         })
 
-                        # Wakes strictly the recipients
-                        recipients = [s for s in to_seats if s != seat_id]
-                        self.queue_seat_wake(session_id, recipients)
-
+                        self.queue_seat_wake(session_id, active_recipients)
                         turn_ended = True
                         break
 
@@ -526,10 +791,56 @@ class CouncilEngine:
                             visibility="PRIVATE",
                             payload={"reason": reason},
                         )
+                        await self._handle_seat_passed(session_id, seat_id)
                         turn_ended = True
                         break
 
-                    # E. Workspace & Compute Tools (list_files, read_file, write_file, patch_file, git_inspect, run_command, inspect_image, discover_tools)
+                    # E. Upward Handoff Primitive via signal_coordinator()
+                    elif tname == "signal_coordinator":
+                        sig_type = targs.get("signal_type", "OBJECTIVE_COMPLETE")
+                        summary = targs.get("summary", "")
+                        artifacts = targs.get("artifact_paths", [])
+
+                        if sig_type == "OBJECTIVE_COMPLETE":
+                            await self._handle_objective_complete(
+                                session_id=session_id,
+                                seat_id=seat_id,
+                                summary=summary,
+                                artifact_paths=artifacts,
+                                wave_id=wave_id,
+                            )
+                            turn_ended = True
+                            break
+
+                        elif sig_type == "OBJECT_TO_CLOSE":
+                            await self._handle_object_to_close(
+                                session_id=session_id,
+                                seat_id=seat_id,
+                                summary=summary,
+                                wave_id=wave_id,
+                            )
+                            turn_ended = True
+                            break
+
+                        elif sig_type == "REQUEST_ASSISTANCE":
+                            res = await self._handle_request_assistance(
+                                session_id=session_id,
+                                seat_id=seat_id,
+                                summary=summary,
+                                artifact_paths=artifacts,
+                                wave_id=wave_id,
+                            )
+                            await self._log_event(
+                                session_id=session_id,
+                                wave_id=wave_id,
+                                seat_id=seat_id,
+                                event_type="TOOL_RESULT",
+                                visibility="PRIVATE",
+                                payload={"tool_name": tname, "result": res},
+                            )
+                            # Non-blocking: continues scratchpad burst
+
+                    # F. Workspace & Compute Tools (list_files, read_file, write_file, patch_file, git_inspect, run_command, inspect_image, discover_tools)
                     else:
                         await self._update_seat_state(seat_id, "EXECUTING", session_id)
                         # Log tool invocation
@@ -569,27 +880,51 @@ class CouncilEngine:
                 # No tool calls made; model emitted plain text
                 content = response.content.strip()
                 if content:
-                    # Treat raw text response as a public board post
-                    ev = await self._log_event(
-                        session_id=session_id,
-                        wave_id=wave_id,
-                        seat_id=seat_id,
-                        event_type="BOARD_POST",
-                        visibility="PUBLIC",
-                        target_seats=[],
-                        payload={"message": content, "mentions": []},
-                    )
-                    await self._broadcast({
-                        "type": "BOARD_POST",
-                        "session_id": session_id,
-                        "seat_id": seat_id,
-                        "message": content,
-                        "mentions": [],
-                        "seq_id": getattr(ev, "seq_id", 0),
-                    })
-                    # Wakes whole council
-                    all_peer_ids = [s.id for s in seat_infos if s.id != seat_id]
-                    self.queue_seat_wake(session_id, all_peer_ids)
+                    # Check bounce guard for raw post mentions
+                    body_mentions = re.findall(r"@([a-zA-Z0-9_-]+)", content)
+                    bounce_target = None
+                    for bm in body_mentions:
+                        if bm != "all" and self.is_seat_removed(session_id, bm):
+                            bounce_target = bm
+                            break
+
+                    if bounce_target:
+                        logger.info(f"Bounce Guard triggered on raw post by {seat_id}: {bounce_target} is REMOVED.")
+                        bounce_err = f"{bounce_target} is no longer in this council"
+                        bounce_payload = {
+                            "status": "error",
+                            "code": "SEAT_REMOVED",
+                            "error": bounce_err,
+                            "message": bounce_err,
+                        }
+                        await self._log_event(
+                            session_id=session_id,
+                            wave_id=wave_id,
+                            seat_id=seat_id,
+                            event_type="TOOL_RESULT",
+                            visibility="PRIVATE",
+                            payload={"tool_name": "post_board", "result": bounce_payload},
+                        )
+                    else:
+                        ev = await self._log_event(
+                            session_id=session_id,
+                            wave_id=wave_id,
+                            seat_id=seat_id,
+                            event_type="BOARD_POST",
+                            visibility="PUBLIC",
+                            target_seats=[],
+                            payload={"message": content, "mentions": []},
+                        )
+                        await self._broadcast({
+                            "type": "BOARD_POST",
+                            "session_id": session_id,
+                            "seat_id": seat_id,
+                            "message": content,
+                            "mentions": [],
+                            "seq_id": getattr(ev, "seq_id", 0),
+                        })
+                        all_peer_ids = [s.id for s in seat_infos if s.id != seat_id and not self.is_seat_removed(session_id, s.id)]
+                        self.queue_seat_wake(session_id, all_peer_ids)
 
                 turn_ended = True
 
@@ -597,8 +932,583 @@ class CouncilEngine:
         await self._update_seat_state(seat_id, "PARKED", session_id)
 
     # -----------------------------------------------------------------------
+    # 1-Tick CLOSING_WINDOW State Machine & Upward Handoff Handlers
+    # -----------------------------------------------------------------------
+
+    async def _handle_objective_complete(
+        self,
+        session_id: str,
+        seat_id: str,
+        summary: str,
+        artifact_paths: List[str],
+        wave_id: int,
+    ) -> Dict[str, Any]:
+        """Handle signal_coordinator(OBJECTIVE_COMPLETE): initiate or confirm closing window."""
+        closing_state = self._closing_states.get(session_id)
+        if closing_state:
+            closing_state.agreed_seat_ids.add(seat_id)
+            closing_state.pending_seat_ids.discard(seat_id)
+            logger.info(f"Seat {seat_id} confirmed OBJECTIVE_COMPLETE. Pending: {closing_state.pending_seat_ids}")
+
+            ev = await self._log_event(
+                session_id=session_id,
+                wave_id=wave_id,
+                seat_id=seat_id,
+                event_type="SIGNAL_COORDINATOR",
+                visibility="PUBLIC",
+                payload={
+                    "signal_type": "OBJECTIVE_COMPLETE",
+                    "summary": summary,
+                    "artifact_paths": artifact_paths,
+                },
+            )
+
+            if len(closing_state.pending_seat_ids) == 0:
+                await self._complete_handoff(session_id, closing_state)
+
+            return {
+                "status": "success",
+                "signal_type": "OBJECTIVE_COMPLETE",
+                "message": "Closing confirmation recorded.",
+                "seq_id": getattr(ev, "seq_id", 0),
+            }
+
+        # 1. Transition session to CLOSING_WINDOW and record closing_initiator_seat_id
+        if hasattr(self.storage, "set_closing_window"):
+            await self._storage_call(self.storage.set_closing_window, session_id, seat_id)
+        elif hasattr(self.storage, "update_session_status"):
+            await self._storage_call(self.storage.update_session_status, "CLOSING_WINDOW", session_id, seat_id)
+        elif hasattr(self.storage, "update_session"):
+            await self._storage_call(self.storage.update_session, session_id=session_id, status="CLOSING_WINDOW", closing_initiator_seat_id=seat_id)
+        else:
+            await self._update_session_status(session_id, "CLOSING_WINDOW")
+
+        await self._broadcast({
+            "type": "SESSION_STATUS",
+            "session_id": session_id,
+            "status": "CLOSING_WINDOW",
+            "closing_initiator_seat_id": seat_id,
+        })
+
+        # 2. Get active seats to determine other seats to wake
+        all_seats = await self._list_seats(session_id)
+        active_seats = [s for s in all_seats if not self.is_seat_removed(session_id, getattr(s, "id", ""))]
+        initiator_seat = next((s for s in active_seats if s.id == seat_id), None)
+        initiator_display = getattr(initiator_seat, "display_name", seat_id) if initiator_seat else seat_id
+        other_active_ids = {s.id for s in active_seats if s.id != seat_id}
+
+        # 3. Log initiator's signal event
+        sig_ev = await self._log_event(
+            session_id=session_id,
+            wave_id=wave_id,
+            seat_id=seat_id,
+            event_type="SIGNAL_COORDINATOR",
+            visibility="PUBLIC",
+            payload={
+                "signal_type": "OBJECTIVE_COMPLETE",
+                "summary": summary,
+                "artifact_paths": artifact_paths,
+            },
+        )
+
+        # 4. Post neutral room event:
+        # "[ROOM] Seat '<display_name>' signaled OBJECTIVE_COMPLETE. Call signal_coordinator('OBJECT_TO_CLOSE') to keep the session open, or pass_turn / confirm to hand off to the Coordinator."
+        room_msg = f"[ROOM] Seat '{initiator_display}' signaled OBJECTIVE_COMPLETE. Call signal_coordinator('OBJECT_TO_CLOSE') to keep the session open, or pass_turn / confirm to hand off to the Coordinator."
+        room_ev = await self._log_event(
+            session_id=session_id,
+            wave_id=wave_id,
+            seat_id=None,
+            event_type="SYSTEM_NOTE",
+            visibility="PUBLIC",
+            payload={
+                "message": room_msg,
+                "signal_type": "OBJECTIVE_COMPLETE",
+                "initiator_seat_id": seat_id,
+                "summary": summary,
+                "artifact_paths": artifact_paths,
+            },
+        )
+        await self._broadcast({
+            "type": "ROOM_EVENT",
+            "session_id": session_id,
+            "message": room_msg,
+            "signal_type": "OBJECTIVE_COMPLETE",
+            "initiator": seat_id,
+            "seq_id": getattr(room_ev, "seq_id", 0),
+        })
+
+        # 5. Check if no other active seats (e.g. single-seat council)
+        new_state = ClosingWindowState(
+            session_id=session_id,
+            initiator_seat_id=seat_id,
+            initiator_display_name=initiator_display,
+            summary=summary,
+            artifact_paths=artifact_paths,
+            pending_seat_ids=set(other_active_ids),
+            agreed_seat_ids={seat_id},
+            wave_id=wave_id,
+        )
+
+        if len(other_active_ids) == 0:
+            logger.info(f"Session {session_id}: Single-seat council; completing handoff immediately.")
+            await self._complete_handoff(session_id, new_state)
+            return {
+                "status": "success",
+                "signal_type": "OBJECTIVE_COMPLETE",
+                "message": "Single active seat handoff completed.",
+                "seq_id": getattr(sig_ev, "seq_id", 0),
+            }
+
+        # 6. Record state and wake all other ACTIVE seats once
+        self._closing_states[session_id] = new_state
+        self.queue_seat_wake(session_id, list(other_active_ids))
+
+        return {
+            "status": "success",
+            "signal_type": "OBJECTIVE_COMPLETE",
+            "message": "Closing window initiated. Waking active peers for confirmation.",
+            "seq_id": getattr(sig_ev, "seq_id", 0),
+        }
+
+    async def _handle_object_to_close(
+        self,
+        session_id: str,
+        seat_id: str,
+        summary: str,
+        wave_id: int,
+    ) -> Dict[str, Any]:
+        """Handle signal_coordinator(OBJECT_TO_CLOSE): abort closing window immediately and revert to RUNNING."""
+        sig_ev = await self._log_event(
+            session_id=session_id,
+            wave_id=wave_id,
+            seat_id=seat_id,
+            event_type="SIGNAL_COORDINATOR",
+            visibility="PUBLIC",
+            payload={
+                "signal_type": "OBJECT_TO_CLOSE",
+                "summary": summary,
+            },
+        )
+
+        # Cancel closing window state
+        self._closing_states.pop(session_id, None)
+
+        # Revert session status to RUNNING, Coordinator remains dormant (0 calls)
+        if hasattr(self.storage, "update_session"):
+            await self._storage_call(self.storage.update_session, session_id=session_id, status="RUNNING", closing_initiator_seat_id=None)
+        elif hasattr(self.storage, "update_session_status"):
+            await self._storage_call(self.storage.update_session_status, "RUNNING", session_id=session_id, closing_initiator_seat_id=None)
+        else:
+            await self._update_session_status(session_id, "RUNNING")
+
+        await self._broadcast({
+            "type": "SESSION_STATUS",
+            "session_id": session_id,
+            "status": "RUNNING",
+        })
+
+        # Post neutral room event note
+        seat = await self._get_seat(seat_id, session_id)
+        display_name = getattr(seat, "display_name", seat_id) if seat else seat_id
+        note = f"[ROOM] Seat '{display_name}' objected to closing: {summary}. Session returned to RUNNING."
+
+        room_ev = await self._log_event(
+            session_id=session_id,
+            wave_id=wave_id,
+            seat_id=None,
+            event_type="SYSTEM_NOTE",
+            visibility="PUBLIC",
+            payload={
+                "message": note,
+                "signal_type": "OBJECT_TO_CLOSE",
+                "objector_seat_id": seat_id,
+                "summary": summary,
+            },
+        )
+        await self._broadcast({
+            "type": "ROOM_EVENT",
+            "session_id": session_id,
+            "message": note,
+            "signal_type": "OBJECT_TO_CLOSE",
+            "seat_id": seat_id,
+            "seq_id": getattr(room_ev, "seq_id", 0),
+        })
+
+        logger.info(f"Session {session_id}: Closing window cancelled by seat {seat_id}. Reverted to RUNNING.")
+        return {
+            "status": "success",
+            "signal_type": "OBJECT_TO_CLOSE",
+            "message": "Closing window cancelled. Session returned to RUNNING.",
+            "seq_id": getattr(sig_ev, "seq_id", 0),
+        }
+
+    async def _handle_request_assistance(
+        self,
+        session_id: str,
+        seat_id: str,
+        summary: str,
+        artifact_paths: List[str],
+        wave_id: int,
+    ) -> Dict[str, Any]:
+        """Handle non-blocking REQUEST_ASSISTANCE petition."""
+        payload = {
+            "session_id": session_id,
+            "seat_id": seat_id,
+            "summary": summary,
+            "artifact_paths": artifact_paths,
+            "signal_type": "REQUEST_ASSISTANCE",
+        }
+
+        # Log COORDINATOR_PETITION event in storage
+        ev = await self._log_event(
+            session_id=session_id,
+            wave_id=wave_id,
+            seat_id=seat_id,
+            event_type="COORDINATOR_PETITION",
+            visibility="PUBLIC",
+            payload=payload,
+        )
+
+        # Broadcast petition event to UI / WebSocket
+        await self._broadcast({
+            "type": "COORDINATOR_PETITION",
+            "session_id": session_id,
+            "seat_id": seat_id,
+            "summary": summary,
+            "artifact_paths": artifact_paths,
+            "seq_id": getattr(ev, "seq_id", 0),
+        })
+
+        # Non-blocking notification to coordinator callback
+        if self.coordinator_callback:
+            try:
+                res = self.coordinator_callback(session_id, payload)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as e:
+                logger.error(f"Error in coordinator_callback: {e}")
+
+        if hasattr(self, "coordinator") and self.coordinator:
+            try:
+                if hasattr(self.coordinator, "on_petition"):
+                    res = self.coordinator.on_petition(session_id, payload)
+                    if inspect.isawaitable(res):
+                        await res
+            except Exception as e:
+                logger.error(f"Error notifying coordinator of petition: {e}")
+
+        return {
+            "status": "success",
+            "signal_type": "REQUEST_ASSISTANCE",
+            "message": "Petition delivered to Coordinator. Council execution continues uninterrupted.",
+            "seq_id": getattr(ev, "seq_id", 0),
+        }
+
+    async def _handle_seat_passed(self, session_id: str, seat_id: str) -> None:
+        """Handle seat pass turn during CLOSING_WINDOW state machine."""
+        closing_state = self._closing_states.get(session_id)
+        if not closing_state:
+            return
+
+        closing_state.agreed_seat_ids.add(seat_id)
+        closing_state.pending_seat_ids.discard(seat_id)
+        logger.info(f"Seat {seat_id} passed turn in CLOSING_WINDOW. Pending: {closing_state.pending_seat_ids}")
+
+        if len(closing_state.pending_seat_ids) == 0:
+            await self._complete_handoff(session_id, closing_state)
+
+    async def _complete_handoff(
+        self,
+        session_id: str,
+        closing_state: Optional[ClosingWindowState] = None,
+    ) -> None:
+        """Complete upward handoff transition when closing window is uncontested."""
+        session = await self._get_session(session_id)
+        auto_close = getattr(session, "auto_close_on_handoff", False)
+        if not auto_close and hasattr(session, "config"):
+            auto_close = session.config.get("auto_close_on_handoff", False)
+        if not auto_close and hasattr(session, "config_json"):
+            try:
+                cfg = json.loads(session.config_json) if isinstance(session.config_json, str) else session.config_json
+                auto_close = cfg.get("auto_close_on_handoff", False)
+            except Exception:
+                pass
+
+        final_status = "COMPLETED" if auto_close else "AWAITING_REVIEW"
+
+        # Update session status in storage
+        if final_status == "COMPLETED" and hasattr(self.storage, "set_completed"):
+            await self._storage_call(self.storage.set_completed, session_id=session_id)
+        elif final_status == "AWAITING_REVIEW" and hasattr(self.storage, "set_awaiting_review"):
+            await self._storage_call(self.storage.set_awaiting_review, session_id=session_id)
+        elif hasattr(self.storage, "update_session_status"):
+            await self._storage_call(self.storage.update_session_status, final_status, session_id=session_id)
+        elif hasattr(self.storage, "update_session"):
+            await self._storage_call(self.storage.update_session, session_id=session_id, status=final_status)
+        else:
+            await self._update_session_status(session_id, final_status)
+
+        # Pause all seats in the engine
+        if session_id in self._pause_events:
+            self._pause_events[session_id].clear()
+        if session_id in self._coalesce_timer_tasks:
+            self._coalesce_timer_tasks[session_id].cancel()
+            self._coalesce_timer_tasks.pop(session_id, None)
+        self._coalesce_queues.pop(session_id, None)
+
+        # Park all active seats
+        seats = await self._list_seats(session_id)
+        for s in seats:
+            sid = getattr(s, "id", "")
+            if sid and not self.is_seat_removed(session_id, sid):
+                await self._update_seat_state(sid, "PARKED", session_id)
+
+        # Clear closing window state
+        self._closing_states.pop(session_id, None)
+
+        # Broadcast session status
+        await self._broadcast({
+            "type": "SESSION_STATUS",
+            "session_id": session_id,
+            "status": final_status,
+        })
+
+        # Log handoff event
+        initiator = closing_state.initiator_seat_id if closing_state else getattr(session, "closing_initiator_seat_id", "council")
+        summary = closing_state.summary if closing_state else ""
+        artifacts = closing_state.artifact_paths if closing_state else []
+
+        handoff_payload = {
+            "session_id": session_id,
+            "status": final_status,
+            "initiator_seat_id": initiator,
+            "summary": summary,
+            "artifact_paths": artifacts,
+            "auto_closed": bool(auto_close),
+        }
+
+        await self._log_event(
+            session_id=session_id,
+            wave_id=self._current_wave_ids.get(session_id, 0),
+            seat_id=initiator,
+            event_type="HANDOFF",
+            visibility="PUBLIC",
+            payload=handoff_payload,
+        )
+
+        await self._broadcast({
+            "type": "HANDOFF_AWAITING_REVIEW" if final_status == "AWAITING_REVIEW" else "COUNCIL_COMPLETED",
+            "session_id": session_id,
+            "payload": handoff_payload,
+        })
+
+        # Notify Coordinator / CouncilManager
+        await self._notify_handoff(session_id, handoff_payload)
+        logger.info(f"Session {session_id}: Upward handoff complete -> {final_status}. Initiator: {initiator}")
+
+    async def _notify_handoff(self, session_id: str, payload: Dict[str, Any]) -> None:
+        """Notify Coordinator and/or CouncilManager about council handoff."""
+        if self.handoff_callback:
+            try:
+                res = self.handoff_callback(session_id, payload)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as e:
+                logger.error(f"Error in handoff_callback for session {session_id}: {e}")
+
+        if hasattr(self, "council_manager") and self.council_manager:
+            try:
+                if hasattr(self.council_manager, "on_handoff"):
+                    res = self.council_manager.on_handoff(session_id, payload)
+                    if inspect.isawaitable(res):
+                        await res
+            except Exception as e:
+                logger.error(f"Error notifying council_manager for session {session_id}: {e}")
+
+        if hasattr(self, "coordinator") and self.coordinator:
+            try:
+                if hasattr(self.coordinator, "on_council_handoff"):
+                    res = self.coordinator.on_council_handoff(session_id, payload)
+                    if inspect.isawaitable(res):
+                        await res
+                elif hasattr(self.coordinator, "handle_handoff"):
+                    res = self.coordinator.handle_handoff(session_id, payload)
+                    if inspect.isawaitable(res):
+                        await res
+            except Exception as e:
+                logger.error(f"Error notifying coordinator for session {session_id}: {e}")
+
+    # -----------------------------------------------------------------------
+    # Direct Engine Invocation Primitives (API / Test Convenience)
+    # -----------------------------------------------------------------------
+
+    async def signal_coordinator(
+        self,
+        session_id: str,
+        seat_id: str,
+        signal_type: str,
+        summary: str,
+        artifact_paths: Optional[List[str]] = None,
+        wave_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Direct signal_coordinator invocation handler."""
+        w_id = wave_id if wave_id is not None else self._current_wave_ids.get(session_id, 0)
+        artifacts = artifact_paths or []
+
+        if signal_type == "OBJECTIVE_COMPLETE":
+            return await self._handle_objective_complete(
+                session_id=session_id,
+                seat_id=seat_id,
+                summary=summary,
+                artifact_paths=artifacts,
+                wave_id=w_id,
+            )
+        elif signal_type == "OBJECT_TO_CLOSE":
+            return await self._handle_object_to_close(
+                session_id=session_id,
+                seat_id=seat_id,
+                summary=summary,
+                wave_id=w_id,
+            )
+        elif signal_type == "REQUEST_ASSISTANCE":
+            return await self._handle_request_assistance(
+                session_id=session_id,
+                seat_id=seat_id,
+                summary=summary,
+                artifact_paths=artifacts,
+                wave_id=w_id,
+            )
+        else:
+            return {"status": "error", "message": f"Unknown signal_type: {signal_type}"}
+
+    async def post_board(
+        self,
+        session_id: str,
+        seat_id: str,
+        message: str,
+        mentions: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Post a public message to council board with bounce checking."""
+        mentions = mentions or []
+        for m in mentions:
+            clean_m = m.lstrip("@")
+            if self.is_seat_removed(session_id, clean_m):
+                return {
+                    "status": "error",
+                    "code": "SEAT_REMOVED",
+                    "error": f"{clean_m} is no longer in this council",
+                    "message": f"{clean_m} is no longer in this council",
+                }
+        body_mentions = re.findall(r"@([a-zA-Z0-9_-]+)", message)
+        for bm in body_mentions:
+            if bm != "all" and self.is_seat_removed(session_id, bm):
+                return {
+                    "status": "error",
+                    "code": "SEAT_REMOVED",
+                    "error": f"{bm} is no longer in this council",
+                    "message": f"{bm} is no longer in this council",
+                }
+
+        wave_id = self._current_wave_ids.get(session_id, 0)
+        ev = await self._log_event(
+            session_id=session_id,
+            wave_id=wave_id,
+            seat_id=seat_id,
+            event_type="BOARD_POST",
+            visibility="PUBLIC",
+            target_seats=mentions,
+            payload={"message": message, "mentions": mentions},
+        )
+        await self._broadcast({
+            "type": "BOARD_POST",
+            "session_id": session_id,
+            "seat_id": seat_id,
+            "message": message,
+            "mentions": mentions,
+            "seq_id": getattr(ev, "seq_id", 0),
+        })
+
+        if not mentions or "@all" in mentions:
+            seats = await self._list_seats(session_id)
+            active_ids = [getattr(s, "id", "") for s in seats if getattr(s, "id", "") != seat_id and not self.is_seat_removed(session_id, getattr(s, "id", ""))]
+            self.queue_seat_wake(session_id, active_ids)
+        else:
+            peer_targets = [m.lstrip("@") for m in mentions if m.lstrip("@") != seat_id and not self.is_seat_removed(session_id, m.lstrip("@"))]
+            self.queue_seat_wake(session_id, peer_targets)
+
+        return {"status": "success", "seq_id": getattr(ev, "seq_id", 0)}
+
+    async def whisper(
+        self,
+        session_id: str,
+        seat_id: str,
+        to_seats: List[str],
+        message: str,
+    ) -> Dict[str, Any]:
+        """Send a private whisper with bounce checking."""
+        for ts in to_seats:
+            clean_ts = ts.lstrip("@")
+            if self.is_seat_removed(session_id, clean_ts):
+                return {
+                    "status": "error",
+                    "code": "SEAT_REMOVED",
+                    "error": f"{clean_ts} is no longer in this council",
+                    "message": f"{clean_ts} is no longer in this council",
+                }
+
+        wave_id = self._current_wave_ids.get(session_id, 0)
+        active_recipients = [s.lstrip("@") for s in to_seats if s.lstrip("@") != seat_id and not self.is_seat_removed(session_id, s.lstrip("@"))]
+        ev = await self._log_event(
+            session_id=session_id,
+            wave_id=wave_id,
+            seat_id=seat_id,
+            event_type="WHISPER",
+            visibility="WHISPER",
+            target_seats=active_recipients,
+            payload={"message": message, "to_seats": to_seats},
+        )
+        await self._broadcast({
+            "type": "WHISPER",
+            "session_id": session_id,
+            "from_seat": seat_id,
+            "to_seats": active_recipients,
+            "message": message,
+            "seq_id": getattr(ev, "seq_id", 0),
+        })
+
+        self.queue_seat_wake(session_id, active_recipients)
+        return {"status": "success", "seq_id": getattr(ev, "seq_id", 0)}
+
+    async def pass_turn(
+        self,
+        session_id: str,
+        seat_id: str,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """Voluntarily pass turn and transition seat to PARKED."""
+        wave_id = self._current_wave_ids.get(session_id, 0)
+        ev = await self._log_event(
+            session_id=session_id,
+            wave_id=wave_id,
+            seat_id=seat_id,
+            event_type="PASS",
+            visibility="PRIVATE",
+            payload={"reason": reason},
+        )
+        await self._update_seat_state(seat_id, "PARKED", session_id)
+        await self._handle_seat_passed(session_id, seat_id)
+        return {"status": "success", "seat_id": seat_id, "state": "PARKED", "seq_id": getattr(ev, "seq_id", 0)}
+
+    # -----------------------------------------------------------------------
     # Storage & Helper Wrappers
     # -----------------------------------------------------------------------
+
+    async def _storage_call(self, func: Callable, *args: Any, **kwargs: Any) -> Any:
+        """Call a storage method that may be sync or async."""
+        res = func(*args, **kwargs)
+        if inspect.isawaitable(res):
+            return await res
+        return res
 
     async def _get_session(self, session_id: str) -> Any:
         if hasattr(self.storage, "async_get_session"):
@@ -633,6 +1543,11 @@ class CouncilEngine:
         return res
 
     async def _update_seat_state(self, seat_id: str, state: str, session_id: Optional[str] = None) -> None:
+        if state == "QUEUED" and session_id:
+            session = await self._get_session(session_id)
+            if session and getattr(session, "status", "RUNNING") in ("PAUSED", "AWAITING_REVIEW", "COMPLETED", "TERMINATED"):
+                return
+
         if hasattr(self.storage, "async_update_seat_state"):
             await self.storage.async_update_seat_state(seat_id, state, session_id=session_id)
         elif hasattr(self.storage, "update_seat_state"):
@@ -749,7 +1664,7 @@ class CouncilEngine:
                 logger.error(f"Broadcaster error: {e}")
 
     def _to_seat_info(self, s: Any) -> SeatInfo:
-        return SeatInfo(
+        info = SeatInfo(
             id=getattr(s, "id", ""),
             display_name=getattr(s, "display_name", ""),
             provider=getattr(s, "provider", "openai"),
@@ -761,6 +1676,8 @@ class CouncilEngine:
             memory_checkpoint_text=getattr(s, "memory_checkpoint_text", None),
             total_cost_usd=getattr(s, "total_cost_usd", 0.0),
         )
+        setattr(info, "status", getattr(s, "status", "ACTIVE"))
+        return info
 
     def _to_event(self, e: Any) -> Event:
         targets = getattr(e, "target_seats", [])

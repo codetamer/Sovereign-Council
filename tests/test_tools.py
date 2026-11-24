@@ -28,8 +28,8 @@ def test_tool_schemas_and_toggles():
     detailed = get_tool_schemas(format="detailed")
     concise = get_tool_schemas(format="concise")
 
-    assert len(detailed) == 12
-    assert len(concise) == 12
+    assert len(detailed) == 13
+    assert len(concise) == 13
 
     # Check detailed has examples in description
     post_board_detailed = next(t for t in detailed if t["function"]["name"] == "post_board")
@@ -38,6 +38,13 @@ def test_tool_schemas_and_toggles():
     # Check concise does not have bulky examples
     post_board_concise = next(t for t in concise if t["function"]["name"] == "post_board")
     assert "Examples:" not in post_board_concise["function"]["description"]
+
+    # Check signal_coordinator primitive
+    sig_detailed = next(t for t in detailed if t["function"]["name"] == "signal_coordinator")
+    assert "OBJECTIVE_COMPLETE" in sig_detailed["function"]["description"]
+    assert "Examples:" in sig_detailed["function"]["description"]
+    sig_concise = next(t for t in concise if t["function"]["name"] == "signal_coordinator")
+    assert "Examples:" not in sig_concise["function"]["description"]
 
 
 def test_path_traversal_prevention(workspace: Path):
@@ -121,3 +128,20 @@ def test_discover_tools(workspace: Path):
     assert res["status"] == "success"
     names = [r["name"] for r in res["results"]]
     assert "bridge.search" in names
+
+
+def test_signal_coordinator_dispatch(workspace: Path):
+    res = dispatch_tool(
+        workspace,
+        "seat_1",
+        "signal_coordinator",
+        {
+            "signal_type": "OBJECTIVE_COMPLETE",
+            "summary": "Completed deliverables",
+            "artifact_paths": ["/workspace/shared/main.py"],
+        },
+    )
+    assert res["status"] == "success"
+    assert res["signal_type"] == "OBJECTIVE_COMPLETE"
+    assert res["summary"] == "Completed deliverables"
+    assert res["artifact_paths"] == ["/workspace/shared/main.py"]

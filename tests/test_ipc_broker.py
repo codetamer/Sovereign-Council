@@ -162,3 +162,96 @@ async def test_preview_manager(temp_workspace):
     assert status_stopped["running"] is False
 
     await broker.close()
+
+
+@pytest.mark.anyio
+async def test_dynamic_socket_lifecycle(temp_workspace):
+    broker = IPCBroker("sess_dynamic", temp_workspace)
+
+    # 1. Dynamically register seat_alpha
+    sock_alpha = await broker.register_seat_socket("sess_dynamic", "seat_alpha")
+    assert Path(sock_alpha).exists()
+    assert sock_alpha.endswith("seat_seat_alpha.sock")
+
+    # Bridge communication via dynamic socket
+    bridge_a = CouncilBridge(socket_path=sock_alpha, seat_id="seat_alpha", session_id="sess_dynamic")
+    search_res = await asyncio.to_thread(bridge_a.search, "neural networks", num_results=2)
+    assert len(search_res) == 2
+
+    # 2. Hot-add seat_beta dynamically while broker is active
+    sock_beta = await broker.register_seat_socket("sess_dynamic", "seat_beta")
+    assert Path(sock_beta).exists()
+    assert sock_beta.endswith("seat_seat_beta.sock")
+
+    bridge_b = CouncilBridge(socket_path=sock_beta, seat_id="seat_beta", session_id="sess_dynamic")
+    tickers = await asyncio.to_thread(bridge_b.market.get_tickers)
+    assert len(tickers) > 0
+
+    # 3. Unregister seat_alpha safely
+    unreg_ok = await broker.unregister_seat_socket("sess_dynamic", "seat_alpha")
+    assert unreg_ok is True
+    assert not Path(sock_alpha).exists()
+
+    # Subsequent connections to seat_alpha fail
+    with pytest.raises(Exception):
+        await asyncio.to_thread(bridge_a.search, "should fail")
+
+    # seat_beta continues running unaffected
+    tickers_b2 = await asyncio.to_thread(bridge_b.market.get_tickers)
+    assert len(tickers_b2) > 0
+
+    # Unregister already removed seat returns False
+    assert await broker.unregister_seat_socket("sess_dynamic", "seat_alpha") is False
+
+    # 4. Concurrency safety: fan-out registration and unregistration
+    seats = [f"seat_dyn_{i}" for i in range(5)]
+    sock_paths = await asyncio.gather(*(broker.register_seat_socket("sess_dynamic", s) for s in seats))
+    for sp in sock_paths:
+        assert Path(sp).exists()
+
+    unreg_results = await asyncio.gather(*(broker.unregister_seat_socket("sess_dynamic", s) for s in seats))
+    assert all(unreg_results)
+    for sp in sock_paths:
+        assert not Path(sp).exists()
+
+    await broker.close()
+
+
+@pytest.mark.anyio
+async def test_unregister_cancels_pending_firewall_requests(temp_workspace):
+    broker = IPCBroker("sess_pend_cancel", temp_workspace)
+    sock_path = await broker.register_seat_socket("sess_pend_cancel", "seat_pend")
+    bridge = CouncilBridge(socket_path=sock_path, seat_id="seat_pend", session_id="sess_pend_cancel")
+
+    order_error: list = []
+
+    async def execute_live_order():
+        try:
+            await asyncio.to_thread(
+                bridge.market.place_order, "BTC/USD", "buy", 0.01, mode="live"
+            )
+        except Exception as e:
+            order_error.append(e)
+
+    task = asyncio.create_task(execute_live_order())
+
+    # Wait until action is registered in pending
+    for _ in range(50):
+        if broker.firewall.list_pending_actions():
+            break
+        await asyncio.sleep(0.01)
+
+    assert len(broker.firewall.list_pending_actions()) == 1
+
+    # Unregister the seat while action is pending
+    await broker.unregister_seat_socket("sess_pend_cancel", "seat_pend")
+    await task
+
+    # Assert pending action was cleaned up and client received rejection/error
+    assert len(broker.firewall.list_pending_actions()) == 0
+    assert len(order_error) == 1
+    assert isinstance(order_error[0], (BridgeError, Exception))
+    assert not Path(sock_path).exists()
+
+    await broker.close()
+

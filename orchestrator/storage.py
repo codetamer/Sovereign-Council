@@ -42,11 +42,13 @@ class SessionRecord:
     objective: str
     parent_session_id: Optional[str] = None
     forked_from_seq_id: Optional[int] = None
-    status: str = "PAUSED"  # RUNNING | PAUSED | QUIET_PARKED | BUDGET_PAUSED | COMPLETED
+    status: str = "PAUSED"  # RUNNING | PAUSED | QUIET_PARKED | BUDGET_PAUSED | COMPLETED | CLOSING_WINDOW | AWAITING_REVIEW | TERMINATED
     config_json: str = "{}"
     budget_limit_usd: float = 10.0
     total_cost_usd: float = 0.0
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    auto_close_on_handoff: int = 0
+    closing_initiator_seat_id: Optional[str] = None
 
     @property
     def config(self) -> Dict[str, Any]:
@@ -77,6 +79,14 @@ class SeatRecord:
     memory_checkpoint_text: Optional[str] = None
     total_cost_usd: float = 0.0
     config_json: str = "{}"
+    status: str = "ACTIVE"  # ACTIVE | REMOVED
+    joined_at_seq_id: int = 0
+    removed_at_seq_id: Optional[int] = None
+
+    @property
+    def is_active(self) -> bool:
+        """Whether seat is currently active in the council."""
+        return self.status == "ACTIVE"
 
     @property
     def config(self) -> Dict[str, Any]:
@@ -85,6 +95,30 @@ class SeatRecord:
             return json.loads(self.config_json)
         except Exception:
             return {}
+
+
+@dataclass
+class CoordinatorMessageRecord:
+    """Represents a coordinator message record."""
+    role: str
+    content: str
+    id: Optional[int] = None
+    active_session_id: Optional[str] = None
+    tool_calls_json: str = "[]"
+    cost_usd: float = 0.0
+    created_at: Optional[str] = None
+
+    @property
+    def tool_calls(self) -> List[Dict[str, Any]]:
+        """Parsed tool calls list."""
+        try:
+            return json.loads(self.tool_calls_json)
+        except Exception:
+            return []
+
+
+# Type alias for convenience
+CoordinatorMessage = CoordinatorMessageRecord
 
 
 @dataclass
@@ -166,7 +200,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     config_json TEXT NOT NULL,
     budget_limit_usd REAL NOT NULL DEFAULT 10.0,
     total_cost_usd REAL NOT NULL DEFAULT 0.0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    auto_close_on_handoff INTEGER NOT NULL DEFAULT 0,
+    closing_initiator_seat_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS seats (
@@ -182,7 +218,20 @@ CREATE TABLE IF NOT EXISTS seats (
     memory_checkpoint_text TEXT,
     total_cost_usd REAL NOT NULL DEFAULT 0.0,
     config_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    joined_at_seq_id INTEGER NOT NULL DEFAULT 0,
+    removed_at_seq_id INTEGER,
     PRIMARY KEY (session_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS coordinator_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    role TEXT NOT NULL,
+    active_session_id TEXT,
+    content TEXT NOT NULL,
+    tool_calls_json TEXT DEFAULT '[]',
+    cost_usd REAL DEFAULT 0.0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -220,6 +269,7 @@ CREATE INDEX IF NOT EXISTS idx_events_visibility ON events(session_id, visibilit
 CREATE INDEX IF NOT EXISTS idx_events_wave ON events(session_id, wave_id);
 CREATE INDEX IF NOT EXISTS idx_ipc_session ON ipc_audit_log(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_seats_session ON seats(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_coordinator_messages_session ON coordinator_messages(active_session_id);
 """
 
 
@@ -266,7 +316,7 @@ class Storage:
         return conn
 
     def init_db(self) -> None:
-        """Initialize SQLite database with complete WAL schema and indices."""
+        """Initialize SQLite database with complete WAL schema, indices, and v2.1 automatic migrations."""
         with self._lock:
             with sqlite3.connect(str(self.db_path), timeout=10.0) as conn:
                 conn.execute("PRAGMA journal_mode = WAL;")
@@ -274,10 +324,73 @@ class Storage:
                 conn.execute("PRAGMA foreign_keys = ON;")
                 conn.execute("PRAGMA busy_timeout = 5000;")
                 conn.executescript(SQL_SCHEMA)
+                self._run_migrations(conn)
+
+    def _run_migrations(self, conn: sqlite3.Connection) -> None:
+        """Execute non-destructive schema migrations for existing databases."""
+        # 1. Sessions table migrations
+        cur = conn.execute("PRAGMA table_info(sessions);")
+        session_cols = {row[1] for row in cur.fetchall()}
+        if session_cols:
+            if "auto_close_on_handoff" not in session_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN auto_close_on_handoff INTEGER NOT NULL DEFAULT 0;")
+            if "closing_initiator_seat_id" not in session_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN closing_initiator_seat_id TEXT;")
+
+        # 2. Seats table migrations
+        cur = conn.execute("PRAGMA table_info(seats);")
+        seat_cols = {row[1] for row in cur.fetchall()}
+        if seat_cols:
+            if "status" not in seat_cols:
+                conn.execute("ALTER TABLE seats ADD COLUMN status TEXT NOT NULL DEFAULT 'ACTIVE';")
+            if "joined_at_seq_id" not in seat_cols:
+                conn.execute("ALTER TABLE seats ADD COLUMN joined_at_seq_id INTEGER NOT NULL DEFAULT 0;")
+            if "removed_at_seq_id" not in seat_cols:
+                conn.execute("ALTER TABLE seats ADD COLUMN removed_at_seq_id INTEGER;")
+
+        # 3. Coordinator messages table & index check
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS coordinator_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role TEXT NOT NULL,
+                active_session_id TEXT,
+                content TEXT NOT NULL,
+                tool_calls_json TEXT DEFAULT '[]',
+                cost_usd REAL DEFAULT 0.0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_coordinator_messages_session ON coordinator_messages(active_session_id);"
+        )
 
     # -----------------------------------------------------------------
     # Session Operations
     # -----------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_session(row: sqlite3.Row) -> SessionRecord:
+        """Convert a sqlite3.Row to SessionRecord."""
+        keys = row.keys()
+        auto_close = int(row["auto_close_on_handoff"]) if "auto_close_on_handoff" in keys and row["auto_close_on_handoff"] is not None else 0
+        closing_initiator = row["closing_initiator_seat_id"] if "closing_initiator_seat_id" in keys else None
+
+        return SessionRecord(
+            id=row["id"],
+            parent_session_id=row["parent_session_id"],
+            forked_from_seq_id=row["forked_from_seq_id"],
+            title=row["title"],
+            objective=row["objective"],
+            status=row["status"],
+            config_json=row["config_json"],
+            budget_limit_usd=float(row["budget_limit_usd"]),
+            total_cost_usd=float(row["total_cost_usd"]),
+            created_at=row["created_at"],
+            auto_close_on_handoff=auto_close,
+            closing_initiator_seat_id=closing_initiator,
+        )
 
     def create_session(
         self,
@@ -290,31 +403,46 @@ class Storage:
         forked_from_seq_id: Optional[int] = None,
         status: str = "PAUSED",
         session_id: Optional[str] = None,
+        auto_close_on_handoff: Union[bool, int] = 0,
+        closing_initiator_seat_id: Optional[str] = None,
     ) -> SessionRecord:
         """Create a new council session."""
         sess_id = id or session_id or self.session_id
         if not sess_id:
             raise ValueError("session_id or id must be provided")
         config_json = json.dumps(config or {})
+        auto_close_int = 1 if auto_close_on_handoff else 0
         with self._lock, self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             conn.execute(
                 """
                 INSERT INTO sessions (
                     id, parent_session_id, forked_from_seq_id, title, objective,
-                    status, config_json, budget_limit_usd, total_cost_usd, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, datetime('now'))
+                    status, config_json, budget_limit_usd, total_cost_usd, created_at,
+                    auto_close_on_handoff, closing_initiator_seat_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, datetime('now'), ?, ?)
                 """,
-                (sess_id, parent_session_id, forked_from_seq_id, title, objective, status, config_json, budget_limit_usd)
+                (
+                    sess_id,
+                    parent_session_id,
+                    forked_from_seq_id,
+                    title,
+                    objective,
+                    status,
+                    config_json,
+                    budget_limit_usd,
+                    auto_close_int,
+                    closing_initiator_seat_id,
+                )
             )
             conn.execute("COMMIT;")
         
         if self.session_id is None:
             self.session_id = sess_id
             
-        record = self.get_session(id)
+        record = self.get_session(sess_id)
         if not record:
-            raise RuntimeError(f"Failed to create session {id}")
+            raise RuntimeError(f"Failed to create session {sess_id}")
         return record
 
     def get_session(self, session_id: Optional[str] = None) -> Optional[SessionRecord]:
@@ -327,40 +455,13 @@ class Storage:
             row = cursor.fetchone()
             if not row:
                 return None
-            return SessionRecord(
-                id=row["id"],
-                parent_session_id=row["parent_session_id"],
-                forked_from_seq_id=row["forked_from_seq_id"],
-                title=row["title"],
-                objective=row["objective"],
-                status=row["status"],
-                config_json=row["config_json"],
-                budget_limit_usd=float(row["budget_limit_usd"]),
-                total_cost_usd=float(row["total_cost_usd"]),
-                created_at=row["created_at"],
-            )
+            return self._row_to_session(row)
 
     def list_sessions(self) -> List[SessionRecord]:
         """List all sessions in the database."""
         with self._lock, self.get_connection() as conn:
             cursor = conn.execute("SELECT * FROM sessions ORDER BY created_at DESC")
-            records = []
-            for row in cursor.fetchall():
-                records.append(
-                    SessionRecord(
-                        id=row["id"],
-                        parent_session_id=row["parent_session_id"],
-                        forked_from_seq_id=row["forked_from_seq_id"],
-                        title=row["title"],
-                        objective=row["objective"],
-                        status=row["status"],
-                        config_json=row["config_json"],
-                        budget_limit_usd=float(row["budget_limit_usd"]),
-                        total_cost_usd=float(row["total_cost_usd"]),
-                        created_at=row["created_at"],
-                    )
-                )
-            return records
+            return [self._row_to_session(row) for row in cursor.fetchall()]
 
     def update_session(
         self,
@@ -370,6 +471,8 @@ class Storage:
         objective: Optional[str] = None,
         config: Optional[Dict[str, Any]] = None,
         budget_limit_usd: Optional[float] = None,
+        auto_close_on_handoff: Optional[Union[bool, int]] = None,
+        closing_initiator_seat_id: Optional[str] = None,
     ) -> Optional[SessionRecord]:
         """Update session parameters."""
         sid = session_id or self.session_id
@@ -393,6 +496,12 @@ class Storage:
         if budget_limit_usd is not None:
             updates.append("budget_limit_usd = ?")
             params.append(budget_limit_usd)
+        if auto_close_on_handoff is not None:
+            updates.append("auto_close_on_handoff = ?")
+            params.append(1 if auto_close_on_handoff else 0)
+        if closing_initiator_seat_id is not None:
+            updates.append("closing_initiator_seat_id = ?")
+            params.append(closing_initiator_seat_id)
 
         if not updates:
             return self.get_session(sid)
@@ -406,9 +515,80 @@ class Storage:
 
         return self.get_session(sid)
 
+    def update_session_status(
+        self,
+        status: str,
+        session_id: Optional[str] = None,
+        closing_initiator_seat_id: Optional[str] = None,
+    ) -> Optional[SessionRecord]:
+        """Update session status and optionally closing initiator seat."""
+        return self.update_session(
+            session_id=session_id,
+            status=status,
+            closing_initiator_seat_id=closing_initiator_seat_id,
+        )
+
+    def set_closing_window(
+        self,
+        session_id: Optional[str] = None,
+        closing_initiator_seat_id: Optional[str] = None,
+        initiator_seat_id: Optional[str] = None,
+    ) -> Optional[SessionRecord]:
+        """Set session status to CLOSING_WINDOW and record closing initiator."""
+        sid = session_id
+        initiator = closing_initiator_seat_id or initiator_seat_id
+        if sid is not None and initiator is None and self.session_id is not None and sid != self.session_id:
+            if self.get_seat(sid, self.session_id) is not None:
+                initiator = sid
+                sid = self.session_id
+
+        return self.update_session(
+            session_id=sid or self.session_id,
+            status="CLOSING_WINDOW",
+            closing_initiator_seat_id=initiator,
+        )
+
+    def set_awaiting_review(self, session_id: Optional[str] = None) -> Optional[SessionRecord]:
+        """Set session status to AWAITING_REVIEW."""
+        return self.update_session(session_id=session_id, status="AWAITING_REVIEW")
+
+    def set_completed(self, session_id: Optional[str] = None) -> Optional[SessionRecord]:
+        """Set session status to COMPLETED."""
+        return self.update_session(session_id=session_id, status="COMPLETED")
+
+    def set_terminated(self, session_id: Optional[str] = None) -> Optional[SessionRecord]:
+        """Set session status to TERMINATED."""
+        return self.update_session(session_id=session_id, status="TERMINATED")
+
     # -----------------------------------------------------------------
     # Seat Operations
     # -----------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_seat(row: sqlite3.Row) -> SeatRecord:
+        """Convert a sqlite3.Row to SeatRecord."""
+        keys = row.keys()
+        status = row["status"] if "status" in keys and row["status"] is not None else "ACTIVE"
+        joined_at_seq_id = int(row["joined_at_seq_id"]) if "joined_at_seq_id" in keys and row["joined_at_seq_id"] is not None else 0
+        removed_at_seq_id = int(row["removed_at_seq_id"]) if "removed_at_seq_id" in keys and row["removed_at_seq_id"] is not None else None
+
+        return SeatRecord(
+            id=row["id"],
+            session_id=row["session_id"],
+            display_name=row["display_name"],
+            provider=row["provider"],
+            model_id=row["model_id"],
+            role_brief=row["role_brief"],
+            state=row["state"],
+            last_seen_seq_id=int(row["last_seen_seq_id"]),
+            context_checkpoint_seq_id=int(row["context_checkpoint_seq_id"]),
+            memory_checkpoint_text=row["memory_checkpoint_text"],
+            total_cost_usd=float(row["total_cost_usd"]),
+            config_json=row["config_json"],
+            status=status,
+            joined_at_seq_id=joined_at_seq_id,
+            removed_at_seq_id=removed_at_seq_id,
+        )
 
     def upsert_seat(
         self,
@@ -420,6 +600,9 @@ class Storage:
         session_id: Optional[str] = None,
         state: str = "PARKED",
         config: Optional[Dict[str, Any]] = None,
+        status: Optional[str] = None,
+        joined_at_seq_id: Optional[int] = None,
+        removed_at_seq_id: Optional[int] = None,
         **kwargs: Any,
     ) -> SeatRecord:
         """Insert or update a seat record."""
@@ -433,10 +616,19 @@ class Storage:
                 model_id=model_id or "gpt-4o",
                 role_brief=role_brief or "",
                 state=state,
-                config_json=config or {},
+                config_json=json.dumps(config) if isinstance(config, dict) else (config or "{}"),
+                status=status or kwargs.get("status", "ACTIVE"),
+                joined_at_seq_id=joined_at_seq_id if joined_at_seq_id is not None else kwargs.get("joined_at_seq_id", 0),
+                removed_at_seq_id=removed_at_seq_id if removed_at_seq_id is not None else kwargs.get("removed_at_seq_id", None),
             )
         else:
             seat_record = seat
+            if status is not None:
+                seat_record.status = status
+            if joined_at_seq_id is not None:
+                seat_record.joined_at_seq_id = joined_at_seq_id
+            if removed_at_seq_id is not None:
+                seat_record.removed_at_seq_id = removed_at_seq_id
 
         sid = seat_record.session_id or self.session_id
         if not sid:
@@ -449,8 +641,8 @@ class Storage:
                 INSERT INTO seats (
                     id, session_id, display_name, provider, model_id, role_brief,
                     state, last_seen_seq_id, context_checkpoint_seq_id, memory_checkpoint_text,
-                    total_cost_usd, config_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    total_cost_usd, config_json, status, joined_at_seq_id, removed_at_seq_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id, id) DO UPDATE SET
                     display_name = excluded.display_name,
                     provider = excluded.provider,
@@ -461,81 +653,161 @@ class Storage:
                     context_checkpoint_seq_id = excluded.context_checkpoint_seq_id,
                     memory_checkpoint_text = excluded.memory_checkpoint_text,
                     total_cost_usd = excluded.total_cost_usd,
-                    config_json = excluded.config_json
+                    config_json = excluded.config_json,
+                    status = excluded.status,
+                    joined_at_seq_id = excluded.joined_at_seq_id,
+                    removed_at_seq_id = excluded.removed_at_seq_id
                 """,
                 (
-                    seat.id,
+                    seat_record.id,
                     sid,
-                    seat.display_name,
-                    seat.provider,
-                    seat.model_id,
-                    seat.role_brief,
-                    seat.state,
-                    seat.last_seen_seq_id,
-                    seat.context_checkpoint_seq_id,
-                    seat.memory_checkpoint_text,
-                    seat.total_cost_usd,
-                    seat.config_json,
+                    seat_record.display_name,
+                    seat_record.provider,
+                    seat_record.model_id,
+                    seat_record.role_brief,
+                    seat_record.state,
+                    seat_record.last_seen_seq_id,
+                    seat_record.context_checkpoint_seq_id,
+                    seat_record.memory_checkpoint_text,
+                    seat_record.total_cost_usd,
+                    seat_record.config_json,
+                    seat_record.status,
+                    seat_record.joined_at_seq_id,
+                    seat_record.removed_at_seq_id,
                 )
             )
             conn.execute("COMMIT;")
         
-        record = self.get_seat(seat.id, sid)
+        record = self.get_seat(seat_record.id, sid)
         if not record:
-            raise RuntimeError(f"Failed to upsert seat {seat.id}")
+            raise RuntimeError(f"Failed to upsert seat {seat_record.id}")
         return record
 
-    def get_seat(self, seat_id: str, session_id: Optional[str] = None) -> Optional[SeatRecord]:
+    def add_seat_record(
+        self,
+        seat: Union[SeatRecord, str],
+        display_name: Optional[str] = None,
+        provider: Optional[str] = None,
+        model_id: Optional[str] = None,
+        role_brief: Optional[str] = None,
+        session_id: Optional[str] = None,
+        joined_at_seq_id: Optional[int] = None,
+        config: Optional[Dict[str, Any]] = None,
+        state: str = "PARKED",
+        status: str = "ACTIVE",
+        **kwargs: Any,
+    ) -> SeatRecord:
+        """Hot-add an active seat to a council session."""
+        sid = (seat.session_id if isinstance(seat, SeatRecord) else None) or session_id or self.session_id
+        if not sid:
+            raise ValueError("session_id must be provided")
+
+        if joined_at_seq_id is None:
+            joined_at_seq_id = self.get_latest_seq_id(sid)
+
+        if isinstance(seat, str):
+            return self.upsert_seat(
+                seat=seat,
+                display_name=display_name,
+                provider=provider,
+                model_id=model_id,
+                role_brief=role_brief,
+                session_id=sid,
+                state=state,
+                config=config,
+                status=status,
+                joined_at_seq_id=joined_at_seq_id,
+                removed_at_seq_id=None,
+                **kwargs,
+            )
+        else:
+            seat.session_id = sid
+            seat.status = status
+            seat.joined_at_seq_id = joined_at_seq_id
+            seat.removed_at_seq_id = None
+            return self.upsert_seat(seat)
+
+    def soft_remove_seat(
+        self,
+        seat_id: str,
+        session_id: Optional[str] = None,
+        removed_at_seq_id: Optional[int] = None,
+    ) -> Optional[SeatRecord]:
+        """Hot-remove (soft delete) a seat by setting status='REMOVED' and removed_at_seq_id."""
+        sid = session_id or self.session_id
+        if not sid:
+            raise ValueError("session_id must be provided")
+
+        if removed_at_seq_id is None:
+            removed_at_seq_id = self.get_latest_seq_id(sid)
+
+        with self._lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                UPDATE seats
+                SET status = 'REMOVED', removed_at_seq_id = ?, state = 'PARKED'
+                WHERE session_id = ? AND id = ?
+                """,
+                (removed_at_seq_id, sid, seat_id)
+            )
+            conn.execute("COMMIT;")
+
+        return self.get_seat(seat_id, sid)
+
+    def get_seat(
+        self,
+        seat_id: str,
+        session_id: Optional[str] = None,
+        active_only: bool = False,
+    ) -> Optional[SeatRecord]:
         """Retrieve a specific seat by ID."""
         sid = session_id or self.session_id
         if not sid:
             return None
         with self._lock, self.get_connection() as conn:
-            cursor = conn.execute("SELECT * FROM seats WHERE session_id = ? AND id = ?", (sid, seat_id))
+            if active_only:
+                cursor = conn.execute(
+                    "SELECT * FROM seats WHERE session_id = ? AND id = ? AND status = 'ACTIVE'",
+                    (sid, seat_id)
+                )
+            else:
+                cursor = conn.execute(
+                    "SELECT * FROM seats WHERE session_id = ? AND id = ?",
+                    (sid, seat_id)
+                )
             row = cursor.fetchone()
             if not row:
                 return None
-            return SeatRecord(
-                id=row["id"],
-                session_id=row["session_id"],
-                display_name=row["display_name"],
-                provider=row["provider"],
-                model_id=row["model_id"],
-                role_brief=row["role_brief"],
-                state=row["state"],
-                last_seen_seq_id=int(row["last_seen_seq_id"]),
-                context_checkpoint_seq_id=int(row["context_checkpoint_seq_id"]),
-                memory_checkpoint_text=row["memory_checkpoint_text"],
-                total_cost_usd=float(row["total_cost_usd"]),
-                config_json=row["config_json"],
-            )
+            return self._row_to_seat(row)
 
-    def list_seats(self, session_id: Optional[str] = None) -> List[SeatRecord]:
-        """List all seats in a session."""
+    def list_seats(
+        self,
+        session_id: Optional[str] = None,
+        active_only: bool = False,
+        status: Optional[str] = None,
+    ) -> List[SeatRecord]:
+        """List seats in a session, with optional filtering for active seats."""
         sid = session_id or self.session_id
         if not sid:
             return []
+        conditions = ["session_id = ?"]
+        params: List[Any] = [sid]
+
+        if status is not None:
+            conditions.append("status = ?")
+            params.append(status)
+        elif active_only:
+            conditions.append("status = 'ACTIVE'")
+
+        sql = f"SELECT * FROM seats WHERE {' AND '.join(conditions)} ORDER BY id ASC"
         with self._lock, self.get_connection() as conn:
-            cursor = conn.execute("SELECT * FROM seats WHERE session_id = ? ORDER BY id ASC", (sid,))
-            records = []
-            for row in cursor.fetchall():
-                records.append(
-                    SeatRecord(
-                        id=row["id"],
-                        session_id=row["session_id"],
-                        display_name=row["display_name"],
-                        provider=row["provider"],
-                        model_id=row["model_id"],
-                        role_brief=row["role_brief"],
-                        state=row["state"],
-                        last_seen_seq_id=int(row["last_seen_seq_id"]),
-                        context_checkpoint_seq_id=int(row["context_checkpoint_seq_id"]),
-                        memory_checkpoint_text=row["memory_checkpoint_text"],
-                        total_cost_usd=float(row["total_cost_usd"]),
-                        config_json=row["config_json"],
-                    )
-                )
-            return records
+            cursor = conn.execute(sql, tuple(params))
+            return [self._row_to_seat(row) for row in cursor.fetchall()]
+
+    def get_active_seats(self, session_id: Optional[str] = None) -> List[SeatRecord]:
+        """Retrieve only ACTIVE seats for a session."""
+        return self.list_seats(session_id=session_id, active_only=True)
 
     def update_seat_state(self, seat_id: str, state: str, session_id: Optional[str] = None) -> None:
         """Update a seat's operational state (PARKED, QUEUED, THINKING, EXECUTING, ERROR)."""
@@ -969,6 +1241,105 @@ class Storage:
             return records
 
     # -----------------------------------------------------------------
+    # Coordinator Messages Operations
+    # -----------------------------------------------------------------
+
+    def record_coordinator_message(
+        self,
+        role: str,
+        content: str,
+        active_session_id: Optional[str] = None,
+        tool_calls: Optional[Union[List[Any], str]] = None,
+        cost_usd: float = 0.0,
+        session_id: Optional[str] = None,
+    ) -> CoordinatorMessageRecord:
+        """Record a coordinator message into the coordinator_messages table."""
+        sess_id = active_session_id or session_id or self.session_id
+
+        if isinstance(tool_calls, str):
+            tool_calls_json = tool_calls
+        elif tool_calls is not None:
+            try:
+                tool_calls_json = json.dumps(tool_calls)
+            except Exception:
+                tool_calls_json = json.dumps(str(tool_calls))
+        else:
+            tool_calls_json = "[]"
+
+        with self._lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            cursor = conn.execute(
+                """
+                INSERT INTO coordinator_messages (
+                    role, active_session_id, content, tool_calls_json, cost_usd, created_at
+                ) VALUES (?, ?, ?, ?, ?, datetime('now'))
+                """,
+                (role, sess_id, content, tool_calls_json, cost_usd)
+            )
+            msg_id = cursor.lastrowid
+            conn.execute("COMMIT;")
+
+        msg = self.get_coordinator_message(msg_id)
+        if not msg:
+            raise RuntimeError(f"Failed to retrieve coordinator message id={msg_id}")
+        return msg
+
+    def get_coordinator_message(self, message_id: int) -> Optional[CoordinatorMessageRecord]:
+        """Retrieve a specific coordinator message by its primary key ID."""
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.execute("SELECT * FROM coordinator_messages WHERE id = ?", (message_id,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return self._row_to_coordinator_message(row)
+
+    def get_coordinator_messages(
+        self,
+        active_session_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        limit: Optional[int] = None,
+        since_id: Optional[int] = None,
+        all_sessions: bool = False,
+    ) -> List[CoordinatorMessageRecord]:
+        """Retrieve coordinator messages with optional session and cursor filters."""
+        conditions = []
+        params: List[Any] = []
+
+        if not all_sessions:
+            sid = active_session_id or session_id or self.session_id
+            if sid is not None:
+                conditions.append("(active_session_id = ? OR active_session_id IS NULL)")
+                params.append(sid)
+
+        if since_id is not None:
+            conditions.append("id > ?")
+            params.append(since_id)
+
+        sql = "SELECT * FROM coordinator_messages"
+        if conditions:
+            sql += f" WHERE {' AND '.join(conditions)}"
+        sql += " ORDER BY id ASC"
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.execute(sql, tuple(params))
+            return [self._row_to_coordinator_message(row) for row in cursor.fetchall()]
+
+    @staticmethod
+    def _row_to_coordinator_message(row: sqlite3.Row) -> CoordinatorMessageRecord:
+        """Convert a sqlite3.Row to CoordinatorMessageRecord."""
+        return CoordinatorMessageRecord(
+            id=int(row["id"]),
+            role=row["role"],
+            active_session_id=row["active_session_id"],
+            content=row["content"],
+            tool_calls_json=row["tool_calls_json"] or "[]",
+            cost_usd=float(row["cost_usd"] or 0.0),
+            created_at=row["created_at"],
+        )
+
+    # -----------------------------------------------------------------
     # Cost Accounting & Budget Metrics
     # -----------------------------------------------------------------
 
@@ -1126,8 +1497,9 @@ class Storage:
                 """
                 INSERT INTO sessions (
                     id, parent_session_id, forked_from_seq_id, title, objective,
-                    status, config_json, budget_limit_usd, total_cost_usd, created_at
-                ) VALUES (?, ?, ?, ?, ?, 'PAUSED', ?, ?, ?, datetime('now'))
+                    status, config_json, budget_limit_usd, total_cost_usd, created_at,
+                    auto_close_on_handoff, closing_initiator_seat_id
+                ) VALUES (?, ?, ?, ?, ?, 'PAUSED', ?, ?, ?, datetime('now'), ?, NULL)
                 """,
                 (
                     new_sid,
@@ -1138,12 +1510,30 @@ class Storage:
                     source_session.config_json,
                     source_session.budget_limit_usd,
                     total_fork_cost,
+                    source_session.auto_close_on_handoff,
                 )
             )
 
             # Insert seats with PARKED state and adjusted costs
             for st in copied_seats:
                 seat_id = st["id"]
+                st_keys = st.keys()
+                st_joined = int(st["joined_at_seq_id"]) if "joined_at_seq_id" in st_keys and st["joined_at_seq_id"] is not None else 0
+                st_removed = int(st["removed_at_seq_id"]) if "removed_at_seq_id" in st_keys and st["removed_at_seq_id"] is not None else None
+                st_status = st["status"] if "status" in st_keys and st["status"] is not None else "ACTIVE"
+
+                # If seat joined after target_seq_id, it did not exist yet at fork point
+                if st_joined > target_seq_id:
+                    continue
+
+                # If seat was removed after target_seq_id, at fork point it was still ACTIVE
+                if st_removed is not None and st_removed > target_seq_id:
+                    seat_fork_status = "ACTIVE"
+                    seat_fork_removed = None
+                else:
+                    seat_fork_status = st_status
+                    seat_fork_removed = st_removed
+
                 st_cost = seat_fork_costs.get(seat_id, 0.0)
                 last_seen = min(int(st["last_seen_seq_id"]), target_seq_id)
                 new_conn.execute(
@@ -1151,8 +1541,8 @@ class Storage:
                     INSERT INTO seats (
                         id, session_id, display_name, provider, model_id, role_brief,
                         state, last_seen_seq_id, context_checkpoint_seq_id, memory_checkpoint_text,
-                        total_cost_usd, config_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'PARKED', ?, ?, ?, ?, ?)
+                        total_cost_usd, config_json, status, joined_at_seq_id, removed_at_seq_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'PARKED', ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         seat_id,
@@ -1166,6 +1556,9 @@ class Storage:
                         st["memory_checkpoint_text"],
                         st_cost,
                         st["config_json"],
+                        seat_fork_status,
+                        st_joined,
+                        seat_fork_removed,
                     )
                 )
 
@@ -1216,6 +1609,28 @@ class Storage:
                         r["firewall_decision"],
                         r["latency_ms"],
                         r["created_at"],
+                    )
+                )
+
+            # Insert cloned coordinator messages for this session
+            coord_cursor = conn.execute(
+                "SELECT * FROM coordinator_messages WHERE active_session_id = ? ORDER BY id ASC",
+                (session_id,)
+            )
+            for cmsg in coord_cursor.fetchall():
+                new_conn.execute(
+                    """
+                    INSERT INTO coordinator_messages (
+                        role, active_session_id, content, tool_calls_json, cost_usd, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cmsg["role"],
+                        new_sid,
+                        cmsg["content"],
+                        cmsg["tool_calls_json"],
+                        cmsg["cost_usd"],
+                        cmsg["created_at"],
                     )
                 )
 
@@ -1410,6 +1825,50 @@ class Storage:
         """Asynchronously fork a session."""
         return await asyncio.to_thread(self.fork_session, *args, **kwargs)
 
+    async def async_update_session_status(self, *args, **kwargs) -> Optional[SessionRecord]:
+        """Asynchronously update session status."""
+        return await asyncio.to_thread(self.update_session_status, *args, **kwargs)
+
+    async def async_set_closing_window(self, *args, **kwargs) -> Optional[SessionRecord]:
+        """Asynchronously set session closing window."""
+        return await asyncio.to_thread(self.set_closing_window, *args, **kwargs)
+
+    async def async_set_awaiting_review(self, *args, **kwargs) -> Optional[SessionRecord]:
+        """Asynchronously set session awaiting review."""
+        return await asyncio.to_thread(self.set_awaiting_review, *args, **kwargs)
+
+    async def async_set_completed(self, *args, **kwargs) -> Optional[SessionRecord]:
+        """Asynchronously set session completed."""
+        return await asyncio.to_thread(self.set_completed, *args, **kwargs)
+
+    async def async_set_terminated(self, *args, **kwargs) -> Optional[SessionRecord]:
+        """Asynchronously set session terminated."""
+        return await asyncio.to_thread(self.set_terminated, *args, **kwargs)
+
+    async def async_add_seat_record(self, *args, **kwargs) -> SeatRecord:
+        """Asynchronously hot-add a seat."""
+        return await asyncio.to_thread(self.add_seat_record, *args, **kwargs)
+
+    async def async_soft_remove_seat(self, *args, **kwargs) -> Optional[SeatRecord]:
+        """Asynchronously soft-remove a seat."""
+        return await asyncio.to_thread(self.soft_remove_seat, *args, **kwargs)
+
+    async def async_get_active_seats(self, *args, **kwargs) -> List[SeatRecord]:
+        """Asynchronously get active seats."""
+        return await asyncio.to_thread(self.get_active_seats, *args, **kwargs)
+
+    async def async_record_coordinator_message(self, *args, **kwargs) -> CoordinatorMessageRecord:
+        """Asynchronously record a coordinator message."""
+        return await asyncio.to_thread(self.record_coordinator_message, *args, **kwargs)
+
+    async def async_get_coordinator_message(self, *args, **kwargs) -> Optional[CoordinatorMessageRecord]:
+        """Asynchronously get a coordinator message by ID."""
+        return await asyncio.to_thread(self.get_coordinator_message, *args, **kwargs)
+
+    async def async_get_coordinator_messages(self, *args, **kwargs) -> List[CoordinatorMessageRecord]:
+        """Asynchronously get coordinator messages."""
+        return await asyncio.to_thread(self.get_coordinator_messages, *args, **kwargs)
+
 
 # =====================================================================
 # Dedicated Asynchronous Facade
@@ -1499,6 +1958,39 @@ class AsyncStorage:
 
     async def fork_session(self, *args, **kwargs) -> str:
         return await self._sync_storage.async_fork_session(*args, **kwargs)
+
+    async def update_session_status(self, *args, **kwargs) -> Optional[SessionRecord]:
+        return await self._sync_storage.async_update_session_status(*args, **kwargs)
+
+    async def set_closing_window(self, *args, **kwargs) -> Optional[SessionRecord]:
+        return await self._sync_storage.async_set_closing_window(*args, **kwargs)
+
+    async def set_awaiting_review(self, *args, **kwargs) -> Optional[SessionRecord]:
+        return await self._sync_storage.async_set_awaiting_review(*args, **kwargs)
+
+    async def set_completed(self, *args, **kwargs) -> Optional[SessionRecord]:
+        return await self._sync_storage.async_set_completed(*args, **kwargs)
+
+    async def set_terminated(self, *args, **kwargs) -> Optional[SessionRecord]:
+        return await self._sync_storage.async_set_terminated(*args, **kwargs)
+
+    async def add_seat_record(self, *args, **kwargs) -> SeatRecord:
+        return await self._sync_storage.async_add_seat_record(*args, **kwargs)
+
+    async def soft_remove_seat(self, *args, **kwargs) -> Optional[SeatRecord]:
+        return await self._sync_storage.async_soft_remove_seat(*args, **kwargs)
+
+    async def get_active_seats(self, *args, **kwargs) -> List[SeatRecord]:
+        return await self._sync_storage.async_get_active_seats(*args, **kwargs)
+
+    async def record_coordinator_message(self, *args, **kwargs) -> CoordinatorMessageRecord:
+        return await self._sync_storage.async_record_coordinator_message(*args, **kwargs)
+
+    async def get_coordinator_message(self, *args, **kwargs) -> Optional[CoordinatorMessageRecord]:
+        return await self._sync_storage.async_get_coordinator_message(*args, **kwargs)
+
+    async def get_coordinator_messages(self, *args, **kwargs) -> List[CoordinatorMessageRecord]:
+        return await self._sync_storage.async_get_coordinator_messages(*args, **kwargs)
 
 
 # =====================================================================

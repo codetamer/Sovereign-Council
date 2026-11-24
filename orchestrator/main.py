@@ -11,6 +11,7 @@ FastAPI Application providing:
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import datetime
 import json
 import mimetypes
@@ -89,6 +90,29 @@ class ForkSessionRequest(BaseModel):
     target_seq_id: int
     new_session_id: Optional[str] = None
     title: Optional[str] = None
+
+
+class CoordinatorMessageRequest(BaseModel):
+    message: str
+    active_session_id: Optional[str] = None
+
+
+class HandoffResolveRequest(BaseModel):
+    action: str  # "accept" | "reopen"
+    note: Optional[str] = None
+
+
+class HotAddSeatRequest(BaseModel):
+    display_name: str
+    provider: str = "anthropic"
+    model_id: str = "claude-3-7-sonnet-latest"
+    role_brief: str = "Autonomous Council Member"
+    config: Dict[str, Any] = Field(default_factory=dict)
+    onboarding_mode: str = "full_public"
+
+
+class HotRemoveSeatRequest(BaseModel):
+    reason: Optional[str] = ""
 
 
 # ==============================================================================
@@ -226,6 +250,7 @@ class WebSocketHub:
     def __init__(self) -> None:
         self.session_connections: Dict[str, Set[WebSocket]] = {}
         self.global_connections: Set[WebSocket] = set()
+        self.coordinator_connections: Set[WebSocket] = set()
         self._lock = asyncio.Lock()
 
     async def connect(self, websocket: WebSocket, session_id: Optional[str] = None) -> None:
@@ -245,6 +270,32 @@ class WebSocketHub:
                 if not self.session_connections[session_id]:
                     del self.session_connections[session_id]
             self.global_connections.discard(websocket)
+            self.coordinator_connections.discard(websocket)
+
+    async def connect_coordinator(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        async with self._lock:
+            self.coordinator_connections.add(websocket)
+
+    async def disconnect_coordinator(self, websocket: WebSocket) -> None:
+        async with self._lock:
+            self.coordinator_connections.discard(websocket)
+
+    async def broadcast_coordinator(self, message: Dict[str, Any]) -> None:
+        """Broadcast payload to all sockets listening on coordinator websocket."""
+        payload_str = json.dumps(message)
+        dead: List[WebSocket] = []
+        async with self._lock:
+            targets = list(self.coordinator_connections)
+        for ws in targets:
+            try:
+                await ws.send_text(payload_str)
+            except Exception:
+                dead.append(ws)
+        if dead:
+            async with self._lock:
+                for ws in dead:
+                    self.coordinator_connections.discard(ws)
 
     async def broadcast_to_session(self, session_id: str, message: Dict[str, Any]) -> None:
         """Broadcast payload to all sockets listening on session_id and global listeners."""
@@ -288,15 +339,84 @@ class WebSocketHub:
 
 hub = WebSocketHub()
 
+# Global CouncilManager & ControlPlaneCoordinator Singletons
+council_manager = None
+control_coordinator = None
+
+
+async def handle_manager_event(event: Dict[str, Any]) -> None:
+    """Callback for CouncilManager events."""
+    session_id = event.get("session_id")
+    if session_id:
+        await hub.broadcast_to_session(session_id, event)
+    ev_type = event.get("type") or event.get("event_type")
+    if ev_type in (
+        "CLOSING_WINDOW",
+        "AWAITING_REVIEW",
+        "COORDINATOR_PETITION",
+        "MUTATION_BADGE",
+        "HANDOFF_CARD",
+        "SEAT_JOINED",
+        "SEAT_REMOVED",
+    ):
+        await hub.broadcast_coordinator(event)
+
+
+def get_council_manager():
+    """Retrieve or initialize CouncilManager singleton, adhering to current WORKSPACES_DIR."""
+    global council_manager
+    from orchestrator.manager import CouncilManager
+    if council_manager is None or getattr(council_manager, "workspaces_dir", None) != WORKSPACES_DIR:
+        council_manager = CouncilManager(
+            base_dir=BASE_DIR,
+            workspaces_dir=WORKSPACES_DIR,
+            event_broadcaster=handle_manager_event,
+        )
+    return council_manager
+
+
+def get_coordinator():
+    """Retrieve or initialize ControlPlaneCoordinator singleton."""
+    global control_coordinator
+    from orchestrator.coordinator import ControlPlaneCoordinator
+    mgr = get_council_manager()
+    if control_coordinator is None or getattr(control_coordinator, "manager", None) != mgr:
+        control_coordinator = ControlPlaneCoordinator(
+            manager=mgr,
+            provider_name="mock",
+            model_id="claude-3-7-sonnet-latest",
+            arenas_dir=ARENAS_DIR,
+        )
+    return control_coordinator
+
 
 # ==============================================================================
 # FastAPI Application Configuration
 # ==============================================================================
 
+@asynccontextmanager
+async def app_lifespan(app: FastAPI):
+    # Startup: recover paused/awaiting-review councils
+    try:
+        mgr = get_council_manager()
+        await mgr.startup_recovery()
+    except Exception as e:
+        print(f"[Warning] CouncilManager startup recovery failed: {e}")
+    yield
+    # Shutdown: graceful teardown of all active councils
+    global council_manager
+    if council_manager is not None:
+        try:
+            await council_manager.shutdown_all()
+        except Exception as e:
+            print(f"[Warning] CouncilManager shutdown failed: {e}")
+
+
 app = FastAPI(
     title="Sovereign Multi-Seat AI Council — Observer God-View API",
     description="Observer God-View server, real-time WebSocket hub, and Live Playground Stage proxy.",
     version="1.0.0",
+    lifespan=app_lifespan,
 )
 
 app.add_middleware(
@@ -625,9 +745,14 @@ async def pause_session(session_id: str) -> Dict[str, Any]:
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute("UPDATE sessions SET status = 'PAUSED' WHERE id = ?", (session_id,))
-        conn.commit()
+    mgr = get_council_manager()
+    runtime = mgr.get_council(session_id)
+    if runtime:
+        await mgr.pause_council(session_id)
+    else:
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("UPDATE sessions SET status = 'PAUSED' WHERE id = ?", (session_id,))
+            conn.commit()
 
     await hub.broadcast_to_session(session_id, {
         "type": "SESSION_STATE",
@@ -644,9 +769,14 @@ async def resume_session(session_id: str) -> Dict[str, Any]:
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute("UPDATE sessions SET status = 'RUNNING' WHERE id = ?", (session_id,))
-        conn.commit()
+    mgr = get_council_manager()
+    runtime = mgr.get_council(session_id)
+    if runtime:
+        await mgr.resume_council(session_id)
+    else:
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("UPDATE sessions SET status = 'RUNNING' WHERE id = ?", (session_id,))
+            conn.commit()
 
     await hub.broadcast_to_session(session_id, {
         "type": "SESSION_STATE",
@@ -662,6 +792,11 @@ async def step_session(session_id: str) -> Dict[str, Any]:
     db_path = get_db_path(session_id)
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
+
+    mgr = get_council_manager()
+    runtime = mgr.get_council(session_id)
+    if runtime:
+        await mgr.step_council(session_id)
 
     await hub.broadcast_to_session(session_id, {
         "type": "SESSION_STEP",
@@ -685,6 +820,150 @@ async def fork_session(session_id: str, req: ForkSessionRequest) -> Dict[str, An
         "forked_session_id": new_sid,
         "target_seq_id": req.target_seq_id,
     }
+
+
+# ==============================================================================
+# REST API: v2.1 Upward Handoff & Hot Mutation Endpoints
+# ==============================================================================
+
+@app.post("/api/sessions/{session_id}/handoff/resolve")
+async def resolve_handoff(session_id: str, req: HandoffResolveRequest) -> Dict[str, Any]:
+    """Resolve executive handoff: accept & archive or reopen with note."""
+    mgr = get_council_manager()
+    if req.action == "accept":
+        res = await mgr.end_council(session_id, mode="graceful", generate_debrief=True)
+        await hub.broadcast_to_session(session_id, {
+            "type": "SESSION_STATE",
+            "session_id": session_id,
+            "status": "COMPLETED",
+        })
+        await hub.broadcast_coordinator({
+            "type": "MUTATION_BADGE",
+            "type_name": "control",
+            "text": f"Council {session_id} accepted & archived (COMPLETED).",
+            "session_id": session_id,
+        })
+        return {"status": "ok", "session_status": "COMPLETED", "debrief": res}
+    elif req.action == "reopen":
+        await mgr.control_council(session_id, "reopen")
+        if req.note:
+            await mgr.broadcast_message(session_id, f"[OBSERVER NOTE] Council reopened: {req.note}")
+        await hub.broadcast_to_session(session_id, {
+            "type": "SESSION_STATE",
+            "session_id": session_id,
+            "status": "RUNNING",
+        })
+        await hub.broadcast_coordinator({
+            "type": "MUTATION_BADGE",
+            "type_name": "control",
+            "text": f"Council {session_id} reopened with note: {req.note or 'No note'}",
+            "session_id": session_id,
+        })
+        return {"status": "ok", "session_status": "RUNNING", "note": req.note}
+    else:
+        raise HTTPException(status_code=400, detail="Action must be 'accept' or 'reopen'")
+
+
+@app.post("/api/sessions/{session_id}/seats/hot-add")
+async def hot_add_seat(session_id: str, req: HotAddSeatRequest) -> Dict[str, Any]:
+    """Hot-add a seat dynamically to a running or active council."""
+    mgr = get_council_manager()
+    try:
+        seat_info = await mgr.add_seat(
+            session_id=session_id,
+            display_name=req.display_name,
+            provider=req.provider,
+            model_id=req.model_id,
+            role_brief=req.role_brief,
+            config=req.config,
+            onboarding_mode=req.onboarding_mode,
+        )
+        await hub.broadcast_coordinator({
+            "type": "MUTATION_BADGE",
+            "type_name": "add",
+            "text": f"Hot-added Seat '{req.display_name}' ({seat_info.get('seat_id', '')}) to council {session_id}",
+            "seat_id": seat_info.get("seat_id"),
+            "session_id": session_id,
+        })
+        return {"status": "ok", "seat": seat_info}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to hot-add seat: {e}")
+
+
+@app.post("/api/sessions/{session_id}/seats/{seat_id}/hot-remove")
+async def hot_remove_seat(session_id: str, seat_id: str, req: HotRemoveSeatRequest = HotRemoveSeatRequest()) -> Dict[str, Any]:
+    """Hot-remove (retire) a seat dynamically from an active council."""
+    mgr = get_council_manager()
+    try:
+        res = await mgr.remove_seat(session_id=session_id, seat_id=seat_id, reason=req.reason or "")
+        await hub.broadcast_coordinator({
+            "type": "MUTATION_BADGE",
+            "type_name": "remove",
+            "text": f"Retired Seat '{seat_id}' from council {session_id}",
+            "seat_id": seat_id,
+            "session_id": session_id,
+        })
+        return {"status": "ok", "result": res}
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to remove seat: {e}")
+
+
+# ==============================================================================
+# REST API: Coordinator Command Plane Endpoints
+# ==============================================================================
+
+@app.post("/api/coordinator/message")
+async def post_coordinator_message(req: CoordinatorMessageRequest) -> Dict[str, Any]:
+    """Process message through ControlPlaneCoordinator."""
+    coord = get_coordinator()
+    result = await coord.process_user_message(req.message, req.active_session_id)
+
+    # Broadcast coordinator message to WebSocket
+    await hub.broadcast_coordinator({
+        "type": "COORDINATOR_MESSAGE",
+        "role": "coordinator",
+        "content": result.get("response", ""),
+        "tool_calls": result.get("tool_calls", []),
+        "cost_usd": result.get("cost_usd", 0.0),
+        "active_session_id": req.active_session_id,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    })
+
+    # Broadcast launch card or mutation badges if tools were invoked
+    for tc in result.get("tool_calls", []):
+        tname = tc.get("name")
+        targs = tc.get("arguments", {})
+        if tname == "create_council":
+            await hub.broadcast_coordinator({
+                "type": "LAUNCH_CARD",
+                "card": targs,
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            })
+        elif tname in ("add_seat", "remove_seat", "control_council", "end_council"):
+            await hub.broadcast_coordinator({
+                "type": "MUTATION_BADGE",
+                "type_name": "add" if tname == "add_seat" else ("remove" if tname == "remove_seat" else "control"),
+                "text": f"Executed tool: {tname}",
+                "details": targs,
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            })
+
+    return result
+
+
+@app.get("/api/coordinator/history")
+async def get_coordinator_history(
+    active_session_id: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    all_sessions: bool = Query(True),
+) -> List[Dict[str, Any]]:
+    """Retrieve coordinator conversation history from coordinator_messages."""
+    coord = get_coordinator()
+    return await coord.get_history(active_session_id=active_session_id, limit=limit, all_sessions=all_sessions)
 
 
 # ==============================================================================
@@ -1366,8 +1645,63 @@ async def serve_live_stage(session_id: str, filepath: str = "") -> Response:
 
 
 # ==============================================================================
-# WebSocket Real-Time Endpoint
+# WebSocket Real-Time Endpoints
 # ==============================================================================
+
+@app.websocket("/ws/coordinator")
+async def coordinator_websocket_endpoint(websocket: WebSocket) -> None:
+    """Real-time WebSocket for streaming Coordinator messages, Launch Cards, mutation badges, non-blocking petitions, and Handoff Cards."""
+    await hub.connect_coordinator(websocket)
+    try:
+        await websocket.send_text(json.dumps({
+            "type": "CONNECTED_COORDINATOR",
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }))
+        while True:
+            text = await websocket.receive_text()
+            try:
+                msg = json.loads(text)
+                action = msg.get("action")
+                if action == "ping":
+                    await websocket.send_text(json.dumps({"type": "pong"}))
+                elif action == "message":
+                    user_msg = msg.get("message", "")
+                    active_sid = msg.get("active_session_id")
+                    coord = get_coordinator()
+                    res = await coord.process_user_message(user_msg, active_sid)
+                    await websocket.send_text(json.dumps({
+                        "type": "COORDINATOR_MESSAGE",
+                        "role": "coordinator",
+                        "content": res.get("response", ""),
+                        "tool_calls": res.get("tool_calls", []),
+                        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    }))
+            except Exception as e:
+                await websocket.send_text(json.dumps({"type": "ERROR", "message": str(e)}))
+    except WebSocketDisconnect:
+        await hub.disconnect_coordinator(websocket)
+    except Exception:
+        await hub.disconnect_coordinator(websocket)
+
+
+@app.websocket("/ws")
+async def global_websocket_endpoint(websocket: WebSocket) -> None:
+    """Global WebSocket connection for overall session list monitoring."""
+    await hub.connect(websocket, None)
+    try:
+        await websocket.send_text(json.dumps({
+            "type": "CONNECTED_GLOBAL",
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
+        }))
+        while True:
+            text = await websocket.receive_text()
+            if text == "ping":
+                await websocket.send_text("pong")
+    except WebSocketDisconnect:
+        await hub.disconnect(websocket, None)
+    except Exception:
+        await hub.disconnect(websocket, None)
+
 
 @app.websocket("/ws/{session_id}")
 async def session_websocket_endpoint(websocket: WebSocket, session_id: str) -> None:
@@ -1426,25 +1760,6 @@ async def session_websocket_endpoint(websocket: WebSocket, session_id: str) -> N
         await hub.disconnect(websocket, session_id)
     except Exception as e:
         await hub.disconnect(websocket, session_id)
-
-
-@app.websocket("/ws")
-async def global_websocket_endpoint(websocket: WebSocket) -> None:
-    """Global WebSocket connection for overall session list monitoring."""
-    await hub.connect(websocket, None)
-    try:
-        await websocket.send_text(json.dumps({
-            "type": "CONNECTED_GLOBAL",
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
-        }))
-        while True:
-            text = await websocket.receive_text()
-            if text == "ping":
-                await websocket.send_text("pong")
-    except WebSocketDisconnect:
-        await hub.disconnect(websocket, None)
-    except Exception:
-        await hub.disconnect(websocket, None)
 
 
 # ==============================================================================
