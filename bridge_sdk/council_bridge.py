@@ -1,0 +1,625 @@
+"""
+Sovereign Council — Council Bridge SDK
+======================================
+Read-only Python client mounted inside ephemeral bwrap sandboxes.
+Provides typed access to host-brokered external capabilities over
+the `/run/council.sock` Unix domain socket:
+  - bridge.search
+  - bridge.fetch
+  - bridge.papers
+  - bridge.browser
+  - bridge.market
+  - bridge.mcp
+  - bridge.preview
+
+Zero external dependencies (uses standard library only: socket, json, etc.).
+"""
+
+import os
+import sys
+import json
+import time
+import uuid
+import socket
+import asyncio
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
+
+
+class BridgeError(Exception):
+    """Raised when an IPC bridge request fails or is blocked."""
+
+    def __init__(self, message: str, firewall_decision: Optional[str] = None, response_data: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.message = message
+        self.firewall_decision = firewall_decision
+        self.response_data = response_data or {}
+
+
+class SearchClient:
+    """Client for web search queries."""
+
+    def __init__(self, bridge: "CouncilBridge"):
+        self._bridge = bridge
+
+    def __call__(self, query: str, num_results: int = 5, engine: str = "auto") -> List[Dict[str, Any]]:
+        return self.search(query=query, num_results=num_results, engine=engine)
+
+    def search(self, query: str, num_results: int = 5, engine: str = "auto") -> List[Dict[str, Any]]:
+        """
+        Run a multi-engine web search.
+        
+        :param query: Search query string.
+        :param num_results: Maximum number of results to return.
+        :param engine: Search engine ('auto', 'brave', 'tavily', 'exa', 'searxng', 'simulated').
+        :return: List of search result dictionaries containing title, url, snippet, source.
+        """
+        res = self._bridge.send_request("search", "search", {
+            "query": query,
+            "num_results": num_results,
+            "engine": engine
+        })
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "results" in res:
+            return res["results"]
+        return [res] if res else []
+
+    async def async_search(self, query: str, num_results: int = 5, engine: str = "auto") -> List[Dict[str, Any]]:
+        """Asynchronously run a multi-engine web search."""
+        res = await self._bridge.async_send_request("search", "search", {
+            "query": query,
+            "num_results": num_results,
+            "engine": engine
+        })
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "results" in res:
+            return res["results"]
+        return [res] if res else []
+
+
+class FetchClient:
+    """Client for clean readable page extraction."""
+
+    def __init__(self, bridge: "CouncilBridge"):
+        self._bridge = bridge
+
+    def __call__(self, url: str, extract_text: bool = True, max_chars: int = 50000) -> Dict[str, Any]:
+        return self.fetch(url=url, extract_text=extract_text, max_chars=max_chars)
+
+    def fetch(self, url: str, extract_text: bool = True, max_chars: int = 50000) -> Dict[str, Any]:
+        """
+        Fetch a URL and extract clean readable markdown/text.
+        
+        :param url: Web page URL to fetch.
+        :param extract_text: Convert HTML to clean readable text/markdown.
+        :param max_chars: Maximum characters to return before disk spillover.
+        :return: Dict containing url, status_code, title, text, word_count, saved_path.
+        """
+        return self._bridge.send_request("fetch", "fetch", {
+            "url": url,
+            "extract_text": extract_text,
+            "max_chars": max_chars
+        })
+
+    async def async_fetch(self, url: str, extract_text: bool = True, max_chars: int = 50000) -> Dict[str, Any]:
+        """Asynchronously fetch a web page."""
+        return await self._bridge.async_send_request("fetch", "fetch", {
+            "url": url,
+            "extract_text": extract_text,
+            "max_chars": max_chars
+        })
+
+
+class PapersClient:
+    """Client for querying academic papers and downloading PDFs."""
+
+    def __init__(self, bridge: "CouncilBridge"):
+        self._bridge = bridge
+
+    def search(self, query: str, limit: int = 5, source: str = "all") -> List[Dict[str, Any]]:
+        """
+        Search arXiv, Semantic Scholar, Crossref, and PubMed.
+        
+        :param query: Topic, title, or author query.
+        :param limit: Maximum paper records to return.
+        :param source: 'all', 'arxiv', 'semanticscholar', 'crossref', 'pubmed'.
+        :return: List of paper metadata dicts (id, title, authors, abstract, year, pdf_url).
+        """
+        res = self._bridge.send_request("papers", "search", {
+            "query": query,
+            "limit": limit,
+            "source": source
+        })
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "papers" in res:
+            return res["papers"]
+        return [res] if res else []
+
+    def download(self, paper_id: str, dest_filename: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Download a paper PDF directly into /shared/papers/.
+        
+        :param paper_id: arXiv ID (e.g. '2301.12345'), DOI, or URL.
+        :param dest_filename: Optional custom filename (e.g. 'transformer_circuits.pdf').
+        :return: Dict containing paper_id, status, path, size_bytes, title.
+        """
+        return self._bridge.send_request("papers", "download", {
+            "paper_id": paper_id,
+            "dest_filename": dest_filename
+        })
+
+    def get_metadata(self, paper_id: str) -> Dict[str, Any]:
+        """Get structured metadata for a specific paper."""
+        return self._bridge.send_request("papers", "get_metadata", {
+            "paper_id": paper_id
+        })
+
+    async def async_search(self, query: str, limit: int = 5, source: str = "all") -> List[Dict[str, Any]]:
+        """Asynchronously search papers."""
+        res = await self._bridge.async_send_request("papers", "search", {
+            "query": query,
+            "limit": limit,
+            "source": source
+        })
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "papers" in res:
+            return res["papers"]
+        return [res] if res else []
+
+    async def async_download(self, paper_id: str, dest_filename: Optional[str] = None) -> Dict[str, Any]:
+        """Asynchronously download a paper PDF."""
+        return await self._bridge.async_send_request("papers", "download", {
+            "paper_id": paper_id,
+            "dest_filename": dest_filename
+        })
+
+
+class BrowserClient:
+    """Client for hybrid Playwright browser automation (accessibility tree & screenshots)."""
+
+    def __init__(self, bridge: "CouncilBridge"):
+        self._bridge = bridge
+
+    def navigate(self, url: str, wait_until: str = "load") -> Dict[str, Any]:
+        """
+        Navigate browser to URL.
+        
+        :param url: URL to visit.
+        :param wait_until: 'load', 'domcontentloaded', 'networkidle'.
+        :return: Dict with url, status, title.
+        """
+        return self._bridge.send_request("browser", "navigate", {
+            "url": url,
+            "wait_until": wait_until
+        })
+
+    def accessibility_tree(self) -> Dict[str, Any]:
+        """
+        Extract accessibility tree snapshot of current page.
+        Returns a compact, structured representation of nodes (role, name, value).
+        """
+        return self._bridge.send_request("browser", "accessibility_tree", {})
+
+    def screenshot(self, path: str = "screenshot.png", full_page: bool = False) -> Dict[str, Any]:
+        """
+        Capture a screenshot and save to local path.
+        
+        :param path: Destination path (relative or absolute).
+        :param full_page: Whether to capture full scrollable page.
+        :return: Dict with path, width, height, format.
+        """
+        return self._bridge.send_request("browser", "screenshot", {
+            "path": path,
+            "full_page": full_page
+        })
+
+    def click(self, selector: str) -> Dict[str, Any]:
+        """Click an element by CSS selector or accessibility role/name."""
+        return self._bridge.send_request("browser", "click", {
+            "selector": selector
+        })
+
+    def type(self, selector: str, text: str) -> Dict[str, Any]:
+        """Type text into an input element."""
+        return self._bridge.send_request("browser", "type", {
+            "selector": selector,
+            "text": text
+        })
+
+    async def async_navigate(self, url: str, wait_until: str = "load") -> Dict[str, Any]:
+        """Asynchronously navigate browser."""
+        return await self._bridge.async_send_request("browser", "navigate", {
+            "url": url,
+            "wait_until": wait_until
+        })
+
+    async def async_accessibility_tree(self) -> Dict[str, Any]:
+        """Asynchronously extract accessibility tree."""
+        return await self._bridge.async_send_request("browser", "accessibility_tree", {})
+
+    async def async_screenshot(self, path: str = "screenshot.png", full_page: bool = False) -> Dict[str, Any]:
+        """Asynchronously capture screenshot."""
+        return await self._bridge.async_send_request("browser", "screenshot", {
+            "path": path,
+            "full_page": full_page
+        })
+
+
+class MarketClient:
+    """Client for market data (read plane) and risk-gated order execution (write plane)."""
+
+    def __init__(self, bridge: "CouncilBridge"):
+        self._bridge = bridge
+
+    def get_ohlcv(self, symbol: str, timeframe: str = "1h", limit: int = 100) -> List[Dict[str, Any]]:
+        """
+        Get OHLCV candlestick bars.
+        
+        :param symbol: Asset ticker (e.g. 'BTC/USD', 'ETH/USD', 'SPY', 'AAPL').
+        :param timeframe: '1m', '5m', '15m', '1h', '4h', '1d'.
+        :param limit: Number of candles.
+        :return: List of candle dicts (timestamp, open, high, low, close, volume).
+        """
+        res = self._bridge.send_request("market", "get_ohlcv", {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "limit": limit
+        })
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "candles" in res:
+            return res["candles"]
+        return [res] if res else []
+
+    def get_orderbook(self, symbol: str, depth: int = 20) -> Dict[str, Any]:
+        """Get live orderbook snapshot (bids, asks) for symbol."""
+        return self._bridge.send_request("market", "get_orderbook", {
+            "symbol": symbol,
+            "depth": depth
+        })
+
+    def get_macro_calendar(self) -> List[Dict[str, Any]]:
+        """Get upcoming macroeconomic events, announcements, and indicators."""
+        res = self._bridge.send_request("market", "get_macro_calendar", {})
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "events" in res:
+            return res["events"]
+        return [res] if res else []
+
+    def get_tickers(self) -> List[Dict[str, Any]]:
+        """Get list of active tickers and market prices."""
+        res = self._bridge.send_request("market", "get_tickers", {})
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "tickers" in res:
+            return res["tickers"]
+        return [res] if res else []
+
+    def place_order(
+        self,
+        symbol: str,
+        side: str,
+        quantity: float,
+        price: Optional[float] = None,
+        order_type: str = "market",
+        mode: str = "paper"
+    ) -> Dict[str, Any]:
+        """
+        Place a trading order.
+        
+        :param symbol: Ticker symbol (e.g. 'BTC/USD', 'SPY').
+        :param side: 'buy' or 'sell'.
+        :param quantity: Quantity to trade.
+        :param price: Limit price (required for order_type='limit').
+        :param order_type: 'market' or 'limit'.
+        :param mode: 'paper' (default, simulated execution) or 'live' (gated behind Execution Risk Firewall).
+        :return: Dict containing order_id, status, fill details, firewall_decision.
+        """
+        return self._bridge.send_request("market", "place_order", {
+            "symbol": symbol,
+            "side": side.lower(),
+            "quantity": float(quantity),
+            "price": float(price) if price is not None else None,
+            "order_type": order_type.lower(),
+            "mode": mode.lower()
+        })
+
+    def get_positions(self) -> Dict[str, Any]:
+        """Get current portfolio positions and unrealized PnL."""
+        return self._bridge.send_request("market", "get_positions", {})
+
+    def get_balance(self) -> Dict[str, Any]:
+        """Get current account balance, cash, and total equity."""
+        return self._bridge.send_request("market", "get_balance", {})
+
+    def cancel_order(self, order_id: str) -> Dict[str, Any]:
+        """Cancel an open order."""
+        return self._bridge.send_request("market", "cancel_order", {
+            "order_id": order_id
+        })
+
+
+class MCPClient:
+    """Client for calling dynamic MCP server tools via the host gateway."""
+
+    def __init__(self, bridge: "CouncilBridge"):
+        self._bridge = bridge
+
+    def call_tool(self, server: str, tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> Any:
+        """
+        Call a tool on an MCP server.
+        
+        :param server: Server identifier (e.g. 'github', 'filesystem', 'postgres').
+        :param tool_name: Name of tool function to invoke.
+        :param arguments: Tool input arguments dict.
+        :return: Tool response payload.
+        """
+        return self._bridge.send_request("mcp", "call_tool", {
+            "server": server,
+            "tool_name": tool_name,
+            "arguments": arguments or {}
+        })
+
+    def list_tools(self, server: Optional[str] = None) -> List[Dict[str, Any]]:
+        """List available tools on a specific server or across all active servers."""
+        res = self._bridge.send_request("mcp", "list_tools", {
+            "server": server
+        })
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "tools" in res:
+            return res["tools"]
+        return [res] if res else []
+
+    def list_servers(self) -> List[str]:
+        """List configured MCP servers."""
+        res = self._bridge.send_request("mcp", "list_servers", {})
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "servers" in res:
+            return res["servers"]
+        return [res] if res else []
+
+    async def async_call_tool(self, server: str, tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> Any:
+        """Asynchronously call an MCP tool."""
+        return await self._bridge.async_send_request("mcp", "call_tool", {
+            "server": server,
+            "tool_name": tool_name,
+            "arguments": arguments or {}
+        })
+
+
+class PreviewClient:
+    """Client for managing local preview servers (e.g. web servers, game servers)."""
+
+    def __init__(self, bridge: "CouncilBridge"):
+        self._bridge = bridge
+
+    def start(self, cmd: str, port: int = 8765) -> Dict[str, Any]:
+        """
+        Start a managed local preview server.
+        
+        :param cmd: Shell command to start server (e.g. 'python3 -m http.server 8765').
+        :param port: Local listening port to proxy into Observer Stage iframe.
+        :return: Dict containing status, pid, port, url.
+        """
+        return self._bridge.send_request("preview", "start", {
+            "cmd": cmd,
+            "port": port
+        })
+
+    def stop(self) -> Dict[str, Any]:
+        """Stop the currently active preview server."""
+        return self._bridge.send_request("preview", "stop", {})
+
+    def status(self) -> Dict[str, Any]:
+        """Get status of the managed preview server."""
+        return self._bridge.send_request("preview", "status", {})
+
+    async def async_start(self, cmd: str, port: int = 8765) -> Dict[str, Any]:
+        """Asynchronously start preview server."""
+        return await self._bridge.async_send_request("preview", "start", {
+            "cmd": cmd,
+            "port": port
+        })
+
+    async def async_stop(self) -> Dict[str, Any]:
+        """Asynchronously stop preview server."""
+        return await self._bridge.async_send_request("preview", "stop", {})
+
+    async def async_status(self) -> Dict[str, Any]:
+        """Asynchronously get preview server status."""
+        return await self._bridge.async_send_request("preview", "status", {})
+
+
+class CouncilBridge:
+    """
+    Main Council Bridge client.
+    Connects to Unix domain socket at /run/council.sock or specified path.
+    """
+
+    def __init__(
+        self,
+        socket_path: Optional[str] = None,
+        seat_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        timeout: float = 60.0
+    ):
+        self._socket_path = (
+            socket_path
+            or os.environ.get("COUNCIL_SOCK")
+            or "/run/council.sock"
+        )
+        self.seat_id = seat_id or os.environ.get("SEAT_ID", "default_seat")
+        self.session_id = session_id or os.environ.get("SESSION_ID", "default_session")
+        self.default_timeout = timeout
+
+        # Sub-clients
+        self.search = SearchClient(self)
+        self.fetch = FetchClient(self)
+        self.papers = PapersClient(self)
+        self.browser = BrowserClient(self)
+        self.market = MarketClient(self)
+        self.mcp = MCPClient(self)
+        self.preview = PreviewClient(self)
+
+    def _resolve_socket_path(self) -> str:
+        """Resolve socket path, checking fallbacks if primary path does not exist."""
+        path = self._socket_path
+        if os.path.exists(path):
+            return path
+
+        # Check relative or workspace socket paths (useful in unit testing outside sandbox)
+        candidate_paths = [
+            f"workspaces/{self.session_id}/run/seat_{self.seat_id}.sock",
+            f"workspaces/{self.session_id}/run/council.sock",
+            f"/tmp/seat_{self.seat_id}.sock",
+            f"/tmp/council_{self.session_id}.sock",
+            "./run/council.sock"
+        ]
+        for candidate in candidate_paths:
+            if os.path.exists(candidate):
+                return candidate
+
+        return path
+
+    def send_request(
+        self,
+        module: str,
+        action: str,
+        args: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None
+    ) -> Any:
+        """
+        Synchronously send a JSON-RPC style request over the Unix domain socket.
+        """
+        timeout = timeout or self.default_timeout
+        sock_path = self._resolve_socket_path()
+
+        req_id = str(uuid.uuid4())
+        payload = {
+            "id": req_id,
+            "session_id": self.session_id,
+            "seat_id": self.seat_id,
+            "module": module,
+            "action": action,
+            "args": args or {}
+        }
+        raw_msg = (json.dumps(payload) + "\n").encode("utf-8")
+
+        client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client_sock.settimeout(timeout)
+
+        try:
+            client_sock.connect(sock_path)
+            client_sock.sendall(raw_msg)
+
+            # Read newline-delimited response
+            buffer = bytearray()
+            while True:
+                chunk = client_sock.recv(4096)
+                if not chunk:
+                    break
+                buffer.extend(chunk)
+                if b"\n" in chunk:
+                    break
+
+            if not buffer:
+                raise BridgeError(f"Empty response from IPC server on {sock_path}")
+
+            line = buffer.decode("utf-8").strip().split("\n")[0]
+            resp = json.loads(line)
+
+            if resp.get("status") == "error":
+                decision = resp.get("firewall_decision")
+                err_msg = resp.get("error", "Unknown IPC error")
+                raise BridgeError(f"IPC request failed: {err_msg}", firewall_decision=decision, response_data=resp)
+
+            return resp.get("result")
+
+        except FileNotFoundError:
+            raise BridgeError(f"Council socket not found at {sock_path}. Is IPC Broker running?")
+        except ConnectionRefusedError:
+            raise BridgeError(f"Connection refused at {sock_path}. Is IPC Broker running?")
+        except socket.timeout:
+            raise BridgeError(f"IPC request timed out after {timeout} seconds on {sock_path}")
+        finally:
+            try:
+                client_sock.close()
+            except Exception:
+                pass
+
+    async def async_send_request(
+        self,
+        module: str,
+        action: str,
+        args: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None
+    ) -> Any:
+        """
+        Asynchronously send a JSON-RPC style request over the Unix domain socket.
+        """
+        timeout = timeout or self.default_timeout
+        sock_path = self._resolve_socket_path()
+
+        req_id = str(uuid.uuid4())
+        payload = {
+            "id": req_id,
+            "session_id": self.session_id,
+            "seat_id": self.seat_id,
+            "module": module,
+            "action": action,
+            "args": args or {}
+        }
+        raw_msg = (json.dumps(payload) + "\n").encode("utf-8")
+
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(sock_path),
+                timeout=timeout
+            )
+            writer.write(raw_msg)
+            await writer.drain()
+
+            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+            writer.close()
+            await writer.wait_closed()
+
+            if not line:
+                raise BridgeError(f"Empty response from IPC server on {sock_path}")
+
+            resp = json.loads(line.decode("utf-8").strip())
+
+            if resp.get("status") == "error":
+                decision = resp.get("firewall_decision")
+                err_msg = resp.get("error", "Unknown IPC error")
+                raise BridgeError(f"IPC request failed: {err_msg}", firewall_decision=decision, response_data=resp)
+
+            return resp.get("result")
+
+        except (FileNotFoundError, ConnectionRefusedError) as e:
+            raise BridgeError(f"Council socket error at {sock_path}: {e}")
+        except asyncio.TimeoutError:
+            raise BridgeError(f"Async IPC request timed out after {timeout}s on {sock_path}")
+
+
+# Global default bridge singleton
+bridge = CouncilBridge()
+
+__all__ = [
+    "bridge",
+    "CouncilBridge",
+    "BridgeError",
+    "SearchClient",
+    "FetchClient",
+    "PapersClient",
+    "BrowserClient",
+    "MarketClient",
+    "MCPClient",
+    "PreviewClient",
+]

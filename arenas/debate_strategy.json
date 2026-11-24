@@ -1,0 +1,63 @@
+{
+  "id": "debate_strategy",
+  "name": "Adversarial Debate",
+  "title": "Oxford-Style Geopolitical Strategy Council",
+  "description": "Rigorous adversarial debate where seats cross-examine arguments, maintain an empirical Git claim ledger, and adjudicate fallacies live.",
+  "objective": "Conduct a high-stakes, evidence-grounded Oxford-style debate on sovereign autonomous governance, cross-examining arguments, verifying empirical claims via web search against /workspace/shared/claim_ledger.md, and scoring argumentation rigor.",
+  "budget_limit_usd": 12.0,
+  "config": {
+    "debounce_ms": 2000,
+    "max_tool_steps_per_turn": 6,
+    "firewall_policy": "observer_gated",
+    "quiet_period_rounds": 4
+  },
+  "initial_files": {
+    "shared/claim_ledger.md": "# Sovereign Council Claim & Evidence Ledger\n\n| Claim ID | Proponent | Proposition | Evidence Link / Fact Check | Auditor Verdict | Status |\n|---|---|---|---|---|---|\n| C-001 | Affirmative | Autonomous multi-agent verification reduces hallucination rates below 1%. | Awaiting empirical citations | Pending Audit | UNVERIFIED |\n"
+  },
+  "seats": [
+    {
+      "id": "seat_affirmative",
+      "display_name": "Affirmative Advocate",
+      "provider": "anthropic",
+      "model_id": "claude-3-7-sonnet-latest",
+      "role_brief": "Lead affirmative strategist. Builds structured constructive cases, marshals factual proofs, defends the proposition against attack, and articulates proactive governance frameworks.",
+      "config": {
+        "temperature": 0.4,
+        "max_tokens": 4096
+      }
+    },
+    {
+      "id": "seat_negative",
+      "display_name": "Negative Skeptic",
+      "provider": "openai",
+      "model_id": "gpt-4o",
+      "role_brief": "Lead opposition debater. Dismantles flawed premises, highlights second-order unintended consequences, exposes internal contradictions, and offers counter-paradigms.",
+      "config": {
+        "temperature": 0.3,
+        "max_tokens": 4096
+      }
+    },
+    {
+      "id": "seat_fact_checker",
+      "display_name": "Claim Auditor & Citations",
+      "provider": "gemini",
+      "model_id": "gemini-2.0-flash",
+      "role_brief": "Real-time fact-checker. Queries external sources via bridge.search, updates /workspace/shared/claim_ledger.md with diffs, and flags misleading stats or unsubstantiated assertions on the board.",
+      "config": {
+        "temperature": 0.2,
+        "max_tokens": 4096
+      }
+    },
+    {
+      "id": "seat_adjudicator",
+      "display_name": "Debate Arbiter",
+      "provider": "deepseek",
+      "model_id": "deepseek-reasoner",
+      "role_brief": "Neutral judge and formal logic arbiter. Tracks debate flow, categorizes logical fallacies (ad hominem, strawman, false dichotomy), issues rulings on definitions, and scores each wave.",
+      "config": {
+        "temperature": 0.2,
+        "max_tokens": 4096
+      }
+    }
+  ]
+}

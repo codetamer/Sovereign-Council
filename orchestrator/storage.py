@@ -1,0 +1,1526 @@
+"""Sovereign Multi-Seat AI Council — SQLite WAL Storage & Time-Travel Engine.
+
+This module implements the complete persistence layer specified in Section 7 of
+the Master Architecture Plan:
+- Full SQLite WAL schema with tables: sessions, seats, events, ipc_audit_log.
+- Performance PRAGMAs: journal_mode=WAL, synchronous=NORMAL, foreign_keys=ON, busy_timeout=5000.
+- Atomic transactional event logging with sequence ID incrementation.
+- Strict visibility projection (PUBLIC, PRIVATE, WHISPER, USER_DM).
+- Cumulative USD cost accounting and automatic BUDGET_PAUSED threshold triggers.
+- Exact Time-Travel Forking (`fork_session`) preserving timeline snapshots and Git HEAD commits.
+- Dual Synchronous & Asynchronous interface for flexible engine and UI consumption.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import sqlite3
+import subprocess
+import threading
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+logger = logging.getLogger("council.storage")
+
+
+# =====================================================================
+# Data Records (Typed Models)
+# =====================================================================
+
+@dataclass
+class SessionRecord:
+    """Represents a session record in the council database."""
+    id: str
+    title: str
+    objective: str
+    parent_session_id: Optional[str] = None
+    forked_from_seq_id: Optional[int] = None
+    status: str = "PAUSED"  # RUNNING | PAUSED | QUIET_PARKED | BUDGET_PAUSED | COMPLETED
+    config_json: str = "{}"
+    budget_limit_usd: float = 10.0
+    total_cost_usd: float = 0.0
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    @property
+    def config(self) -> Dict[str, Any]:
+        """Parsed configuration dictionary."""
+        try:
+            return json.loads(self.config_json)
+        except Exception:
+            return {}
+
+    @property
+    def is_budget_exceeded(self) -> bool:
+        """Whether session total cost has exceeded budget limit."""
+        return self.total_cost_usd >= self.budget_limit_usd
+
+
+@dataclass
+class SeatRecord:
+    """Represents an agent seat in a council session."""
+    id: str
+    session_id: str
+    display_name: str
+    provider: str
+    model_id: str
+    role_brief: str
+    state: str = "PARKED"  # PARKED | QUEUED | THINKING | EXECUTING | ERROR
+    last_seen_seq_id: int = 0
+    context_checkpoint_seq_id: int = 0
+    memory_checkpoint_text: Optional[str] = None
+    total_cost_usd: float = 0.0
+    config_json: str = "{}"
+
+    @property
+    def config(self) -> Dict[str, Any]:
+        """Parsed configuration dictionary."""
+        try:
+            return json.loads(self.config_json)
+        except Exception:
+            return {}
+
+
+@dataclass
+class EventRecord:
+    """Represents an event log record in a council session."""
+    session_id: str
+    wave_id: int
+    event_type: str  # THOUGHT | BOARD_POST | WHISPER | USER_DM | OBSERVER_POST | TOOL_CALL | TOOL_RESULT | GIT_COMMIT | PASS | SYSTEM_NOTE
+    visibility: str  # PUBLIC | PRIVATE | WHISPER | USER_DM
+    seq_id: Optional[int] = None
+    seat_id: Optional[str] = None  # None for Observer broadcasts / system events
+    target_seats: List[str] = field(default_factory=list)
+    payload: Any = field(default_factory=dict)
+    git_commit_sha: Optional[str] = None
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    created_at: Optional[str] = None
+
+    @property
+    def target_seats_json(self) -> str:
+        """JSON serialized target seats."""
+        return json.dumps(self.target_seats)
+
+    @property
+    def payload_json(self) -> str:
+        """JSON serialized payload."""
+        if isinstance(self.payload, str):
+            return self.payload
+        try:
+            return json.dumps(self.payload)
+        except Exception:
+            return json.dumps(str(self.payload))
+
+
+@dataclass
+class IPCAuditRecord:
+    """Represents an IPC / Host Broker audit log entry."""
+    session_id: str
+    seat_id: str
+    bridge_module: str  # search | fetch | papers | browser | market | mcp
+    action: str
+    firewall_decision: str  # ALLOWED | BLOCKED | PENDING_OBSERVER | APPROVED | REJECTED
+    id: Optional[int] = None
+    seq_id: Optional[int] = None
+    request_summary: Any = field(default_factory=dict)
+    latency_ms: int = 0
+    created_at: Optional[str] = None
+
+    @property
+    def request_summary_json(self) -> str:
+        """JSON serialized request summary."""
+        if isinstance(self.request_summary, str):
+            return self.request_summary
+        try:
+            return json.dumps(self.request_summary)
+        except Exception:
+            return json.dumps(str(self.request_summary))
+
+
+# =====================================================================
+# Database Schema Definitions
+# =====================================================================
+
+SQL_SCHEMA = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    parent_session_id TEXT,
+    forked_from_seq_id INTEGER,
+    title TEXT NOT NULL,
+    objective TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PAUSED',
+    config_json TEXT NOT NULL,
+    budget_limit_usd REAL NOT NULL DEFAULT 10.0,
+    total_cost_usd REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS seats (
+    id TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    display_name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    role_brief TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'PARKED',
+    last_seen_seq_id INTEGER NOT NULL DEFAULT 0,
+    context_checkpoint_seq_id INTEGER NOT NULL DEFAULT 0,
+    memory_checkpoint_text TEXT,
+    total_cost_usd REAL NOT NULL DEFAULT 0.0,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (session_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    wave_id INTEGER NOT NULL,
+    seat_id TEXT,
+    event_type TEXT NOT NULL,
+    visibility TEXT NOT NULL,
+    target_seats_json TEXT NOT NULL DEFAULT '[]',
+    payload_json TEXT NOT NULL,
+    git_commit_sha TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS ipc_audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq_id INTEGER REFERENCES events(seq_id),
+    seat_id TEXT NOT NULL,
+    bridge_module TEXT NOT NULL,
+    action TEXT NOT NULL,
+    request_summary_json TEXT NOT NULL,
+    firewall_decision TEXT NOT NULL,
+    latency_ms INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq_id);
+CREATE INDEX IF NOT EXISTS idx_events_visibility ON events(session_id, visibility, seq_id);
+CREATE INDEX IF NOT EXISTS idx_events_wave ON events(session_id, wave_id);
+CREATE INDEX IF NOT EXISTS idx_ipc_session ON ipc_audit_log(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_seats_session ON seats(session_id, id);
+"""
+
+
+# =====================================================================
+# Synchronous Storage Engine
+# =====================================================================
+
+class Storage:
+    """Production SQLite WAL Storage Engine for Sovereign Multi-Seat Council.
+    
+    Provides ACID event logging, strict visibility projection, cost tracking,
+    and exact time-travel cloning logic.
+    """
+
+    def __init__(self, db_path: Union[str, Path], session_id: Optional[str] = None):
+        """Initialize the storage engine.
+        
+        Args:
+            db_path: Path to the SQLite database file (e.g. `workspaces/<sid>/council.db`).
+            session_id: Optional default session ID for scoped queries.
+        """
+        self.db_path = Path(db_path)
+        self.session_id = session_id
+        self._lock = threading.RLock()
+        
+        # Ensure parent directory exists
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.init_db()
+
+    def get_connection(self) -> sqlite3.Connection:
+        """Create and configure a SQLite connection with WAL PRAGMAs."""
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=10.0,
+            check_same_thread=False,
+            isolation_level=None  # Explicit transaction management
+        )
+        conn.row_factory = sqlite3.Row
+        with conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 5000;")
+        return conn
+
+    def init_db(self) -> None:
+        """Initialize SQLite database with complete WAL schema and indices."""
+        with self._lock:
+            with sqlite3.connect(str(self.db_path), timeout=10.0) as conn:
+                conn.execute("PRAGMA journal_mode = WAL;")
+                conn.execute("PRAGMA synchronous = NORMAL;")
+                conn.execute("PRAGMA foreign_keys = ON;")
+                conn.execute("PRAGMA busy_timeout = 5000;")
+                conn.executescript(SQL_SCHEMA)
+
+    # -----------------------------------------------------------------
+    # Session Operations
+    # -----------------------------------------------------------------
+
+    def create_session(
+        self,
+        id: Optional[str] = None,
+        title: str = "",
+        objective: str = "",
+        config: Optional[Dict[str, Any]] = None,
+        budget_limit_usd: float = 10.0,
+        parent_session_id: Optional[str] = None,
+        forked_from_seq_id: Optional[int] = None,
+        status: str = "PAUSED",
+        session_id: Optional[str] = None,
+    ) -> SessionRecord:
+        """Create a new council session."""
+        sess_id = id or session_id or self.session_id
+        if not sess_id:
+            raise ValueError("session_id or id must be provided")
+        config_json = json.dumps(config or {})
+        with self._lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    id, parent_session_id, forked_from_seq_id, title, objective,
+                    status, config_json, budget_limit_usd, total_cost_usd, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, datetime('now'))
+                """,
+                (sess_id, parent_session_id, forked_from_seq_id, title, objective, status, config_json, budget_limit_usd)
+            )
+            conn.execute("COMMIT;")
+        
+        if self.session_id is None:
+            self.session_id = sess_id
+            
+        record = self.get_session(id)
+        if not record:
+            raise RuntimeError(f"Failed to create session {id}")
+        return record
+
+    def get_session(self, session_id: Optional[str] = None) -> Optional[SessionRecord]:
+        """Retrieve a session by ID."""
+        sid = session_id or self.session_id
+        if not sid:
+            return None
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return SessionRecord(
+                id=row["id"],
+                parent_session_id=row["parent_session_id"],
+                forked_from_seq_id=row["forked_from_seq_id"],
+                title=row["title"],
+                objective=row["objective"],
+                status=row["status"],
+                config_json=row["config_json"],
+                budget_limit_usd=float(row["budget_limit_usd"]),
+                total_cost_usd=float(row["total_cost_usd"]),
+                created_at=row["created_at"],
+            )
+
+    def list_sessions(self) -> List[SessionRecord]:
+        """List all sessions in the database."""
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.execute("SELECT * FROM sessions ORDER BY created_at DESC")
+            records = []
+            for row in cursor.fetchall():
+                records.append(
+                    SessionRecord(
+                        id=row["id"],
+                        parent_session_id=row["parent_session_id"],
+                        forked_from_seq_id=row["forked_from_seq_id"],
+                        title=row["title"],
+                        objective=row["objective"],
+                        status=row["status"],
+                        config_json=row["config_json"],
+                        budget_limit_usd=float(row["budget_limit_usd"]),
+                        total_cost_usd=float(row["total_cost_usd"]),
+                        created_at=row["created_at"],
+                    )
+                )
+            return records
+
+    def update_session(
+        self,
+        session_id: Optional[str] = None,
+        status: Optional[str] = None,
+        title: Optional[str] = None,
+        objective: Optional[str] = None,
+        config: Optional[Dict[str, Any]] = None,
+        budget_limit_usd: Optional[float] = None,
+    ) -> Optional[SessionRecord]:
+        """Update session parameters."""
+        sid = session_id or self.session_id
+        if not sid:
+            raise ValueError("session_id must be provided")
+
+        updates = []
+        params = []
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if title is not None:
+            updates.append("title = ?")
+            params.append(title)
+        if objective is not None:
+            updates.append("objective = ?")
+            params.append(objective)
+        if config is not None:
+            updates.append("config_json = ?")
+            params.append(json.dumps(config))
+        if budget_limit_usd is not None:
+            updates.append("budget_limit_usd = ?")
+            params.append(budget_limit_usd)
+
+        if not updates:
+            return self.get_session(sid)
+
+        params.append(sid)
+        sql = f"UPDATE sessions SET {', '.join(updates)} WHERE id = ?"
+        with self._lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(sql, tuple(params))
+            conn.execute("COMMIT;")
+
+        return self.get_session(sid)
+
+    # -----------------------------------------------------------------
+    # Seat Operations
+    # -----------------------------------------------------------------
+
+    def upsert_seat(
+        self,
+        seat: Union[SeatRecord, str],
+        display_name: Optional[str] = None,
+        provider: Optional[str] = None,
+        model_id: Optional[str] = None,
+        role_brief: Optional[str] = None,
+        session_id: Optional[str] = None,
+        state: str = "PARKED",
+        config: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> SeatRecord:
+        """Insert or update a seat record."""
+        if isinstance(seat, str):
+            sid = session_id or self.session_id
+            seat_record = SeatRecord(
+                id=seat,
+                session_id=sid or "",
+                display_name=display_name or seat,
+                provider=provider or "openai",
+                model_id=model_id or "gpt-4o",
+                role_brief=role_brief or "",
+                state=state,
+                config_json=config or {},
+            )
+        else:
+            seat_record = seat
+
+        sid = seat_record.session_id or self.session_id
+        if not sid:
+            raise ValueError("Seat must have a session_id")
+
+        with self._lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO seats (
+                    id, session_id, display_name, provider, model_id, role_brief,
+                    state, last_seen_seq_id, context_checkpoint_seq_id, memory_checkpoint_text,
+                    total_cost_usd, config_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    provider = excluded.provider,
+                    model_id = excluded.model_id,
+                    role_brief = excluded.role_brief,
+                    state = excluded.state,
+                    last_seen_seq_id = excluded.last_seen_seq_id,
+                    context_checkpoint_seq_id = excluded.context_checkpoint_seq_id,
+                    memory_checkpoint_text = excluded.memory_checkpoint_text,
+                    total_cost_usd = excluded.total_cost_usd,
+                    config_json = excluded.config_json
+                """,
+                (
+                    seat.id,
+                    sid,
+                    seat.display_name,
+                    seat.provider,
+                    seat.model_id,
+                    seat.role_brief,
+                    seat.state,
+                    seat.last_seen_seq_id,
+                    seat.context_checkpoint_seq_id,
+                    seat.memory_checkpoint_text,
+                    seat.total_cost_usd,
+                    seat.config_json,
+                )
+            )
+            conn.execute("COMMIT;")
+        
+        record = self.get_seat(seat.id, sid)
+        if not record:
+            raise RuntimeError(f"Failed to upsert seat {seat.id}")
+        return record
+
+    def get_seat(self, seat_id: str, session_id: Optional[str] = None) -> Optional[SeatRecord]:
+        """Retrieve a specific seat by ID."""
+        sid = session_id or self.session_id
+        if not sid:
+            return None
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.execute("SELECT * FROM seats WHERE session_id = ? AND id = ?", (sid, seat_id))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return SeatRecord(
+                id=row["id"],
+                session_id=row["session_id"],
+                display_name=row["display_name"],
+                provider=row["provider"],
+                model_id=row["model_id"],
+                role_brief=row["role_brief"],
+                state=row["state"],
+                last_seen_seq_id=int(row["last_seen_seq_id"]),
+                context_checkpoint_seq_id=int(row["context_checkpoint_seq_id"]),
+                memory_checkpoint_text=row["memory_checkpoint_text"],
+                total_cost_usd=float(row["total_cost_usd"]),
+                config_json=row["config_json"],
+            )
+
+    def list_seats(self, session_id: Optional[str] = None) -> List[SeatRecord]:
+        """List all seats in a session."""
+        sid = session_id or self.session_id
+        if not sid:
+            return []
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.execute("SELECT * FROM seats WHERE session_id = ? ORDER BY id ASC", (sid,))
+            records = []
+            for row in cursor.fetchall():
+                records.append(
+                    SeatRecord(
+                        id=row["id"],
+                        session_id=row["session_id"],
+                        display_name=row["display_name"],
+                        provider=row["provider"],
+                        model_id=row["model_id"],
+                        role_brief=row["role_brief"],
+                        state=row["state"],
+                        last_seen_seq_id=int(row["last_seen_seq_id"]),
+                        context_checkpoint_seq_id=int(row["context_checkpoint_seq_id"]),
+                        memory_checkpoint_text=row["memory_checkpoint_text"],
+                        total_cost_usd=float(row["total_cost_usd"]),
+                        config_json=row["config_json"],
+                    )
+                )
+            return records
+
+    def update_seat_state(self, seat_id: str, state: str, session_id: Optional[str] = None) -> None:
+        """Update a seat's operational state (PARKED, QUEUED, THINKING, EXECUTING, ERROR)."""
+        sid = session_id or self.session_id
+        if not sid:
+            raise ValueError("session_id must be provided")
+        with self._lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                "UPDATE seats SET state = ? WHERE session_id = ? AND id = ?",
+                (state, sid, seat_id)
+            )
+            conn.execute("COMMIT;")
+
+    def update_seat_checkpoint(
+        self,
+        seat_id: str,
+        checkpoint_seq_id: int,
+        memory_checkpoint_text: str,
+        session_id: Optional[str] = None
+    ) -> None:
+        """Update seat rolling memory distillation checkpoint."""
+        sid = session_id or self.session_id
+        if not sid:
+            raise ValueError("session_id must be provided")
+        with self._lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                UPDATE seats SET
+                    context_checkpoint_seq_id = ?,
+                    memory_checkpoint_text = ?
+                WHERE session_id = ? AND id = ?
+                """,
+                (checkpoint_seq_id, memory_checkpoint_text, sid, seat_id)
+            )
+            conn.execute("COMMIT;")
+
+    # -----------------------------------------------------------------
+    # Event Store & Visibility Projection
+    # -----------------------------------------------------------------
+
+    def log_event(
+        self,
+        session_id: Optional[str] = None,
+        wave_id: int = 0,
+        seat_id: Optional[str] = None,
+        event_type: str = "SYSTEM_NOTE",
+        visibility: str = "PUBLIC",
+        target_seats: Optional[List[str]] = None,
+        payload: Any = None,
+        git_commit_sha: Optional[str] = None,
+        input_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+        cost_usd: float = 0.0,
+    ) -> EventRecord:
+        """Log an event atomically, update costs, and enforce budget thresholds.
+        
+        Returns:
+            The committed EventRecord with its generated seq_id.
+        """
+        sid = session_id or self.session_id
+        if not sid:
+            raise ValueError("session_id must be provided")
+
+        target_seats = target_seats or []
+        target_seats_json = json.dumps(target_seats)
+        if isinstance(payload, str):
+            payload_json = payload
+        else:
+            try:
+                payload_json = json.dumps(payload if payload is not None else {})
+            except Exception:
+                payload_json = json.dumps(str(payload))
+
+        with self._lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+
+            # 1. Insert Event
+            cursor = conn.execute(
+                """
+                INSERT INTO events (
+                    session_id, wave_id, seat_id, event_type, visibility,
+                    target_seats_json, payload_json, git_commit_sha,
+                    input_tokens, cached_tokens, output_tokens, cost_usd, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                """,
+                (
+                    sid,
+                    wave_id,
+                    seat_id,
+                    event_type,
+                    visibility,
+                    target_seats_json,
+                    payload_json,
+                    git_commit_sha,
+                    input_tokens,
+                    cached_tokens,
+                    output_tokens,
+                    cost_usd,
+                )
+            )
+            seq_id = cursor.lastrowid
+
+            # 2. Update costs if cost_usd > 0
+            if cost_usd > 0:
+                if seat_id:
+                    conn.execute(
+                        """
+                        UPDATE seats
+                        SET total_cost_usd = total_cost_usd + ?
+                        WHERE session_id = ? AND id = ?
+                        """,
+                        (cost_usd, sid, seat_id)
+                    )
+                
+                conn.execute(
+                    """
+                    UPDATE sessions
+                    SET total_cost_usd = total_cost_usd + ?
+                    WHERE id = ?
+                    """,
+                    (cost_usd, sid)
+                )
+
+                # Check budget threshold
+                sess_cur = conn.execute(
+                    "SELECT budget_limit_usd, total_cost_usd, status FROM sessions WHERE id = ?",
+                    (sid,)
+                )
+                sess_row = sess_cur.fetchone()
+                if sess_row and sess_row["status"] != "COMPLETED":
+                    if float(sess_row["total_cost_usd"]) >= float(sess_row["budget_limit_usd"]):
+                        logger.warning(
+                            "Session %s reached budget cap ($%.2f >= $%.2f). Transitioning to BUDGET_PAUSED.",
+                            sid, sess_row["total_cost_usd"], sess_row["budget_limit_usd"]
+                        )
+                        conn.execute(
+                            "UPDATE sessions SET status = 'BUDGET_PAUSED' WHERE id = ?",
+                            (sid,)
+                        )
+
+            # 3. Update last_seen_seq_id for active seat
+            if seat_id:
+                conn.execute(
+                    """
+                    UPDATE seats
+                    SET last_seen_seq_id = MAX(last_seen_seq_id, ?)
+                    WHERE session_id = ? AND id = ?
+                    """,
+                    (seq_id, sid, seat_id)
+                )
+
+            # Commit transaction
+            conn.execute("COMMIT;")
+
+        # Fetch created event record
+        event = self.get_event(seq_id, sid)
+        if not event:
+            raise RuntimeError(f"Failed to retrieve logged event seq_id={seq_id}")
+        return event
+
+    def get_event(self, seq_id: int, session_id: Optional[str] = None) -> Optional[EventRecord]:
+        """Retrieve a specific event by sequence ID."""
+        sid = session_id or self.session_id
+        if not sid:
+            return None
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.execute(
+                "SELECT * FROM events WHERE session_id = ? AND seq_id = ?",
+                (sid, seq_id)
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return self._row_to_event(row)
+
+    def get_events(
+        self,
+        session_id: Optional[str] = None,
+        since_seq_id: int = 0,
+        until_seq_id: Optional[int] = None,
+        wave_id: Optional[int] = None,
+        event_types: Optional[List[str]] = None,
+        limit: Optional[int] = None,
+    ) -> List[EventRecord]:
+        """Fetch raw event stream without visibility filtering."""
+        sid = session_id or self.session_id
+        if not sid:
+            return []
+
+        conditions = ["session_id = ?", "seq_id > ?"]
+        params: List[Any] = [sid, since_seq_id]
+
+        if until_seq_id is not None:
+            conditions.append("seq_id <= ?")
+            params.append(until_seq_id)
+        if wave_id is not None:
+            conditions.append("wave_id = ?")
+            params.append(wave_id)
+        if event_types:
+            placeholders = ",".join(["?"] * len(event_types))
+            conditions.append(f"event_type IN ({placeholders})")
+            params.extend(event_types)
+
+        sql = f"SELECT * FROM events WHERE {' AND '.join(conditions)} ORDER BY seq_id ASC"
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.execute(sql, tuple(params))
+            return [self._row_to_event(row) for row in cursor.fetchall()]
+
+    def get_visible_events(
+        self,
+        session_id: Optional[str] = None,
+        seat_id: Optional[str] = None,
+        since_seq_id: int = 0,
+        until_seq_id: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> List[EventRecord]:
+        """Strict Visibility Projection for a specific seat or Observer.
+        
+        Section 5 & 7 Axioms:
+        Visible(seat_id) = { e in Events | e.visibility == 'PUBLIC' 
+                                         or e.seat_id == seat_id 
+                                         or seat_id in e.target_seats }
+        Observer view (seat_id=None): Sees all events.
+        """
+        sid = session_id or self.session_id
+        if not sid:
+            return []
+
+        conditions = ["session_id = ?", "seq_id > ?"]
+        params: List[Any] = [sid, since_seq_id]
+
+        if until_seq_id is not None:
+            conditions.append("seq_id <= ?")
+            params.append(until_seq_id)
+
+        if seat_id is not None:
+            # Check visibility using SQLite json_each or fallback
+            vis_clause = """
+                (
+                    visibility = 'PUBLIC'
+                    OR seat_id = ?
+                    OR EXISTS (
+                        SELECT 1 FROM json_each(target_seats_json)
+                        WHERE value = ?
+                    )
+                )
+            """
+            conditions.append(vis_clause)
+            params.extend([seat_id, seat_id])
+
+        sql = f"SELECT * FROM events WHERE {' AND '.join(conditions)} ORDER BY seq_id ASC"
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+
+        with self._lock, self.get_connection() as conn:
+            try:
+                cursor = conn.execute(sql, tuple(params))
+                return [self._row_to_event(row) for row in cursor.fetchall()]
+            except sqlite3.OperationalError:
+                # Fallback if json_each is not supported
+                return self._fallback_filter_visible_events(sid, seat_id, since_seq_id, until_seq_id, limit)
+
+    def _fallback_filter_visible_events(
+        self,
+        sid: str,
+        seat_id: Optional[str],
+        since_seq_id: int,
+        until_seq_id: Optional[int],
+        limit: Optional[int]
+    ) -> List[EventRecord]:
+        """Python-level fallback for visibility filtering."""
+        all_events = self.get_events(sid, since_seq_id=since_seq_id, until_seq_id=until_seq_id)
+        if seat_id is None:
+            return all_events[:limit] if limit else all_events
+
+        visible = []
+        for e in all_events:
+            if e.visibility == "PUBLIC" or e.seat_id == seat_id or seat_id in e.target_seats:
+                visible.append(e)
+                if limit and len(visible) >= limit:
+                    break
+        return visible
+
+    def get_latest_seq_id(self, session_id: Optional[str] = None) -> int:
+        """Get the latest event sequence ID for a session."""
+        sid = session_id or self.session_id
+        if not sid:
+            return 0
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.execute(
+                "SELECT COALESCE(MAX(seq_id), 0) AS max_seq FROM events WHERE session_id = ?",
+                (sid,)
+            )
+            row = cursor.fetchone()
+            return int(row["max_seq"]) if row else 0
+
+    def get_latest_git_commit(self, session_id: Optional[str] = None, up_to_seq_id: Optional[int] = None) -> Optional[str]:
+        """Get the latest recorded Git commit SHA up to a given sequence ID."""
+        sid = session_id or self.session_id
+        if not sid:
+            return None
+
+        sql = "SELECT git_commit_sha FROM events WHERE session_id = ? AND git_commit_sha IS NOT NULL"
+        params: List[Any] = [sid]
+        if up_to_seq_id is not None:
+            sql += " AND seq_id <= ?"
+            params.append(up_to_seq_id)
+        sql += " ORDER BY seq_id DESC LIMIT 1"
+
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.execute(sql, tuple(params))
+            row = cursor.fetchone()
+            return row["git_commit_sha"] if row else None
+
+    # -----------------------------------------------------------------
+    # IPC Audit Log
+    # -----------------------------------------------------------------
+
+    def log_ipc_audit(
+        self,
+        session_id: Optional[str] = None,
+        seat_id: str = "",
+        bridge_module: str = "",
+        action: str = "",
+        request_summary: Any = None,
+        firewall_decision: str = "ALLOWED",
+        seq_id: Optional[int] = None,
+        latency_ms: int = 0,
+    ) -> int:
+        """Log an external IPC / Host Broker call to the audit trail."""
+        sid = session_id or self.session_id
+        if not sid:
+            raise ValueError("session_id must be provided")
+
+        if isinstance(request_summary, str):
+            summary_json = request_summary
+        else:
+            try:
+                summary_json = json.dumps(request_summary if request_summary is not None else {})
+            except Exception:
+                summary_json = json.dumps(str(request_summary))
+
+        with self._lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            cursor = conn.execute(
+                """
+                INSERT INTO ipc_audit_log (
+                    session_id, seq_id, seat_id, bridge_module, action,
+                    request_summary_json, firewall_decision, latency_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                """,
+                (sid, seq_id, seat_id, bridge_module, action, summary_json, firewall_decision, latency_ms)
+            )
+            audit_id = cursor.lastrowid
+            conn.execute("COMMIT;")
+            return audit_id
+
+    def update_ipc_audit(
+        self,
+        audit_id: int,
+        firewall_decision: str,
+        latency_ms: Optional[int] = None
+    ) -> None:
+        """Update firewall decision (e.g. from PENDING_OBSERVER to APPROVED/REJECTED)."""
+        updates = ["firewall_decision = ?"]
+        params: List[Any] = [firewall_decision]
+        if latency_ms is not None:
+            updates.append("latency_ms = ?")
+            params.append(latency_ms)
+        params.append(audit_id)
+
+        sql = f"UPDATE ipc_audit_log SET {', '.join(updates)} WHERE id = ?"
+        with self._lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(sql, tuple(params))
+            conn.execute("COMMIT;")
+
+    def get_ipc_audit_logs(
+        self,
+        session_id: Optional[str] = None,
+        seat_id: Optional[str] = None,
+        firewall_decision: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[IPCAuditRecord]:
+        """Fetch IPC audit logs with optional filters."""
+        sid = session_id or self.session_id
+        if not sid:
+            return []
+
+        conditions = ["session_id = ?"]
+        params: List[Any] = [sid]
+        if seat_id is not None:
+            conditions.append("seat_id = ?")
+            params.append(seat_id)
+        if firewall_decision is not None:
+            conditions.append("firewall_decision = ?")
+            params.append(firewall_decision)
+
+        sql = f"SELECT * FROM ipc_audit_log WHERE {' AND '.join(conditions)} ORDER BY id DESC"
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.execute(sql, tuple(params))
+            records = []
+            for row in cursor.fetchall():
+                try:
+                    summary = json.loads(row["request_summary_json"])
+                except Exception:
+                    summary = row["request_summary_json"]
+                records.append(
+                    IPCAuditRecord(
+                        id=row["id"],
+                        session_id=row["session_id"],
+                        seq_id=row["seq_id"],
+                        seat_id=row["seat_id"],
+                        bridge_module=row["bridge_module"],
+                        action=row["action"],
+                        request_summary=summary,
+                        firewall_decision=row["firewall_decision"],
+                        latency_ms=int(row["latency_ms"] or 0),
+                        created_at=row["created_at"],
+                    )
+                )
+            return records
+
+    # -----------------------------------------------------------------
+    # Cost Accounting & Budget Metrics
+    # -----------------------------------------------------------------
+
+    def record_cost(
+        self,
+        session_id: Optional[str] = None,
+        seat_id: Optional[str] = None,
+        cost_usd: float = 0.0,
+        input_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+    ) -> Dict[str, Any]:
+        """Record explicit token usage and USD cost for a seat/session."""
+        sid = session_id or self.session_id
+        if not sid:
+            raise ValueError("session_id must be provided")
+
+        with self._lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            if seat_id:
+                conn.execute(
+                    "UPDATE seats SET total_cost_usd = total_cost_usd + ? WHERE session_id = ? AND id = ?",
+                    (cost_usd, sid, seat_id)
+                )
+            conn.execute(
+                "UPDATE sessions SET total_cost_usd = total_cost_usd + ? WHERE id = ?",
+                (cost_usd, sid)
+            )
+
+            sess_cur = conn.execute(
+                "SELECT budget_limit_usd, total_cost_usd, status FROM sessions WHERE id = ?",
+                (sid,)
+            )
+            sess_row = sess_cur.fetchone()
+            is_budget_exceeded = False
+            if sess_row:
+                tot = float(sess_row["total_cost_usd"])
+                lim = float(sess_row["budget_limit_usd"])
+                if tot >= lim:
+                    is_budget_exceeded = True
+                    if sess_row["status"] != "COMPLETED":
+                        conn.execute("UPDATE sessions SET status = 'BUDGET_PAUSED' WHERE id = ?", (sid,))
+
+            conn.execute("COMMIT;")
+
+        return {
+            "total_cost_usd": tot if sess_row else 0.0,
+            "budget_limit_usd": lim if sess_row else 10.0,
+            "is_budget_exceeded": is_budget_exceeded,
+        }
+
+    def get_cost_summary(self, session_id: Optional[str] = None) -> Dict[str, Any]:
+        """Get aggregate session spend and per-seat cost breakdown."""
+        sid = session_id or self.session_id
+        if not sid:
+            return {"total_cost_usd": 0.0, "budget_limit_usd": 10.0, "is_budget_exceeded": False, "seats": {}}
+
+        session = self.get_session(sid)
+        seats = self.list_seats(sid)
+        seat_costs = {s.id: s.total_cost_usd for s in seats}
+
+        return {
+            "total_cost_usd": session.total_cost_usd if session else 0.0,
+            "budget_limit_usd": session.budget_limit_usd if session else 10.0,
+            "is_budget_exceeded": session.is_budget_exceeded if session else False,
+            "seats": seat_costs,
+        }
+
+    # -----------------------------------------------------------------
+    # Exact Time-Travel Forking (Section 7)
+    # -----------------------------------------------------------------
+
+    def fork_session(
+        self,
+        session_id: str,
+        target_seq_id: int,
+        new_session_id: Optional[str] = None,
+        new_title: Optional[str] = None,
+        base_workspace_dir: Optional[Union[str, Path]] = None,
+        target_db_path: Optional[Union[str, Path]] = None,
+    ) -> str:
+        """Fork a session timeline at target_seq_id cleanly without touching parent.
+        
+        Preserves exact history <= target_seq_id, checks out Git commit at that point,
+        snapshots private folders, and initializes new council.db with status PAUSED.
+        
+        Returns:
+            The newly created session_id.
+        """
+        source_session = self.get_session(session_id)
+        if not source_session:
+            raise ValueError(f"Source session {session_id} not found.")
+
+        # Determine workspace directories
+        if base_workspace_dir:
+            base_dir = Path(base_workspace_dir)
+        elif self.db_path.parent.name == session_id:
+            base_dir = self.db_path.parent.parent
+        else:
+            base_dir = Path("workspaces")
+
+        new_sid = new_session_id or f"{session_id}_fork_{target_seq_id}_{uuid.uuid4().hex[:6]}"
+        src_ws = base_dir / session_id
+        new_ws = base_dir / new_sid
+
+        # 1. Create workspace structure
+        new_ws.mkdir(parents=True, exist_ok=True)
+        (new_ws / "shared").mkdir(parents=True, exist_ok=True)
+        (new_ws / "shared" / "web").mkdir(parents=True, exist_ok=True)
+        (new_ws / "shared" / "papers").mkdir(parents=True, exist_ok=True)
+        (new_ws / "shared" / "tools").mkdir(parents=True, exist_ok=True)
+        (new_ws / "private").mkdir(parents=True, exist_ok=True)
+        (new_ws / "run").mkdir(parents=True, exist_ok=True)
+        (new_ws / "bridge_stubs").mkdir(parents=True, exist_ok=True)
+
+        # 2. Database preparation
+        new_db_file = Path(target_db_path) if target_db_path else (new_ws / "council.db")
+        new_storage = Storage(new_db_file, session_id=new_sid)
+        new_storage.init_db()
+
+        # 3. Read parent session slice up to target_seq_id
+        with self._lock, self.get_connection() as conn:
+            # Events
+            ev_cursor = conn.execute(
+                "SELECT * FROM events WHERE session_id = ? AND seq_id <= ? ORDER BY seq_id ASC",
+                (session_id, target_seq_id)
+            )
+            copied_events = [self._row_to_event(r) for r in ev_cursor.fetchall()]
+
+            # Seats
+            st_cursor = conn.execute("SELECT * FROM seats WHERE session_id = ?", (session_id,))
+            copied_seats = st_cursor.fetchall()
+
+            # IPC logs
+            ipc_cursor = conn.execute(
+                "SELECT * FROM ipc_audit_log WHERE session_id = ? AND (seq_id <= ? OR seq_id IS NULL)",
+                (session_id, target_seq_id)
+            )
+            copied_ipc = ipc_cursor.fetchall()
+
+        # Calculate exact cumulative costs up to target_seq_id
+        total_fork_cost = sum(e.cost_usd for e in copied_events)
+        seat_fork_costs: Dict[str, float] = {}
+        for e in copied_events:
+            if e.seat_id:
+                seat_fork_costs[e.seat_id] = seat_fork_costs.get(e.seat_id, 0.0) + e.cost_usd
+
+        # Write to new council database
+        with new_storage._lock, new_storage.get_connection() as new_conn:
+            new_conn.execute("BEGIN IMMEDIATE;")
+
+            # Insert forked session
+            fork_title = new_title or f"Fork of {source_session.title} @ seq {target_seq_id}"
+            new_conn.execute(
+                """
+                INSERT INTO sessions (
+                    id, parent_session_id, forked_from_seq_id, title, objective,
+                    status, config_json, budget_limit_usd, total_cost_usd, created_at
+                ) VALUES (?, ?, ?, ?, ?, 'PAUSED', ?, ?, ?, datetime('now'))
+                """,
+                (
+                    new_sid,
+                    session_id,
+                    target_seq_id,
+                    fork_title,
+                    source_session.objective,
+                    source_session.config_json,
+                    source_session.budget_limit_usd,
+                    total_fork_cost,
+                )
+            )
+
+            # Insert seats with PARKED state and adjusted costs
+            for st in copied_seats:
+                seat_id = st["id"]
+                st_cost = seat_fork_costs.get(seat_id, 0.0)
+                last_seen = min(int(st["last_seen_seq_id"]), target_seq_id)
+                new_conn.execute(
+                    """
+                    INSERT INTO seats (
+                        id, session_id, display_name, provider, model_id, role_brief,
+                        state, last_seen_seq_id, context_checkpoint_seq_id, memory_checkpoint_text,
+                        total_cost_usd, config_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'PARKED', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        seat_id,
+                        new_sid,
+                        st["display_name"],
+                        st["provider"],
+                        st["model_id"],
+                        st["role_brief"],
+                        last_seen,
+                        min(int(st["context_checkpoint_seq_id"]), target_seq_id),
+                        st["memory_checkpoint_text"],
+                        st_cost,
+                        st["config_json"],
+                    )
+                )
+
+            # Insert cloned events
+            for e in copied_events:
+                new_conn.execute(
+                    """
+                    INSERT INTO events (
+                        seq_id, session_id, wave_id, seat_id, event_type, visibility,
+                        target_seats_json, payload_json, git_commit_sha,
+                        input_tokens, cached_tokens, output_tokens, cost_usd, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        e.seq_id,
+                        new_sid,
+                        e.wave_id,
+                        e.seat_id,
+                        e.event_type,
+                        e.visibility,
+                        e.target_seats_json,
+                        e.payload_json,
+                        e.git_commit_sha,
+                        e.input_tokens,
+                        e.cached_tokens,
+                        e.output_tokens,
+                        e.cost_usd,
+                        e.created_at,
+                    )
+                )
+
+            # Insert cloned IPC logs
+            for r in copied_ipc:
+                new_conn.execute(
+                    """
+                    INSERT INTO ipc_audit_log (
+                        session_id, seq_id, seat_id, bridge_module, action,
+                        request_summary_json, firewall_decision, latency_ms, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_sid,
+                        r["seq_id"],
+                        r["seat_id"],
+                        r["bridge_module"],
+                        r["action"],
+                        r["request_summary_json"],
+                        r["firewall_decision"],
+                        r["latency_ms"],
+                        r["created_at"],
+                    )
+                )
+
+            new_conn.execute("COMMIT;")
+
+        # 4. Clone Git repository in /shared/ and checkout target commit
+        latest_git_sha = None
+        for e in reversed(copied_events):
+            if e.git_commit_sha:
+                latest_git_sha = e.git_commit_sha
+                break
+
+        src_shared = src_ws / "shared"
+        new_shared = new_ws / "shared"
+        if (src_shared / ".git").is_dir():
+            if new_shared.exists():
+                shutil.rmtree(new_shared, ignore_errors=True)
+            try:
+                # Clone local repo cleanly
+                subprocess.run(
+                    ["git", "clone", str(src_shared), str(new_shared)],
+                    check=True,
+                    capture_output=True,
+                    text=True
+                )
+                if latest_git_sha:
+                    subprocess.run(
+                        ["git", "checkout", latest_git_sha],
+                        cwd=str(new_shared),
+                        check=True,
+                        capture_output=True,
+                        text=True
+                    )
+            except Exception as exc:
+                logger.warning("Git clone/checkout failed during fork: %s; falling back to file copy", exc)
+                shutil.copytree(src_shared, new_shared, dirs_exist_ok=True)
+        elif src_shared.is_dir():
+            shutil.copytree(src_shared, new_shared, dirs_exist_ok=True)
+
+        # Ensure standard shared subdirectories exist
+        (new_shared / "web").mkdir(parents=True, exist_ok=True)
+        (new_shared / "papers").mkdir(parents=True, exist_ok=True)
+        (new_shared / "tools").mkdir(parents=True, exist_ok=True)
+
+        # 5. Restore private scratchpad snapshots
+        src_private = src_ws / "private"
+        new_private = new_ws / "private"
+        if src_private.is_dir():
+            for seat_dir in src_private.iterdir():
+                if seat_dir.is_dir():
+                    dst_seat_dir = new_private / seat_dir.name
+                    dst_seat_dir.mkdir(parents=True, exist_ok=True)
+                    (dst_seat_dir / ".logs").mkdir(parents=True, exist_ok=True)
+                    for item in seat_dir.iterdir():
+                        if item.name == ".logs":
+                            continue
+                        dst_item = dst_seat_dir / item.name
+                        if item.is_dir():
+                            shutil.copytree(item, dst_item, dirs_exist_ok=True)
+                        else:
+                            shutil.copy2(item, dst_item)
+
+        logger.info(
+            "Time-Travel Fork complete: parent=%s, target_seq=%d, new_session=%s",
+            session_id, target_seq_id, new_sid
+        )
+        return new_sid
+
+    # -----------------------------------------------------------------
+    # Helper Serialization
+    # -----------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_event(row: sqlite3.Row) -> EventRecord:
+        """Convert a sqlite3.Row to an EventRecord dataclass."""
+        try:
+            target_seats = json.loads(row["target_seats_json"])
+        except Exception:
+            target_seats = []
+
+        try:
+            payload = json.loads(row["payload_json"])
+        except Exception:
+            payload = row["payload_json"]
+
+        return EventRecord(
+            seq_id=int(row["seq_id"]),
+            session_id=row["session_id"],
+            wave_id=int(row["wave_id"]),
+            seat_id=row["seat_id"],
+            event_type=row["event_type"],
+            visibility=row["visibility"],
+            target_seats=target_seats,
+            payload=payload,
+            git_commit_sha=row["git_commit_sha"],
+            input_tokens=int(row["input_tokens"]),
+            cached_tokens=int(row["cached_tokens"]),
+            output_tokens=int(row["output_tokens"]),
+            cost_usd=float(row["cost_usd"]),
+            created_at=row["created_at"],
+        )
+
+    # -----------------------------------------------------------------
+    # Async Methods (Non-blocking wrappers using asyncio.to_thread)
+    # -----------------------------------------------------------------
+
+    async def async_init_db(self) -> None:
+        """Asynchronously initialize the database."""
+        await asyncio.to_thread(self.init_db)
+
+    async def async_create_session(self, *args, **kwargs) -> SessionRecord:
+        """Asynchronously create a session."""
+        return await asyncio.to_thread(self.create_session, *args, **kwargs)
+
+    async def async_get_session(self, *args, **kwargs) -> Optional[SessionRecord]:
+        """Asynchronously get a session."""
+        return await asyncio.to_thread(self.get_session, *args, **kwargs)
+
+    async def async_update_session(self, *args, **kwargs) -> Optional[SessionRecord]:
+        """Asynchronously update a session."""
+        return await asyncio.to_thread(self.update_session, *args, **kwargs)
+
+    async def async_list_sessions(self) -> List[SessionRecord]:
+        """Asynchronously list all sessions."""
+        return await asyncio.to_thread(self.list_sessions)
+
+    async def async_upsert_seat(self, *args, **kwargs) -> SeatRecord:
+        """Asynchronously upsert a seat."""
+        return await asyncio.to_thread(self.upsert_seat, *args, **kwargs)
+
+    async def async_get_seat(self, *args, **kwargs) -> Optional[SeatRecord]:
+        """Asynchronously get a seat."""
+        return await asyncio.to_thread(self.get_seat, *args, **kwargs)
+
+    async def async_list_seats(self, *args, **kwargs) -> List[SeatRecord]:
+        """Asynchronously list seats."""
+        return await asyncio.to_thread(self.list_seats, *args, **kwargs)
+
+    async def async_update_seat_state(self, *args, **kwargs) -> None:
+        """Asynchronously update seat state."""
+        await asyncio.to_thread(self.update_seat_state, *args, **kwargs)
+
+    async def async_update_seat_checkpoint(self, *args, **kwargs) -> None:
+        """Asynchronously update seat checkpoint."""
+        await asyncio.to_thread(self.update_seat_checkpoint, *args, **kwargs)
+
+    async def async_log_event(self, *args, **kwargs) -> EventRecord:
+        """Asynchronously log an event."""
+        return await asyncio.to_thread(self.log_event, *args, **kwargs)
+
+    async def async_get_event(self, *args, **kwargs) -> Optional[EventRecord]:
+        """Asynchronously get an event."""
+        return await asyncio.to_thread(self.get_event, *args, **kwargs)
+
+    async def async_get_events(self, *args, **kwargs) -> List[EventRecord]:
+        """Asynchronously get raw events."""
+        return await asyncio.to_thread(self.get_events, *args, **kwargs)
+
+    async def async_get_visible_events(self, *args, **kwargs) -> List[EventRecord]:
+        """Asynchronously get visibility projected events."""
+        return await asyncio.to_thread(self.get_visible_events, *args, **kwargs)
+
+    async def async_get_latest_seq_id(self, *args, **kwargs) -> int:
+        """Asynchronously get latest sequence ID."""
+        return await asyncio.to_thread(self.get_latest_seq_id, *args, **kwargs)
+
+    async def async_get_latest_git_commit(self, *args, **kwargs) -> Optional[str]:
+        """Asynchronously get latest Git commit SHA."""
+        return await asyncio.to_thread(self.get_latest_git_commit, *args, **kwargs)
+
+    async def async_log_ipc_audit(self, *args, **kwargs) -> int:
+        """Asynchronously log an IPC audit entry."""
+        return await asyncio.to_thread(self.log_ipc_audit, *args, **kwargs)
+
+    async def async_update_ipc_audit(self, *args, **kwargs) -> None:
+        """Asynchronously update an IPC audit entry."""
+        await asyncio.to_thread(self.update_ipc_audit, *args, **kwargs)
+
+    async def async_get_ipc_audit_logs(self, *args, **kwargs) -> List[IPCAuditRecord]:
+        """Asynchronously get IPC audit logs."""
+        return await asyncio.to_thread(self.get_ipc_audit_logs, *args, **kwargs)
+
+    async def async_record_cost(self, *args, **kwargs) -> Dict[str, Any]:
+        """Asynchronously record costs."""
+        return await asyncio.to_thread(self.record_cost, *args, **kwargs)
+
+    async def async_get_cost_summary(self, *args, **kwargs) -> Dict[str, Any]:
+        """Asynchronously get cost summary."""
+        return await asyncio.to_thread(self.get_cost_summary, *args, **kwargs)
+
+    async def async_fork_session(self, *args, **kwargs) -> str:
+        """Asynchronously fork a session."""
+        return await asyncio.to_thread(self.fork_session, *args, **kwargs)
+
+
+# =====================================================================
+# Dedicated Asynchronous Facade
+# =====================================================================
+
+class AsyncStorage:
+    """Asynchronous facade over Storage for clean `await storage.log_event(...)` ergonomics."""
+
+    def __init__(self, db_path: Union[str, Path], session_id: Optional[str] = None):
+        self._sync_storage = Storage(db_path, session_id=session_id)
+
+    @property
+    def sync(self) -> Storage:
+        """Direct access to underlying synchronous Storage."""
+        return self._sync_storage
+
+    @property
+    def session_id(self) -> Optional[str]:
+        return self._sync_storage.session_id
+
+    @session_id.setter
+    def session_id(self, val: Optional[str]) -> None:
+        self._sync_storage.session_id = val
+
+    async def init_db(self) -> None:
+        await self._sync_storage.async_init_db()
+
+    async def create_session(self, *args, **kwargs) -> SessionRecord:
+        return await self._sync_storage.async_create_session(*args, **kwargs)
+
+    async def get_session(self, *args, **kwargs) -> Optional[SessionRecord]:
+        return await self._sync_storage.async_get_session(*args, **kwargs)
+
+    async def update_session(self, *args, **kwargs) -> Optional[SessionRecord]:
+        return await self._sync_storage.async_update_session(*args, **kwargs)
+
+    async def list_sessions(self) -> List[SessionRecord]:
+        return await self._sync_storage.async_list_sessions()
+
+    async def upsert_seat(self, *args, **kwargs) -> SeatRecord:
+        return await self._sync_storage.async_upsert_seat(*args, **kwargs)
+
+    async def get_seat(self, *args, **kwargs) -> Optional[SeatRecord]:
+        return await self._sync_storage.async_get_seat(*args, **kwargs)
+
+    async def list_seats(self, *args, **kwargs) -> List[SeatRecord]:
+        return await self._sync_storage.async_list_seats(*args, **kwargs)
+
+    async def update_seat_state(self, *args, **kwargs) -> None:
+        await self._sync_storage.async_update_seat_state(*args, **kwargs)
+
+    async def update_seat_checkpoint(self, *args, **kwargs) -> None:
+        await self._sync_storage.async_update_seat_checkpoint(*args, **kwargs)
+
+    async def log_event(self, *args, **kwargs) -> EventRecord:
+        return await self._sync_storage.async_log_event(*args, **kwargs)
+
+    async def get_event(self, *args, **kwargs) -> Optional[EventRecord]:
+        return await self._sync_storage.async_get_event(*args, **kwargs)
+
+    async def get_events(self, *args, **kwargs) -> List[EventRecord]:
+        return await self._sync_storage.async_get_events(*args, **kwargs)
+
+    async def get_visible_events(self, *args, **kwargs) -> List[EventRecord]:
+        return await self._sync_storage.async_get_visible_events(*args, **kwargs)
+
+    async def get_latest_seq_id(self, *args, **kwargs) -> int:
+        return await self._sync_storage.async_get_latest_seq_id(*args, **kwargs)
+
+    async def get_latest_git_commit(self, *args, **kwargs) -> Optional[str]:
+        return await self._sync_storage.async_get_latest_git_commit(*args, **kwargs)
+
+    async def log_ipc_audit(self, *args, **kwargs) -> int:
+        return await self._sync_storage.async_log_ipc_audit(*args, **kwargs)
+
+    async def update_ipc_audit(self, *args, **kwargs) -> None:
+        await self._sync_storage.async_update_ipc_audit(*args, **kwargs)
+
+    async def get_ipc_audit_logs(self, *args, **kwargs) -> List[IPCAuditRecord]:
+        return await self._sync_storage.async_get_ipc_audit_logs(*args, **kwargs)
+
+    async def record_cost(self, *args, **kwargs) -> Dict[str, Any]:
+        return await self._sync_storage.async_record_cost(*args, **kwargs)
+
+    async def get_cost_summary(self, *args, **kwargs) -> Dict[str, Any]:
+        return await self._sync_storage.async_get_cost_summary(*args, **kwargs)
+
+    async def fork_session(self, *args, **kwargs) -> str:
+        return await self._sync_storage.async_fork_session(*args, **kwargs)
+
+
+# =====================================================================
+# Standalone Helper Functions
+# =====================================================================
+
+def fork_session(
+    session_id: str,
+    target_seq_id: int,
+    db_path: Union[str, Path] = "council.db",
+    new_session_id: Optional[str] = None,
+    new_title: Optional[str] = None,
+    base_workspace_dir: Optional[Union[str, Path]] = None,
+    target_db_path: Optional[Union[str, Path]] = None,
+) -> str:
+    """Convenience standalone wrapper for Time-Travel Forking."""
+    storage = Storage(db_path, session_id=session_id)
+    return storage.fork_session(
+        session_id=session_id,
+        target_seq_id=target_seq_id,
+        new_session_id=new_session_id,
+        new_title=new_title,
+        base_workspace_dir=base_workspace_dir,
+        target_db_path=target_db_path,
+    )

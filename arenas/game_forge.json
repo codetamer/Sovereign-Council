@@ -1,0 +1,63 @@
+{
+  "id": "game_forge",
+  "name": "Game Forge",
+  "title": "Autonomous Game Studio",
+  "description": "Multi-agent studio co-coding an HTML5 Canvas game in /shared/web/ live for the Observer, with automated browser playtesting, physics, audio, and bots.",
+  "objective": "Design, co-code, and playtest a complete, polished 2D browser canvas game in /workspace/shared/web/index.html with interactive physics, particle systems, procedural level progression, sound synthesis, and automated AI playtester bots.",
+  "budget_limit_usd": 15.0,
+  "config": {
+    "debounce_ms": 1500,
+    "max_tool_steps_per_turn": 10,
+    "firewall_policy": "observer_gated",
+    "quiet_period_rounds": 4
+  },
+  "initial_files": {
+    "shared/web/index.html": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\" />\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n  <title>Council Game Forge Arena</title>\n  <style>\n    body { margin: 0; background: #0a0a10; color: #fff; font-family: monospace; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; overflow: hidden; }\n    canvas { border: 2px solid #3b82f6; border-radius: 8px; background: #111827; box-shadow: 0 0 20px rgba(59, 130, 246, 0.4); }\n    #hud { margin-bottom: 12px; font-size: 14px; color: #94a3b8; }\n  </style>\n</head>\n<body>\n  <div id=\"hud\">Sovereign Game Forge &bull; Stage Live Preview &bull; Waiting for Council Engine...</div>\n  <canvas id=\"gameCanvas\" width=\"800\" height=\"500\"></canvas>\n  <script>\n    const canvas = document.getElementById('gameCanvas');\n    const ctx = canvas.getContext('2d');\n    ctx.fillStyle = '#1e293b';\n    ctx.fillRect(0, 0, canvas.width, canvas.height);\n    ctx.fillStyle = '#60a5fa';\n    ctx.font = '20px sans-serif';\n    ctx.textAlign = 'center';\n    ctx.fillText('Autonomous Council Initializing Game Stage...', canvas.width/2, canvas.height/2);\n  </script>\n</body>\n</html>\n"
+  },
+  "seats": [
+    {
+      "id": "seat_architect",
+      "display_name": "Game Architect",
+      "provider": "anthropic",
+      "model_id": "claude-3-7-sonnet-latest",
+      "role_brief": "Core game loop engineer and systems architect. Owns the core state engine, requestAnimationFrame loop, event dispatcher, and overall modular architecture in /workspace/shared/web/.",
+      "config": {
+        "temperature": 0.4,
+        "max_tokens": 4096
+      }
+    },
+    {
+      "id": "seat_mechanics",
+      "display_name": "Mechanics Designer",
+      "provider": "openai",
+      "model_id": "gpt-4o",
+      "role_brief": "Gameplay mechanics and physics programmer. Implements collision detection, spatial hashing, player controls, jump/motion physics curves, and weapon/entity interactions.",
+      "config": {
+        "temperature": 0.3,
+        "max_tokens": 4096
+      }
+    },
+    {
+      "id": "seat_visuals",
+      "display_name": "Visual & Audio FX",
+      "provider": "gemini",
+      "model_id": "gemini-2.0-flash",
+      "role_brief": "Visual FX and Web Audio synthesizer. Creates dynamic particle systems, screen shake, lighting shaders, color palettes, and retro Web Audio API sound synthesis without external asset dependencies.",
+      "config": {
+        "temperature": 0.5,
+        "max_tokens": 4096
+      }
+    },
+    {
+      "id": "seat_tester",
+      "display_name": "Adversarial Bot & QA",
+      "provider": "deepseek",
+      "model_id": "deepseek-reasoner",
+      "role_brief": "Playtester, balance auditor, and automated QA tester. Writes headless simulation scripts, tests frame rendering via Playwright / inspect_image, stress-tests boundary conditions, and logs balance issues.",
+      "config": {
+        "temperature": 0.3,
+        "max_tokens": 4096
+      }
+    }
+  ]
+}

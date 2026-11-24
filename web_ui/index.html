@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sovereign Council // Observer God-View</title>
+  <link rel="stylesheet" href="/ui/style.css" />
+</head>
+<body>
+  <!-- ========================================================================= -->
+  <!-- Top God-Mode Transport Bar                                                -->
+  <!-- ========================================================================= -->
+  <header id="god-bar">
+    <div class="god-brand">
+      <div class="logo-badge">
+        <span class="logo-glyph">⬡</span>
+        <div class="logo-text">
+          <span class="brand-title">SOVEREIGN COUNCIL</span>
+          <span class="brand-sub">OBSERVER GOD-VIEW // KERNEL v1.0</span>
+        </div>
+      </div>
+
+      <div class="session-picker-wrap">
+        <select id="session-select" aria-label="Select Session">
+          <option value="">Loading sessions...</option>
+        </select>
+        <button id="btn-new-session" class="btn btn-sm btn-outline" title="Create a new council session">+ New</button>
+        <button id="btn-arenas-modal" class="btn btn-sm btn-primary" title="Browse and launch starter arenas">⚡ Arenas</button>
+      </div>
+    </div>
+
+    <!-- Transport Controls -->
+    <div class="transport-controls">
+      <button id="btn-resume" class="btn btn-icon btn-success" title="Play / Resume Council Autonomous Loop">▶</button>
+      <button id="btn-pause" class="btn btn-icon btn-secondary" title="Pause Council Execution">⏸</button>
+      <button id="btn-step" class="btn btn-icon btn-outline" title="Step 1 Wave / Micro-batch">⏭ Step</button>
+      <button id="btn-fork-modal" class="btn btn-sm btn-warning" title="Time-Travel Fork at Selected Event">🔱 Fork Timeline</button>
+      <div class="status-pill" id="session-status-pill">
+        <span class="status-dot paused"></span>
+        <span id="session-status-text">PAUSED</span>
+      </div>
+    </div>
+
+    <!-- Live Telemetry & God Indicators -->
+    <div class="god-telemetry">
+      <div class="telemetry-item" title="Live bwrap Linux namespace execution status">
+        <span class="indicator-dot" id="bwrap-indicator"></span>
+        <span class="telemetry-label">SANDBOX</span>
+      </div>
+
+      <div class="telemetry-item spend-meter-wrap" title="Live USD spend vs hard budget cap">
+        <div class="spend-header">
+          <span class="spend-title">SPEND:</span>
+          <span id="live-spend-val">$0.000</span>
+          <span class="spend-limit">/ <span id="budget-limit-val">$10.00</span></span>
+        </div>
+        <div class="spend-bar-bg">
+          <div id="spend-bar-fill" class="spend-bar-fill" style="width: 0%;"></div>
+        </div>
+      </div>
+
+      <div class="telemetry-item firewall-alert-pill" id="firewall-pill" title="IPC Risk Firewall Pending Approvals">
+        <span class="fw-icon">🛡️</span>
+        <span class="fw-text">FIREWALL</span>
+        <span id="fw-pending-count" class="badge badge-rose">0</span>
+      </div>
+
+      <!-- View Navigation Tabs -->
+      <div class="nav-view-group">
+        <button class="nav-tab active" data-view="deck">God-Deck</button>
+        <button class="nav-tab" data-view="graph">Interaction Graph</button>
+        <button class="nav-tab" data-view="git">Git Diff Ledger</button>
+        <button class="nav-tab" data-view="firewall">Risk Firewall</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ========================================================================= -->
+  <!-- Main View: God-Deck (3-Column Split View)                                 -->
+  <!-- ========================================================================= -->
+  <main id="view-deck" class="view-panel active">
+    <!-- LEFT PANEL: Members Roster & Quick Controls -->
+    <aside id="left-roster" class="column-panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <span>COUNCIL ROSTER</span>
+          <span id="roster-seat-count" class="badge badge-dim">0 seats</span>
+        </div>
+        <button id="btn-refresh-roster" class="btn btn-xs btn-ghost" title="Refresh seat states">↻</button>
+      </div>
+
+      <div id="seats-list" class="roster-cards-container">
+        <!-- Seat Cards injected dynamically -->
+        <div class="empty-state">No active session selected.</div>
+      </div>
+
+      <div class="roster-footer">
+        <div class="wave-tracker">
+          <span>CURRENT WAVE:</span>
+          <span id="current-wave-number" class="highlight-val">#1</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- CENTER PANEL: Shared Board & Whisper Radar -->
+    <section id="center-board" class="column-panel">
+      <!-- Board Header & Filter Bar -->
+      <div class="panel-header board-controls-bar">
+        <div class="board-filters">
+          <button class="filter-chip active" data-filter="all">All Events</button>
+          <button class="filter-chip" data-filter="BOARD_POST">Board Posts</button>
+          <button class="filter-chip" data-filter="WHISPER">Whispers</button>
+          <button class="filter-chip" data-filter="TOOL_CALL">Tool Runs</button>
+          <button class="filter-chip" data-filter="SYSTEM_NOTE">System</button>
+        </div>
+
+        <!-- Whisper Radar Toggle Switch -->
+        <div class="whisper-radar-toggle" title="Toggle Whisper Radar: view secret seat-to-seat negotiations with lock badges">
+          <label class="switch-wrap">
+            <input type="checkbox" id="toggle-whisper-radar" checked />
+            <span class="slider round"></span>
+          </label>
+          <span class="radar-label">
+            <span class="lock-icon">🔒</span> Whisper Radar
+          </span>
+        </div>
+
+        <div class="board-actions">
+          <label class="autoscroll-label">
+            <input type="checkbox" id="chk-autoscroll" checked /> Auto-scroll
+          </label>
+          <button id="btn-clear-feed" class="btn btn-xs btn-ghost" title="Clear board view">Clear</button>
+        </div>
+      </div>
+
+      <!-- Shared Board Events Feed -->
+      <div id="board-feed" class="board-events-stream">
+        <div class="feed-welcome">
+          <h3>Sovereign Council Shared Board Ready</h3>
+          <p>Events, thoughts, tool executions, and whispers will stream here in real-time.</p>
+        </div>
+      </div>
+
+      <!-- Observer Global Broadcast Input -->
+      <div id="observer-broadcast-bar" class="broadcast-composer">
+        <div class="composer-header">
+          <span class="composer-badge">OBSERVER BROADCAST</span>
+          <div class="mention-selector">
+            <span class="mention-label">Wake Target:</span>
+            <select id="broadcast-mention-target" aria-label="Mention Target">
+              <option value="ALL">@all (Wake Whole Council)</option>
+              <!-- Populated dynamically with @seat_1, @seat_2, etc. -->
+            </select>
+          </div>
+        </div>
+        <div class="composer-body">
+          <textarea
+            id="broadcast-input"
+            rows="2"
+            placeholder="Broadcast message to the council board (wakes council)... [Cmd/Ctrl + Enter to send]"
+          ></textarea>
+          <button id="btn-send-broadcast" class="btn btn-primary btn-send">
+            <span>Broadcast</span>
+            <span class="btn-kbd">↵</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT PANEL: Live Playground Stage & Shared Workspace -->
+    <aside id="right-stage" class="column-panel">
+      <!-- Right Pane Tabs -->
+      <div class="panel-header stage-header-tabs">
+        <div class="tab-button-group">
+          <button class="stage-tab active" data-tab="stage">
+            <span class="tab-dot"></span> Live Stage (/shared/web/)
+          </button>
+          <button class="stage-tab" data-tab="files">
+            <span>📁 Shared Files & Tools</span>
+          </button>
+        </div>
+
+        <div class="stage-quick-actions" id="stage-actions-bar">
+          <button id="btn-stage-reload" class="btn btn-xs btn-outline" title="Reload Stage Iframe">↻ Reload</button>
+          <button id="btn-stage-popout" class="btn btn-xs btn-ghost" title="Open Stage in New Browser Window">↗ Open</button>
+        </div>
+      </div>
+
+      <!-- Tab Content 1: Live Stage iframe -->
+      <div id="tab-stage-view" class="stage-tab-content active">
+        <div class="stage-iframe-wrapper">
+          <iframe id="stage-iframe" src="about:blank" title="Live Stage Preview"></iframe>
+        </div>
+      </div>
+
+      <!-- Tab Content 2: Shared Workspace Files & Tools -->
+      <div id="tab-files-view" class="stage-tab-content">
+        <div class="files-explorer-split">
+          <div class="files-tree-panel">
+            <div class="tree-header">
+              <span>SHARED TREE</span>
+              <button id="btn-refresh-tree" class="btn btn-xs btn-ghost">↻</button>
+            </div>
+            <ul id="shared-tree-list" class="file-tree-list">
+              <li class="file-item dim">Loading files...</li>
+            </ul>
+          </div>
+          <div class="files-preview-panel">
+            <div class="preview-header">
+              <span id="preview-filepath">No file selected</span>
+              <button id="btn-copy-file" class="btn btn-xs btn-ghost">Copy</button>
+            </div>
+            <pre id="preview-content" class="code-preview"><code>Select a file from /shared/ to inspect content.</code></pre>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- ========================================================================= -->
+  <!-- View Panel: Interaction Graph & Timeline Replay                           -->
+  <!-- ========================================================================= -->
+  <section id="view-graph" class="view-panel">
+    <div class="graph-view-container">
+      <div class="graph-top-bar">
+        <div class="graph-title-group">
+          <h2>COUNCIL INTERACTION NETWORK & CONVERGENCE REPLAY</h2>
+          <p>Directed communication vectors: Public mentions (cyan), Whispers (purple), Shared file edits (emerald).</p>
+        </div>
+        <div class="graph-controls">
+          <button id="btn-reset-graph" class="btn btn-sm btn-outline">Center Graph</button>
+        </div>
+      </div>
+
+      <div class="graph-canvas-wrap">
+        <canvas id="interaction-canvas"></canvas>
+      </div>
+
+      <!-- Timeline Replay Slider -->
+      <div class="timeline-replay-bar">
+        <div class="replay-controls">
+          <button id="btn-replay-play" class="btn btn-sm btn-outline">▶ Play Replay</button>
+          <span class="replay-seq-display">Event <strong id="replay-curr-seq">0</strong> of <strong id="replay-max-seq">0</strong></span>
+        </div>
+        <input type="range" id="replay-slider" min="0" max="0" value="0" class="replay-range" />
+      </div>
+    </div>
+  </section>
+
+  <!-- ========================================================================= -->
+  <!-- View Panel: Git Diff Ledger                                               -->
+  <!-- ========================================================================= -->
+  <section id="view-git" class="view-panel">
+    <div class="git-view-container">
+      <div class="git-sidebar">
+        <div class="git-sidebar-header">
+          <h3>GIT COMMITS (/shared/)</h3>
+          <button id="btn-refresh-git" class="btn btn-xs btn-ghost">↻</button>
+        </div>
+        <div id="git-commits-list" class="git-commits-stream">
+          <div class="empty-state">Loading commits...</div>
+        </div>
+      </div>
+
+      <div class="git-diff-viewer">
+        <div class="diff-header">
+          <div class="diff-title-wrap">
+            <span class="diff-badge">DIFF VIEW</span>
+            <span id="diff-commit-info">Select a commit to view side-by-side / unified diff</span>
+          </div>
+        </div>
+        <pre id="git-diff-content" class="diff-code-view"><code>No commit selected.</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========================================================================= -->
+  <!-- View Panel: IPC Firewall & Audit Log                                      -->
+  <!-- ========================================================================= -->
+  <section id="view-firewall" class="view-panel">
+    <div class="firewall-view-container">
+      <div class="fw-section-header">
+        <div class="fw-title-group">
+          <h2>EXECUTION RISK FIREWALL & AUDIT LOG</h2>
+          <p>Host-side gate for Tier 3 external bridges (market orders, real-world writes, MCP actions).</p>
+        </div>
+        <button id="btn-refresh-fw" class="btn btn-sm btn-outline">↻ Refresh</button>
+      </div>
+
+      <!-- Pending Approval Cards -->
+      <div class="fw-pending-section">
+        <div class="fw-subhead">
+          <span>PENDING OBSERVER APPROVALS</span>
+          <span id="fw-pending-badge" class="badge badge-rose">0 pending</span>
+        </div>
+        <div id="fw-pending-cards-grid" class="fw-pending-grid">
+          <div class="empty-state">No actions currently waiting for approval.</div>
+        </div>
+      </div>
+
+      <!-- Full Audit Log Table -->
+      <div class="fw-audit-section">
+        <div class="fw-subhead">HISTORICAL IPC AUDIT LOG</div>
+        <div class="table-wrap">
+          <table class="fw-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Seat</th>
+                <th>Bridge Module</th>
+                <th>Action</th>
+                <th>Request Summary</th>
+                <th>Decision</th>
+                <th>Latency</th>
+                <th>Time</th>
+              </tr>
+            </thead>
+            <tbody id="fw-audit-tbody">
+              <tr><td colspan="8" class="text-center dim">Loading audit log...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========================================================================= -->
+  <!-- Slide-Over Drawer: Private Mind Inspector & Off-Board DM                  -->
+  <!-- ========================================================================= -->
+  <div id="mind-drawer-overlay" class="drawer-overlay"></div>
+  <aside id="mind-drawer" class="slide-drawer">
+    <div class="drawer-header">
+      <div class="drawer-seat-meta">
+        <span class="drawer-avatar" id="drawer-seat-avatar">🤖</span>
+        <div class="drawer-seat-info">
+          <h3 id="drawer-seat-name">Seat Mind</h3>
+          <span class="drawer-sub" id="drawer-seat-details">seat_1 &bull; model</span>
+        </div>
+      </div>
+      <button id="btn-close-drawer" class="btn btn-icon btn-ghost">✕</button>
+    </div>
+
+    <!-- Drawer Tabs -->
+    <div class="drawer-tab-bar">
+      <button class="drawer-tab active" data-dtab="thoughts">Thoughts Stream</button>
+      <button class="drawer-tab" data-dtab="files">Private Files (/private/)</button>
+      <button class="drawer-tab" data-dtab="dm">Direct 1-on-1 DM</button>
+    </div>
+
+    <!-- Drawer Content: Thoughts -->
+    <div id="dtab-thoughts" class="drawer-tab-body active">
+      <div class="thoughts-stream" id="drawer-thoughts-list">
+        <div class="empty-state">No thoughts logged for this seat yet.</div>
+      </div>
+    </div>
+
+    <!-- Drawer Content: Private Files Browser -->
+    <div id="dtab-files" class="drawer-tab-body">
+      <div class="private-files-wrapper">
+        <div class="private-tree-header">
+          <span>PRIVATE WORKSPACE FILES</span>
+          <button id="btn-refresh-private-files" class="btn btn-xs btn-ghost">↻</button>
+        </div>
+        <ul id="private-files-list" class="file-tree-list">
+          <li class="file-item dim">Loading private files...</li>
+        </ul>
+        <div class="private-file-preview-wrap">
+          <div class="preview-header">
+            <span id="private-preview-path">Select a file</span>
+          </div>
+          <pre id="private-preview-content" class="code-preview"><code>Select a private scratchpad or .log file to inspect.</code></pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- Drawer Content: Direct 1-on-1 Off-Board DM -->
+    <div id="dtab-dm" class="drawer-tab-body">
+      <div class="dm-container">
+        <div class="dm-explainer">
+          <p>Send an off-board private prompt directly to this seat.</p>
+          <p class="dim">This message is strictly isolated: it wakes only this seat and never leaks to the shared board.</p>
+        </div>
+        <div class="dm-history-list" id="drawer-dm-history">
+          <!-- DMs listed here -->
+        </div>
+        <div class="dm-composer">
+          <textarea id="dm-input-text" rows="3" placeholder="Type private instruction to this seat..."></textarea>
+          <button id="btn-send-dm" class="btn btn-primary">Send Private DM</button>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ========================================================================= -->
+  <!-- Modal: Starter Arenas Launcher                                            -->
+  <!-- ========================================================================= -->
+  <div id="arenas-modal" class="modal-backdrop">
+    <div class="modal-box modal-lg">
+      <div class="modal-header">
+        <h3>⚡ Starter Arenas (Ready-To-Run Councils)</h3>
+        <button class="btn btn-xs btn-ghost modal-close-btn" data-modal="arenas-modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="dim">Launch a specialized sovereign council pre-configured for high-impact domains:</p>
+        <div id="arenas-cards-grid" class="arenas-grid">
+          <div class="empty-state">Loading arena configurations...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================= -->
+  <!-- Modal: New Custom Session                                                 -->
+  <!-- ========================================================================= -->
+  <div id="new-session-modal" class="modal-backdrop">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>Create New Sovereign Council Session</h3>
+        <button class="btn btn-xs btn-ghost modal-close-btn" data-modal="new-session-modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label>Council Title</label>
+          <input type="text" id="new-session-title" class="form-input" value="Autonomous Synthesis Council" />
+        </div>
+        <div class="form-group">
+          <label>Objective</label>
+          <textarea id="new-session-objective" class="form-input" rows="3">Collaborate autonomously to analyze inputs, produce verified solutions, co-code in /shared/, and verify results.</textarea>
+        </div>
+        <div class="form-group">
+          <label>Hard Budget Cap ($ USD)</label>
+          <input type="number" id="new-session-budget" class="form-input" value="10.00" step="1.0" min="1.0" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary modal-close-btn" data-modal="new-session-modal">Cancel</button>
+        <button id="btn-confirm-create-session" class="btn btn-primary">Initialize Council</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================= -->
+  <!-- Modal: Time-Travel Fork Dialog                                            -->
+  <!-- ========================================================================= -->
+  <div id="fork-modal" class="modal-backdrop">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>🔱 Time-Travel Fork Session</h3>
+        <button class="btn btn-xs btn-ghost modal-close-btn" data-modal="fork-modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="dim">Clone session state, events up to target event seq_id, and checkout the exact git commit in /shared/.</p>
+        <div class="form-group">
+          <label>Target Event Sequence ID (seq_id)</label>
+          <input type="number" id="fork-target-seq" class="form-input" value="1" min="1" />
+        </div>
+        <div class="form-group">
+          <label>Forked Session Title</label>
+          <input type="text" id="fork-session-title" class="form-input" placeholder="Forked Timeline Alpha" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary modal-close-btn" data-modal="fork-modal">Cancel</button>
+        <button id="btn-confirm-fork" class="btn btn-warning">Fork Timeline</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main JavaScript Application -->
+  <script src="/ui/app.js"></script>
+</body>
+</html>
