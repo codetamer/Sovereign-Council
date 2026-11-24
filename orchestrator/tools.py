@@ -325,11 +325,19 @@ TOOL_EXAMPLES: Dict[str, List[Dict[str, Any]]] = {
     ],
     "signal_coordinator": [
         {
-            "description": "Signal that the council objective is fully achieved and deliverables are ready",
+            "description": "Issue or vote for a closing ticket when the council objective is fully achieved",
             "arguments": {
                 "signal_type": "OBJECTIVE_COMPLETE",
                 "summary": "Core multiplayer game loop and unit test suite completed. All invariants verified.",
                 "artifact_paths": ["/workspace/shared/game.py", "/workspace/shared/test_suite.py"],
+            },
+        },
+        {
+            "description": "Explicitly agree to a proposed closing ticket (all members must agree before handoff)",
+            "arguments": {
+                "signal_type": "AGREE_TO_CLOSE",
+                "summary": "Reviewed shared deliverables and test evidence. Concur with closing the council.",
+                "artifact_paths": [],
             },
         },
         {
@@ -626,19 +634,19 @@ def _raw_tool_definitions() -> List[Dict[str, Any]]:
         },
         {
             "name": "signal_coordinator",
-            "concise_description": "Signal the Control-Plane Coordinator: OBJECTIVE_COMPLETE, OBJECT_TO_CLOSE, or REQUEST_ASSISTANCE.",
-            "detailed_description": "Upward handoff protocol primitive. Calling signal_type='OBJECTIVE_COMPLETE' transitions the session to a 1-tick CLOSING_WINDOW, notifying all active seats to either object or confirm handoff. Calling signal_type='OBJECT_TO_CLOSE' aborts the closing window and returns the session to RUNNING. Calling signal_type='REQUEST_ASSISTANCE' logs a non-blocking petition for Coordinator assistance without pausing council execution.",
+            "concise_description": "Signal the Control-Plane Coordinator: OBJECTIVE_COMPLETE, AGREE_TO_CLOSE, OBJECT_TO_CLOSE, or REQUEST_ASSISTANCE.",
+            "detailed_description": "Upward handoff protocol primitive. Calling signal_type='OBJECTIVE_COMPLETE' issues a closing ticket proposal and opens a CLOSING_WINDOW. For the council to close and hand off to the Coordinator, ALL members must agree. Calling signal_type='AGREE_TO_CLOSE' or 'OBJECTIVE_COMPLETE' records agreement. Calling signal_type='OBJECT_TO_CLOSE' aborts the closing ticket and returns the session to RUNNING. Calling signal_type='REQUEST_ASSISTANCE' logs a non-blocking petition for Coordinator assistance without pausing council execution.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "signal_type": {
                         "type": "string",
-                        "enum": ["OBJECTIVE_COMPLETE", "OBJECT_TO_CLOSE", "REQUEST_ASSISTANCE"],
-                        "description": "Signal action type: OBJECTIVE_COMPLETE to initiate closing window, OBJECT_TO_CLOSE to abort closing, REQUEST_ASSISTANCE to petition Coordinator.",
+                        "enum": ["OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE", "OBJECT_TO_CLOSE", "REQUEST_ASSISTANCE"],
+                        "description": "Signal action type: OBJECTIVE_COMPLETE to issue/propose closing ticket, AGREE_TO_CLOSE to vote in agreement, OBJECT_TO_CLOSE to object/abort closing, REQUEST_ASSISTANCE to petition Coordinator. All members must agree before asking the Coordinator to handle from there.",
                     },
                     "summary": {
                         "type": "string",
-                        "description": "Detailed explanation or summary of the signal, completion state, or assistance request.",
+                        "description": "Detailed explanation or summary of the signal, completion state, agreement reason, or assistance request.",
                     },
                     "artifact_paths": {
                         "type": "array",

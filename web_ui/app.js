@@ -309,16 +309,16 @@
     if (s.status === "CLOSING_WINDOW") {
       el.closingBanner.style.display = "flex";
       el.closingBanner.className = "closing-window-banner";
-      if (el.closingBannerIcon) el.closingBannerIcon.textContent = "⏳";
-      if (el.closingBannerTitle) el.closingBannerTitle.textContent = "1-Tick Closing Window Active";
+      if (el.closingBannerIcon) el.closingBannerIcon.textContent = "🗳️";
+      if (el.closingBannerTitle) el.closingBannerTitle.textContent = "Closing Ticket Active — All Members Must Agree";
       const initiator = s.closing_initiator_seat_id ? `Seat '${s.closing_initiator_seat_id}'` : "A council seat";
-      if (el.closingBannerDesc) el.closingBannerDesc.textContent = `${initiator} signaled OBJECTIVE_COMPLETE. Other seats may object or pass turn.`;
+      if (el.closingBannerDesc) el.closingBannerDesc.textContent = `${initiator} issued a Closing Ticket. All active council members must agree before asking the Coordinator to handle from there.`;
     } else if (s.status === "AWAITING_REVIEW") {
       el.closingBanner.style.display = "flex";
       el.closingBanner.className = "closing-window-banner awaiting-review";
       if (el.closingBannerIcon) el.closingBannerIcon.textContent = "🏁";
-      if (el.closingBannerTitle) el.closingBannerTitle.textContent = "Council Awaiting Review — Epistemic Consensus Reached";
-      if (el.closingBannerDesc) el.closingBannerDesc.textContent = "Autonomous loop paused. Executive Handoff Card prepared for review.";
+      if (el.closingBannerTitle) el.closingBannerTitle.textContent = "Unanimous Consensus Reached — Handoff to Coordinator";
+      if (el.closingBannerDesc) el.closingBannerDesc.textContent = "All council members agreed to close. Coordinator is handling executive debrief and handoff.";
     } else {
       el.closingBanner.style.display = "none";
     }

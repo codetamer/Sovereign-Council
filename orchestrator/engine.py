@@ -791,7 +791,7 @@ class CouncilEngine:
                             visibility="PRIVATE",
                             payload={"reason": reason},
                         )
-                        await self._handle_seat_passed(session_id, seat_id)
+                        await self._handle_seat_passed(session_id, seat_id, reason=reason)
                         turn_ended = True
                         break
 
@@ -801,13 +801,14 @@ class CouncilEngine:
                         summary = targs.get("summary", "")
                         artifacts = targs.get("artifact_paths", [])
 
-                        if sig_type == "OBJECTIVE_COMPLETE":
+                        if sig_type in ("OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE"):
                             await self._handle_objective_complete(
                                 session_id=session_id,
                                 seat_id=seat_id,
                                 summary=summary,
                                 artifact_paths=artifacts,
                                 wave_id=wave_id,
+                                signal_type=sig_type,
                             )
                             turn_ended = True
                             break
@@ -942,13 +943,19 @@ class CouncilEngine:
         summary: str,
         artifact_paths: List[str],
         wave_id: int,
+        signal_type: str = "OBJECTIVE_COMPLETE",
     ) -> Dict[str, Any]:
-        """Handle signal_coordinator(OBJECTIVE_COMPLETE): initiate or confirm closing window."""
+        """Handle signal_coordinator(OBJECTIVE_COMPLETE / AGREE_TO_CLOSE): initiate or confirm closing window."""
         closing_state = self._closing_states.get(session_id)
         if closing_state:
             closing_state.agreed_seat_ids.add(seat_id)
             closing_state.pending_seat_ids.discard(seat_id)
-            logger.info(f"Seat {seat_id} confirmed OBJECTIVE_COMPLETE. Pending: {closing_state.pending_seat_ids}")
+
+            all_seats = await self._list_seats(session_id)
+            active_seats = [s for s in all_seats if not self.is_seat_removed(session_id, getattr(s, "id", ""))]
+            total_active = len(active_seats)
+            agreed_count = len(closing_state.agreed_seat_ids)
+            logger.info(f"Seat {seat_id} agreed to closing ({agreed_count}/{total_active}). Pending: {closing_state.pending_seat_ids}")
 
             ev = await self._log_event(
                 session_id=session_id,
@@ -957,19 +964,57 @@ class CouncilEngine:
                 event_type="SIGNAL_COORDINATOR",
                 visibility="PUBLIC",
                 payload={
-                    "signal_type": "OBJECTIVE_COMPLETE",
+                    "signal_type": signal_type,
                     "summary": summary,
                     "artifact_paths": artifact_paths,
+                    "agreed_count": agreed_count,
+                    "total_active": total_active,
                 },
             )
 
-            if len(closing_state.pending_seat_ids) == 0:
+            seat_obj = next((s for s in active_seats if s.id == seat_id), None)
+            display_name = getattr(seat_obj, "display_name", seat_id) if seat_obj else seat_id
+            progress_msg = f"[ROOM] Seat '{display_name}' agreed to the Closing Ticket ({agreed_count}/{total_active} members agreed)."
+            await self._log_event(
+                session_id=session_id,
+                wave_id=wave_id,
+                seat_id=None,
+                event_type="SYSTEM_NOTE",
+                visibility="PUBLIC",
+                payload={"message": progress_msg, "agreed_count": agreed_count, "total_active": total_active},
+            )
+            await self._broadcast({
+                "type": "ROOM_EVENT",
+                "session_id": session_id,
+                "message": progress_msg,
+                "agreed_count": agreed_count,
+                "total_active": total_active,
+            })
+
+            if agreed_count >= total_active or len(closing_state.pending_seat_ids) == 0:
+                consensus_msg = (
+                    f"[ROOM] All council members ({agreed_count}/{total_active}) have unanimously agreed "
+                    f"to the Closing Ticket. Asking Coordinator to handle from here."
+                )
+                await self._log_event(
+                    session_id=session_id,
+                    wave_id=wave_id,
+                    seat_id=None,
+                    event_type="SYSTEM_NOTE",
+                    visibility="PUBLIC",
+                    payload={"message": consensus_msg},
+                )
+                await self._broadcast({
+                    "type": "ROOM_EVENT",
+                    "session_id": session_id,
+                    "message": consensus_msg,
+                })
                 await self._complete_handoff(session_id, closing_state)
 
             return {
                 "status": "success",
-                "signal_type": "OBJECTIVE_COMPLETE",
-                "message": "Closing confirmation recorded.",
+                "signal_type": signal_type,
+                "message": f"Closing confirmation recorded ({agreed_count}/{total_active} members agreed).",
                 "seq_id": getattr(ev, "seq_id", 0),
             }
 
@@ -1005,15 +1050,20 @@ class CouncilEngine:
             event_type="SIGNAL_COORDINATOR",
             visibility="PUBLIC",
             payload={
-                "signal_type": "OBJECTIVE_COMPLETE",
+                "signal_type": signal_type,
                 "summary": summary,
                 "artifact_paths": artifact_paths,
             },
         )
 
         # 4. Post neutral room event:
-        # "[ROOM] Seat '<display_name>' signaled OBJECTIVE_COMPLETE. Call signal_coordinator('OBJECT_TO_CLOSE') to keep the session open, or pass_turn / confirm to hand off to the Coordinator."
-        room_msg = f"[ROOM] Seat '{initiator_display}' signaled OBJECTIVE_COMPLETE. Call signal_coordinator('OBJECT_TO_CLOSE') to keep the session open, or pass_turn / confirm to hand off to the Coordinator."
+        # All members must agree before asking the Coordinator to handle from here
+        room_msg = (
+            f"[ROOM] Seat '{initiator_display}' signaled OBJECTIVE_COMPLETE and issued a Closing Ticket. "
+            f"All {len(active_seats)} members must agree before asking the Coordinator to handle from here. "
+            f"Call signal_coordinator('OBJECT_TO_CLOSE') to keep the session open, "
+            f"or call signal_coordinator('OBJECTIVE_COMPLETE' or 'AGREE_TO_CLOSE') / pass_turn to confirm closure."
+        )
         room_ev = await self._log_event(
             session_id=session_id,
             wave_id=wave_id,
@@ -1022,7 +1072,7 @@ class CouncilEngine:
             visibility="PUBLIC",
             payload={
                 "message": room_msg,
-                "signal_type": "OBJECTIVE_COMPLETE",
+                "signal_type": signal_type,
                 "initiator_seat_id": seat_id,
                 "summary": summary,
                 "artifact_paths": artifact_paths,
@@ -1032,7 +1082,7 @@ class CouncilEngine:
             "type": "ROOM_EVENT",
             "session_id": session_id,
             "message": room_msg,
-            "signal_type": "OBJECTIVE_COMPLETE",
+            "signal_type": signal_type,
             "initiator": seat_id,
             "seq_id": getattr(room_ev, "seq_id", 0),
         })
@@ -1050,12 +1100,12 @@ class CouncilEngine:
         )
 
         if len(other_active_ids) == 0:
-            logger.info(f"Session {session_id}: Single-seat council; completing handoff immediately.")
+            logger.info(f"Session {session_id}: Single-seat council; all members agreed; completing handoff immediately.")
             await self._complete_handoff(session_id, new_state)
             return {
                 "status": "success",
-                "signal_type": "OBJECTIVE_COMPLETE",
-                "message": "Single active seat handoff completed.",
+                "signal_type": signal_type,
+                "message": "Single active seat handoff completed with unanimous consensus.",
                 "seq_id": getattr(sig_ev, "seq_id", 0),
             }
 
@@ -1065,8 +1115,8 @@ class CouncilEngine:
 
         return {
             "status": "success",
-            "signal_type": "OBJECTIVE_COMPLETE",
-            "message": "Closing window initiated. Waking active peers for confirmation.",
+            "signal_type": signal_type,
+            "message": f"Closing ticket issued (1/{len(active_seats)} agreed). Waking active peers for confirmation.",
             "seq_id": getattr(sig_ev, "seq_id", 0),
         }
 
@@ -1204,17 +1254,52 @@ class CouncilEngine:
             "seq_id": getattr(ev, "seq_id", 0),
         }
 
-    async def _handle_seat_passed(self, session_id: str, seat_id: str) -> None:
+    async def _handle_seat_passed(self, session_id: str, seat_id: str, reason: str = "") -> None:
         """Handle seat pass turn during CLOSING_WINDOW state machine."""
         closing_state = self._closing_states.get(session_id)
         if not closing_state:
             return
 
+        # Check if the pass reason explicitly indicates an objection or unreadiness
+        if reason and re.search(r"\b(object|disagree|not ready|do not close|veto|incomplete|unfinished)\b", reason, re.I):
+            logger.info(f"Seat {seat_id} objected to closing during pass_turn: {reason}")
+            await self._handle_object_to_close(
+                session_id=session_id,
+                seat_id=seat_id,
+                summary=f"Objected to closing during pass_turn: {reason}",
+                wave_id=closing_state.wave_id,
+            )
+            return
+
         closing_state.agreed_seat_ids.add(seat_id)
         closing_state.pending_seat_ids.discard(seat_id)
-        logger.info(f"Seat {seat_id} passed turn in CLOSING_WINDOW. Pending: {closing_state.pending_seat_ids}")
 
-        if len(closing_state.pending_seat_ids) == 0:
+        all_seats = await self._list_seats(session_id)
+        active_seats = [s for s in all_seats if not self.is_seat_removed(session_id, getattr(s, "id", ""))]
+        total_active = len(active_seats)
+        agreed_count = len(closing_state.agreed_seat_ids)
+
+        logger.info(f"Seat {seat_id} concurred in CLOSING_WINDOW ({agreed_count}/{total_active}). Pending: {closing_state.pending_seat_ids}")
+
+        # Check if ALL active members have agreed
+        if agreed_count >= total_active or len(closing_state.pending_seat_ids) == 0:
+            consensus_msg = (
+                f"[ROOM] All council members ({agreed_count}/{total_active}) have unanimously agreed "
+                f"to the Closing Ticket. Asking Coordinator to handle from here."
+            )
+            await self._log_event(
+                session_id=session_id,
+                wave_id=closing_state.wave_id,
+                seat_id=None,
+                event_type="SYSTEM_NOTE",
+                visibility="PUBLIC",
+                payload={"message": consensus_msg},
+            )
+            await self._broadcast({
+                "type": "ROOM_EVENT",
+                "session_id": session_id,
+                "message": consensus_msg,
+            })
             await self._complete_handoff(session_id, closing_state)
 
     async def _complete_handoff(
@@ -1355,13 +1440,14 @@ class CouncilEngine:
         w_id = wave_id if wave_id is not None else self._current_wave_ids.get(session_id, 0)
         artifacts = artifact_paths or []
 
-        if signal_type == "OBJECTIVE_COMPLETE":
+        if signal_type in ("OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE"):
             return await self._handle_objective_complete(
                 session_id=session_id,
                 seat_id=seat_id,
                 summary=summary,
                 artifact_paths=artifacts,
                 wave_id=w_id,
+                signal_type=signal_type,
             )
         elif signal_type == "OBJECT_TO_CLOSE":
             return await self._handle_object_to_close(
@@ -1496,7 +1582,7 @@ class CouncilEngine:
             payload={"reason": reason},
         )
         await self._update_seat_state(seat_id, "PARKED", session_id)
-        await self._handle_seat_passed(session_id, seat_id)
+        await self._handle_seat_passed(session_id, seat_id, reason=reason)
         return {"status": "success", "seat_id": seat_id, "state": "PARKED", "seq_id": getattr(ev, "seq_id", 0)}
 
     # -----------------------------------------------------------------------

@@ -244,3 +244,93 @@ async def test_bounce_guard_for_removed_seat(tmp_path: Path):
 
     # 4. Active seat check bounce is None
     assert engine.check_bounce("sess_bounce", "active_seat") is None
+
+
+@pytest.mark.anyio
+async def test_unanimous_closing_ticket_all_members_must_agree(tmp_path: Path):
+    """Verify that in a multi-seat council, ALL members must agree on the closing ticket
+    before the council transitions to AWAITING_REVIEW and hands off to the Coordinator."""
+    storage = Storage(tmp_path / "council.db")
+    storage.create_session("sess_unanimous", "Unanimous Agreement Council", "Verify invariant consensus")
+
+    storage.upsert_seat(SeatRecord("s1", "sess_unanimous", "Architect", "mock", "m1", "Role 1"))
+    storage.upsert_seat(SeatRecord("s2", "sess_unanimous", "Implementer", "mock", "m2", "Role 2"))
+    storage.upsert_seat(SeatRecord("s3", "sess_unanimous", "Auditor", "mock", "m3", "Role 3"))
+
+    handoffs = []
+    engine = CouncilEngine(
+        workspace_dir=tmp_path,
+        storage=storage,
+        handoff_callback=lambda sid, p: handoffs.append((sid, p)),
+    )
+    await engine.start_session("sess_unanimous")
+
+    # Step 1: Seat s1 issues the Closing Ticket (OBJECTIVE_COMPLETE)
+    res1 = await engine.signal_coordinator(
+        session_id="sess_unanimous",
+        seat_id="s1",
+        signal_type="OBJECTIVE_COMPLETE",
+        summary="Architecture and initial code ready in /shared/lib.py",
+        artifact_paths=["/workspace/shared/lib.py"],
+    )
+    assert res1["status"] == "success"
+    sess = storage.get_session("sess_unanimous")
+    assert sess.status == "CLOSING_WINDOW"
+    assert len(handoffs) == 0  # Only 1/3 agreed, must NOT hand off
+
+    # Step 2: Seat s2 explicitly agrees via AGREE_TO_CLOSE
+    res2 = await engine.signal_coordinator(
+        session_id="sess_unanimous",
+        seat_id="s2",
+        signal_type="AGREE_TO_CLOSE",
+        summary="Implementation matches specs. Concur with closure.",
+    )
+    assert res2["status"] == "success"
+    sess = storage.get_session("sess_unanimous")
+    assert sess.status == "CLOSING_WINDOW"  # 2/3 agreed, s3 still pending, must NOT hand off
+    assert len(handoffs) == 0
+
+    # Step 3: Seat s3 objects (OBJECT_TO_CLOSE)
+    res3 = await engine.signal_coordinator(
+        session_id="sess_unanimous",
+        seat_id="s3",
+        signal_type="OBJECT_TO_CLOSE",
+        summary="Edge cases in fuzz testing still failing.",
+    )
+    assert res3["status"] == "success"
+    sess_after_obj = storage.get_session("sess_unanimous")
+    assert sess_after_obj.status == "RUNNING"  # Reverted to RUNNING!
+    assert len(handoffs) == 0
+
+    # Step 4: Seat s1 issues Closing Ticket again after fixes
+    await engine.signal_coordinator(
+        session_id="sess_unanimous",
+        seat_id="s1",
+        signal_type="OBJECTIVE_COMPLETE",
+        summary="Fuzz test failures fixed.",
+        artifact_paths=["/workspace/shared/lib.py"],
+    )
+    # Seat s2 agrees
+    await engine.signal_coordinator(
+        session_id="sess_unanimous",
+        seat_id="s2",
+        signal_type="AGREE_TO_CLOSE",
+        summary="Verified fix.",
+    )
+    assert len(handoffs) == 0  # 2/3 agreed, s3 pending
+
+    # Seat s3 now also agrees (unanimous 3/3 consensus)
+    await engine.signal_coordinator(
+        session_id="sess_unanimous",
+        seat_id="s3",
+        signal_type="AGREE_TO_CLOSE",
+        summary="Fuzz tests now passing cleanly. All invariants verified.",
+    )
+
+    # NOW all members have agreed: Council transitions to AWAITING_REVIEW and hands off!
+    sess_final = storage.get_session("sess_unanimous")
+    assert sess_final.status == "AWAITING_REVIEW"
+    assert len(handoffs) == 1
+    assert handoffs[0][0] == "sess_unanimous"
+    assert handoffs[0][1]["status"] == "AWAITING_REVIEW"
+
