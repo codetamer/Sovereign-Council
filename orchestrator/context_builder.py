@@ -138,6 +138,8 @@ def is_event_visible_to_seat(event: Event, seat_id: str) -> bool:
     """
     if event.visibility == "PUBLIC":
         return True
+    if event.visibility == "PRIVATE":
+        return event.seat_id == seat_id
     if event.seat_id == seat_id:
         return True
     if seat_id in event.target_seats:
@@ -283,6 +285,7 @@ ENVIRONMENT PHYSICS:
 - Every file edit in `/workspace/shared` is automatically tracked in Git by `seat_id`; any seat can inspect history or manage branches with `git_inspect`.
 - You can execute Python, Node, and shell scripts in an isolated sandbox via `run_command` (pre-installed with scientific, quant, document, vision, and web libraries).
 - You can view any chart, game frame, or image file via `inspect_image`, and discover external capabilities (web search, academic papers, headless browser, market data, MCP servers, and `/workspace/shared/tools/`) via `discover_tools` and the `council_bridge` Python module.
+- You can signal the Control-Plane Coordinator when the objective is met or when assistance is needed via `signal_coordinator` (all members must agree on a closing ticket to complete council handoff).
 - Anything written to `/workspace/shared/web/index.html` renders live for the human Observer.
 - The human Observer can read everything and may occasionally send you a private off-board message or broadcast to the board."""
 
@@ -348,8 +351,24 @@ def format_event_for_context(event: Event, seat_id: str, seat_display_map: Dict[
         reason_str = f" — reason: {reason}" if reason else ""
         return f"[Pass Turn by {sender_name} ({event.seat_id}) at {seq_tag}]{reason_str}"
 
+    elif etype == "SIGNAL_COORDINATOR":
+        sig_type = payload.get("signal_type", "OBJECTIVE_COMPLETE")
+        summary = payload.get("summary", "")
+        artifacts = payload.get("artifact_paths", [])
+        art_str = f" (Artifacts: {', '.join(artifacts)})" if artifacts else ""
+        return f"[Signal Coordinator ({sig_type}) by {sender_name} ({event.seat_id}) at {seq_tag}]{art_str}:\n{summary}"
+
+    elif etype == "COORDINATOR_PETITION":
+        summary = payload.get("summary", "")
+        return f"[Coordinator Petition by {sender_name} ({event.seat_id}) at {seq_tag}]:\n{summary}"
+
+    elif etype == "HANDOFF":
+        status = payload.get("status", "COMPLETED")
+        summary = payload.get("summary", "")
+        return f"[Council Handoff ({status}) at {seq_tag}]:\n{summary}"
+
     elif etype == "SYSTEM_NOTE":
-        content = payload.get("content", payload.get("note", ""))
+        content = payload.get("content") or payload.get("message") or payload.get("note") or ""
         return f"[System Note at {seq_tag}]: {content}"
 
     return None
@@ -487,6 +506,18 @@ You have complete freedom in how you think, organize, collaborate, compete, veri
 
 Current instructions: It is your turn to act. You may think privately, execute tools, whisper to peers, post to the board, or pass turn."""
 
+        # Rough token estimation (4 chars ~= 1 token)
+        total_chars = len(system_prompt) + len(volatile_tail) + sum(len(b) for b in event_blocks)
+        estimated_tokens = total_chars // 4
+        needs_distill = check_context_ceiling(
+            estimated_tokens=estimated_tokens,
+            max_context_tokens=self.max_context_tokens,
+            ceiling_ratio=0.75,
+        )
+
+        if needs_distill:
+            volatile_tail += f"\n\n[CONTEXT CEILING (75%) REACHED — DISTILLATION DIRECTIVE]\n{DISTILLATION_PROMPT_TEMPLATE}"
+
         # 7. Structure messages for provider
         # Group chronological events into structured user/assistant turns or clean message blocks
         messages: List[Dict[str, Any]] = []
@@ -507,15 +538,6 @@ Current instructions: It is your turn to act. You may think privately, execute t
                 "role": "user",
                 "content": f"[TICK-0 BLIND OPENING]\nThe council session has just begun. Form your independent stance before seeing peers.\n\n{volatile_tail}",
             })
-
-        # Rough token estimation (4 chars ~= 1 token)
-        total_chars = len(system_prompt) + sum(len(m["content"]) for m in messages if isinstance(m.get("content"), str))
-        estimated_tokens = total_chars // 4
-        needs_distill = check_context_ceiling(
-            estimated_tokens=estimated_tokens,
-            max_context_tokens=self.max_context_tokens,
-            ceiling_ratio=0.75,
-        )
 
         return {
             "system": system_prompt,

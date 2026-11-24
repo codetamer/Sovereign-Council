@@ -315,6 +315,10 @@ class SovereigntyLinter:
          "Sequential procedural phases (e.g., 'Phase 1... Phase 2...')"),
         (re.compile(r"(?i)\bphase\s*1\s*[:\.\-]", re.DOTALL),
          "Procedural phase specification (e.g., 'Phase 1: ...')"),
+        (re.compile(r"(?i)\bstage\s*\d+\b.*?\bstage\s*\d+\b", re.DOTALL),
+         "Sequential procedural stages (e.g., 'Stage 1... Stage 2...')"),
+        (re.compile(r"(?i)\bstage\s*1\s*[:\.\-]", re.DOTALL),
+         "Procedural stage specification (e.g., 'Stage 1: ...')"),
         (re.compile(r"(?i)\bfirst\s+(?:discuss|analyze|review|write|propose|post)\b(?:\s*,\s*|\s+)then\b", re.DOTALL),
          "Prescribed interaction ordering (e.g., 'first discuss then vote/decide')"),
         (re.compile(r"(?i)\bfirst\s+do\s+.*?\bthen\s+do\b", re.DOTALL),
@@ -325,33 +329,37 @@ class SovereigntyLinter:
          "Numbered step-by-step procedural list"),
 
         # Hierarchical reporting & Seat-to-Seat command chains
-        (re.compile(r"(?i)\breport\s+(?:(?:your|directly|all|findings|progress|work|results)\s+)*to\s+seat\b"),
+        (re.compile(r"(?i)\breport\s+(?:(?:your|directly|all|findings|progress|work|results)\s+)*to\s+(?:@\w+|\bseat(?:\s*[\w\d]+)?)\b"),
          "Hierarchical reporting requirement (e.g., 'report to Seat X')"),
-        (re.compile(r"(?i)\bsubmit\s+(?:(?:your|directly|all|their|findings|progress|work|results)\s+)*(?:to|for\s+approval\s+to)\s+seat\b"),
+        (re.compile(r"(?i)\bsubmit\s+(?:(?:your|directly|all|their|findings|progress|work|results)\s+)*(?:to|for\s+approval\s+to)\s+(?:@\w+|\bseat(?:\s*[\w\d]+)?)\b"),
          "Subservient reporting to another seat (e.g., 'submit to Seat X')"),
-        (re.compile(r"(?i)\bseat\s*(?:[\w\d]+)?\s+is\s+the\s+(?:boss|leader|manager|director|moderator|orchestrator|controller|master)\b"),
+        (re.compile(r"(?i)(?:@\w+|\bseat(?:\s*[\w\d]+)?)\s+is\s+the\s+(?:boss|leader|manager|director|moderator|orchestrator|controller|master)\b"),
          "Artificial hierarchy / designated seat master (e.g., 'Seat X is the leader/moderator')"),
-        (re.compile(r"(?i)\bawait\s+(?:orders|approval|instructions|permission)\s+from\s+seat\b"),
+        (re.compile(r"(?i)\bawait\s+(?:orders|approval|instructions|permission)\s+from\s+(?:@\w+|\bseat(?:\s*[\w\d]+)?)\b"),
          "Command-and-control hierarchy (e.g., 'await orders/permission from Seat X')"),
-        (re.compile(r"(?i)\bdo\s+not\s+(?:act|proceed|speak|write)\s+without\s+(?:permission|approval)\s+from\s+seat\b"),
+        (re.compile(r"(?i)\bdo\s+not\s+(?:act|proceed|speak|write)\s+without\s+(?:permission|approval)\s+from\s+(?:@\w+|\bseat(?:\s*[\w\d]+)?)\b"),
          "Gated permission dependency on another seat"),
 
         # Forced consensus & voting scripts
         (re.compile(r"(?i)\bmust\s+agree\b"),
          "Forced consensus requirement (e.g., 'must agree')"),
+        (re.compile(r"(?i)\bmust\s+(?:reach|achieve|come\s+to)\s+(?:an?\s+)?(?:consensus|agreement)\b"),
+         "Forced consensus requirement (e.g., 'must reach consensus')"),
         (re.compile(r"(?i)\b(?:unanimous|absolute)\s+(?:agreement|consensus)\s+(?:is\s+)?required\b"),
          "Forced unanimous consensus requirement"),
+        (re.compile(r"(?i)\bconsensus\s+is\s+required\b"),
+         "Forced consensus requirement (e.g., 'consensus is required')"),
         (re.compile(r"(?i)\bvote\s+in\s+order\b"),
          "Rigid voting order (e.g., 'vote in order')"),
         (re.compile(r"(?i)\btake\s+turns\b"),
          "Rigid turn-taking constraint (e.g., 'take turns speaking/voting')"),
         (re.compile(r"(?i)\bround[-\s]robin\b"),
          "Forced round-robin order"),
-        (re.compile(r"(?i)\beach\s+seat\s+(?:must|will|shall)\s+(?:speak|vote|post)\s+in\s+turn\b"),
+        (re.compile(r"(?i)\beach\s+seat\s+(?:must|will|shall|should)?\s*(?:speak|vote|post|speaks|votes|posts)\s+in\s+turn\b"),
          "Rigid seat turn-taking script"),
-        (re.compile(r"(?i)\bdo\s+not\s+speak\s+until\s+seat\b"),
+        (re.compile(r"(?i)\bdo\s+not\s+speak\s+until\s+(?:@\w+|\bseat(?:\s*[\w\d]+)?)\b"),
          "Inter-seat speaking lockout (e.g., 'do not speak until Seat X')"),
-        (re.compile(r"(?i)\bonly\s+respond\s+after\s+seat\b"),
+        (re.compile(r"(?i)\bonly\s+respond\s+after\s+(?:@\w+|\bseat(?:\s*[\w\d]+)?)\b"),
          "Rigid turn sequencing (e.g., 'only respond after Seat X')"),
     ]
 
@@ -488,13 +496,15 @@ class ExecutiveHandoffGenerator:
         """Perform a read-only pass and generate the Executive Handoff Card."""
         ws_path = Path(workspace_dir)
         shared_dir = ws_path / "shared"
+        if ws_path.name == "shared" and not shared_dir.exists():
+            shared_dir = ws_path
 
         # 1. Deliverables Inspection
         deliverables: List[Dict[str, Any]] = []
         if shared_dir.exists() and shared_dir.is_dir():
             for root, dirs, files in os.walk(shared_dir):
-                # Skip .git and cache directories
-                dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", ".pytest_cache")]
+                # Skip .git, hidden, and cache directories
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", ".pytest_cache")]
                 for f in sorted(files):
                     if f.startswith("."):
                         continue
@@ -558,7 +568,12 @@ class ExecutiveHandoffGenerator:
                         total_cost_usd = getattr(sess, "total_cost_usd", 0.0)
                         if hasattr(sess, "created_at") and sess.created_at:
                             try:
-                                created_dt = datetime.fromisoformat(sess.created_at)
+                                if isinstance(sess.created_at, datetime):
+                                    created_dt = sess.created_at
+                                else:
+                                    created_dt = datetime.fromisoformat(str(sess.created_at))
+                                if created_dt.tzinfo is None:
+                                    created_dt = created_dt.replace(tzinfo=timezone.utc)
                                 elapsed_seconds = max(
                                     0.0,
                                     (datetime.now(timezone.utc) - created_dt).total_seconds(),
@@ -572,12 +587,21 @@ class ExecutiveHandoffGenerator:
                     seats = await res if asyncio.iscoroutine(res) else res
                     for s in (seats or []):
                         seat_stats.append({
-                            "id": s.id,
-                            "display_name": s.display_name,
-                            "model_id": s.model_id,
-                            "cost_usd": s.total_cost_usd,
-                            "status": getattr(s, "status", "ACTIVE"),
+                            "id": getattr(s, "id", s.get("id") if isinstance(s, dict) else ""),
+                            "display_name": getattr(s, "display_name", s.get("display_name") if isinstance(s, dict) else ""),
+                            "model_id": getattr(s, "model_id", s.get("model_id") if isinstance(s, dict) else ""),
+                            "cost_usd": getattr(s, "total_cost_usd", s.get("total_cost_usd", 0.0) if isinstance(s, dict) else 0.0),
+                            "status": getattr(s, "status", s.get("status", "ACTIVE") if isinstance(s, dict) else "ACTIVE"),
                         })
+
+                if total_cost_usd == 0.0 and hasattr(sync_storage, "get_cost_summary"):
+                    cost_res = sync_storage.get_cost_summary(session_id)
+                    cost_dict = await cost_res if asyncio.iscoroutine(cost_res) else cost_res
+                    if isinstance(cost_dict, dict) and "total_cost_usd" in cost_dict:
+                        total_cost_usd = float(cost_dict["total_cost_usd"])
+
+                if total_cost_usd == 0.0 and seat_stats:
+                    total_cost_usd = sum(s["cost_usd"] for s in seat_stats)
 
                 # Load closing events to scan for minority notes / objections
                 if hasattr(sync_storage, "get_events"):
@@ -585,7 +609,7 @@ class ExecutiveHandoffGenerator:
                     events = await res if asyncio.iscoroutine(res) else res
                     if events:
                         waves = max([getattr(e, "wave_id", 1) for e in events], default=1)
-                        # Inspect last 20 events for objections or dissent
+                        # Inspect last 25 events for objections or dissent
                         closing_events = events[-25:]
                         dissent_keywords = [
                             "object", "dissent", "disagree", "concern", "caveat",
@@ -593,7 +617,16 @@ class ExecutiveHandoffGenerator:
                         ]
                         for ev in closing_events:
                             etype = getattr(ev, "event_type", "")
-                            payload = getattr(ev, "payload", {})
+                            raw_payload = getattr(ev, "payload", {})
+                            if isinstance(raw_payload, str):
+                                try:
+                                    payload = json.loads(raw_payload)
+                                except Exception:
+                                    payload = {"message": raw_payload}
+                            elif isinstance(raw_payload, dict):
+                                payload = raw_payload
+                            else:
+                                payload = {}
                             seat_name = getattr(ev, "seat_id", "Seat")
 
                             if etype == "SIGNAL_COORDINATOR":
@@ -605,18 +638,26 @@ class ExecutiveHandoffGenerator:
                                     minority_notes.append(f"Seat '{seat_name}' petitioned for assistance: {summary}")
 
                             elif etype in ("BOARD_POST", "WHISPER"):
-                                body = payload.get("message", "") or payload.get("text", "")
-                                body_lower = body.lower()
+                                body = (
+                                    payload.get("message", "")
+                                    or payload.get("text", "")
+                                    or payload.get("content", "")
+                                )
+                                body_lower = str(body).lower()
                                 if any(k in body_lower for k in dissent_keywords):
-                                    snippet = body.strip().split("\n")[0][:160]
+                                    snippet = str(body).strip().split("\n")[0][:160]
                                     minority_notes.append(f"Seat '{seat_name}': {snippet}")
             except Exception as e:
                 logger.warning(f"Storage telemetry extraction failed for {session_id}: {e}")
 
         # Deduplicate minority notes
         minority_notes = list(dict.fromkeys(minority_notes))
+        has_dissent_or_caveats = not (
+            len(minority_notes) == 1 and minority_notes[0].startswith("Uncontested consensus")
+        )
         if not minority_notes:
             minority_notes = ["Uncontested consensus: No dissenting objections recorded during closing window."]
+            has_dissent_or_caveats = False
 
         # 4. Verification Status Synthesis
         verification_status = "Self-Verified: Clean execution, Git-tracked deliverables, zero unhandled errors."
@@ -628,6 +669,9 @@ class ExecutiveHandoffGenerator:
             )
         else:
             verification_status = "Deliverables present in /shared/. Git repository initialized."
+
+        if has_dissent_or_caveats:
+            verification_status += " Caveats/objections raised by council seats (see Minority Notes)."
 
         # Format duration
         mins = int(elapsed_seconds // 60)
@@ -838,6 +882,11 @@ class ControlPlaneCoordinator:
     def set_manager(self, manager: Any) -> None:
         """Set or update the CouncilManager reference."""
         self.manager = manager
+        if hasattr(manager, "set_coordinator"):
+            try:
+                manager.set_coordinator(self)
+            except Exception:
+                pass
 
     def set_storage(self, storage: Any) -> None:
         """Set or update the StorageManager reference."""
@@ -893,7 +942,7 @@ class ControlPlaneCoordinator:
         # 2. Direct SQLite fallback if connection available
         if effective_storage and hasattr(effective_storage, "get_connection"):
             try:
-                with self.storage.get_connection() as conn:
+                with effective_storage.get_connection() as conn:
                     cursor = conn.cursor()
                     cursor.execute(
                         """
@@ -919,14 +968,22 @@ class ControlPlaneCoordinator:
         all_sessions: bool = False,
     ) -> List[Dict[str, Any]]:
         """Retrieve coordinator chat history."""
+        effective_storage = self.storage
+        if not effective_storage and self.manager and active_session_id:
+            rt = self.manager.get_council(active_session_id)
+            if rt and hasattr(rt, "storage"):
+                effective_storage = rt.storage
+
         # 1. Use StorageManager method if available
-        if self.storage and hasattr(self.storage, "get_coordinator_messages"):
+        if effective_storage and hasattr(effective_storage, "get_coordinator_messages"):
             try:
-                recs = self.storage.get_coordinator_messages(
+                recs = effective_storage.get_coordinator_messages(
                     active_session_id=active_session_id,
                     limit=limit,
                     all_sessions=all_sessions,
                 )
+                if asyncio.iscoroutine(recs):
+                    recs = await recs
                 results = []
                 for r in recs:
                     results.append({
@@ -943,9 +1000,9 @@ class ControlPlaneCoordinator:
                 logger.warning(f"Storage get_coordinator_messages error: {e}")
 
         # 2. Direct SQLite fallback if connection available
-        if self.storage and hasattr(self.storage, "get_connection"):
+        if effective_storage and hasattr(effective_storage, "get_connection"):
             try:
-                with self.storage.get_connection() as conn:
+                with effective_storage.get_connection() as conn:
                     cursor = conn.cursor()
                     if active_session_id and not all_sessions:
                         cursor.execute(
@@ -1118,11 +1175,11 @@ class ControlPlaneCoordinator:
             "total_cost_usd": total_cost,
             "active_seats": [
                 {
-                    "id": s.id,
-                    "display_name": s.display_name,
-                    "model_id": s.model_id,
-                    "status": getattr(s, "status", "ACTIVE"),
-                    "cost_usd": s.total_cost_usd,
+                    "id": getattr(s, "id", s.get("id") if isinstance(s, dict) else ""),
+                    "display_name": getattr(s, "display_name", s.get("display_name") if isinstance(s, dict) else ""),
+                    "model_id": getattr(s, "model_id", s.get("model_id") if isinstance(s, dict) else ""),
+                    "status": getattr(s, "status", s.get("status", "ACTIVE") if isinstance(s, dict) else "ACTIVE"),
+                    "cost_usd": getattr(s, "total_cost_usd", s.get("total_cost_usd", 0.0) if isinstance(s, dict) else 0.0),
                 }
                 for s in (seats or [])
             ],
@@ -1372,9 +1429,13 @@ class ControlPlaneCoordinator:
                 pass
 
         for h in history:
+            content = h.get("content") or ""
+            if not content and h.get("tool_calls"):
+                t_names = [tc.get("name", "tool") for tc in h.get("tool_calls", [])]
+                content = f"[Executed tool(s): {', '.join(t_names)}]"
             messages_payload.append({
                 "role": h["role"],
-                "content": h["content"],
+                "content": content,
             })
 
         accumulated_tool_calls: List[Dict[str, Any]] = []
@@ -1394,7 +1455,21 @@ class ControlPlaneCoordinator:
             total_cost_usd += response.cost_usd
 
             if response.tool_calls:
-                # Execute tool calls
+                # Append single assistant message containing all tool calls
+                messages_payload.append({
+                    "role": "assistant",
+                    "content": response.content or "",
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
+                        }
+                        for tc in response.tool_calls
+                    ],
+                })
+
+                # Execute tool calls and append their results
                 for tc in response.tool_calls:
                     accumulated_tool_calls.append({
                         "id": tc.id,
@@ -1403,12 +1478,6 @@ class ControlPlaneCoordinator:
                     })
                     tool_result = await self.execute_tool(tc.name, tc.arguments)
 
-                    # Feed tool call & result back into dialog
-                    messages_payload.append({
-                        "role": "assistant",
-                        "content": response.content or "",
-                        "tool_calls": [{"id": tc.id, "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)}}],
-                    })
                     messages_payload.append({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -1451,7 +1520,8 @@ class ControlPlaneCoordinator:
         if runtime:
             card = await self.handoff_generator.generate_from_runtime(runtime)
         else:
-            ws_dir = Path("workspaces") / session_id
+            default_ws = getattr(self.manager, "workspaces_dir", Path("workspaces")) if self.manager else Path("workspaces")
+            ws_dir = default_ws / session_id
             card = await self.handoff_generator.generate_handoff(
                 session_id=session_id,
                 workspace_dir=ws_dir,
@@ -1468,3 +1538,11 @@ class ControlPlaneCoordinator:
         )
 
         return card
+
+    async def on_council_handoff(self, session_id: str, payload: Optional[Dict[str, Any]] = None) -> ExecutiveHandoffCard:
+        """Alias for handle_council_handoff matching engine event loop dispatch."""
+        return await self.handle_council_handoff(session_id)
+
+    async def handle_handoff(self, session_id: str, payload: Optional[Dict[str, Any]] = None) -> ExecutiveHandoffCard:
+        """Alias for handle_council_handoff matching engine event loop dispatch."""
+        return await self.handle_council_handoff(session_id)

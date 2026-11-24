@@ -90,6 +90,15 @@ class CouncilRuntime:
     @property
     def status(self) -> str:
         """Operational status of this council session."""
+        sync_storage = getattr(self.storage, "sync", self.storage)
+        if hasattr(sync_storage, "get_session"):
+            try:
+                sess = sync_storage.get_session(self.session_id)
+                if sess and getattr(sess, "status", None):
+                    self.metadata["status"] = sess.status
+                    return str(sess.status)
+            except Exception:
+                pass
         return str(self.metadata.get("status", "PAUSED"))
 
     @property
@@ -100,6 +109,15 @@ class CouncilRuntime:
     @property
     def budget_usd(self) -> float:
         """Dollar budget limit allocated to this council."""
+        sync_storage = getattr(self.storage, "sync", self.storage)
+        if hasattr(sync_storage, "get_session"):
+            try:
+                sess = sync_storage.get_session(self.session_id)
+                if sess and getattr(sess, "budget_limit_usd", None) is not None:
+                    self.metadata["budget_limit_usd"] = float(sess.budget_limit_usd)
+                    return float(sess.budget_limit_usd)
+            except Exception:
+                pass
         return float(self.metadata.get("budget_limit_usd", 10.0))
 
 
@@ -135,6 +153,33 @@ class CouncilManager:
         self.councils: Dict[str, CouncilRuntime] = {}
         self._lock = asyncio.Lock()
         self._session_subscribers: Dict[str, List[Callable[[Dict[str, Any]], Any]]] = {}
+        self.coordinator: Optional[Any] = None
+
+    def set_coordinator(self, coordinator: Any) -> None:
+        """Attach a ControlPlaneCoordinator reference."""
+        self.coordinator = coordinator
+
+    async def on_handoff(
+        self, session_id: str, payload: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Handle upward handoff from a council transitioning to AWAITING_REVIEW."""
+        runtime = self.get_council(session_id)
+        if runtime:
+            runtime.metadata["status"] = "AWAITING_REVIEW"
+
+        if self.coordinator and hasattr(self.coordinator, "handle_council_handoff"):
+            try:
+                await self.coordinator.handle_council_handoff(session_id)
+            except Exception as e:
+                logger.error(
+                    f"Coordinator handoff generation error for session {session_id}: {e}"
+                )
+
+        self._broadcast_event(session_id, {
+            "type": "COUNCIL_AWAITING_REVIEW",
+            "session_id": session_id,
+            "payload": payload or {},
+        })
 
     # --------------------------------------------------------------------------
     # Council Creation & Lookup
@@ -471,10 +516,26 @@ class CouncilManager:
                 except Exception as e:
                     logger.debug(f"Wait on wave_lock ended with: {e}")
 
-            # 3. Teardown sockets and preview servers
+            # 3. Cancel any lingering seat or engine tasks
+            for seat_id, task in list(runtime.active_seat_tasks.items()):
+                if not task.done():
+                    task.cancel()
+            runtime.active_seat_tasks.clear()
+
+            if session_id in runtime.engine._session_tasks:
+                task = runtime.engine._session_tasks.pop(session_id)
+                if not task.done():
+                    task.cancel()
+
+            if session_id in runtime.engine._coalesce_timer_tasks:
+                task = runtime.engine._coalesce_timer_tasks.pop(session_id)
+                if not task.done():
+                    task.cancel()
+
+            # 4. Teardown sockets and preview servers
             await runtime.ipc_broker.close()
 
-            # 4. Mark status COMPLETED in storage and metadata
+            # 5. Mark status COMPLETED in storage and metadata
             final_status = "COMPLETED"
             try:
                 await runtime.storage.update_session(session_id=session_id, status=final_status)
@@ -889,9 +950,14 @@ class CouncilManager:
             raise ValueError(f"Council '{session_id}' not found.")
 
         # Path traversal guard
-        safe_rel = Path(filename)
+        clean_name = filename.strip().lstrip("/")
+        if clean_name.startswith("shared/"):
+            clean_name = clean_name[len("shared/"):]
+        safe_rel = Path(clean_name)
         dest_path = (runtime.shared_dir / safe_rel).resolve()
-        if not str(dest_path).startswith(str(runtime.shared_dir.resolve())):
+        try:
+            dest_path.relative_to(runtime.shared_dir.resolve())
+        except ValueError:
             raise ValueError(
                 f"Security violation: path '{filename}' escapes /shared/ directory."
             )
@@ -1110,10 +1176,20 @@ class CouncilManager:
             debounce_ms=2000.0,
             max_concurrent_seats=max(4, len(seats)),
         )
+        engine.council_manager = self
+        engine.ipc_broker = ipc_broker
 
-        roster_lock = asyncio.Lock()
-        if hasattr(engine, "roster_lock"):
-            setattr(engine, "roster_lock", roster_lock)
+        # Re-populate removed seats in engine cache for fast zero-cost bounce checks
+        for s in seats:
+            if getattr(s, "status", "ACTIVE") == "REMOVED":
+                engine._removed_seats.setdefault(session_id, set()).add(s.id)
+
+        if hasattr(engine, "get_roster_lock"):
+            roster_lock = engine.get_roster_lock(session_id)
+        else:
+            roster_lock = asyncio.Lock()
+            if hasattr(engine, "roster_lock"):
+                setattr(engine, "roster_lock", roster_lock)
 
         runtime = CouncilRuntime(
             session_id=session_id,
@@ -1152,11 +1228,12 @@ class CouncilManager:
         logger.info(
             f"Shutting down all councils ({len(self.councils)} registered)..."
         )
-        for sid in list(self.councils.keys()):
-            try:
-                await self.end_council(sid, mode="graceful", generate_debrief=False)
-            except Exception as e:
-                logger.warning(f"Error shutting down council {sid}: {e}")
+        tasks = [
+            self.end_council(sid, mode="graceful", generate_debrief=False)
+            for sid in list(self.councils.keys())
+        ]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self.councils.clear()
 
     # --------------------------------------------------------------------------
@@ -1167,33 +1244,43 @@ class CouncilManager:
     def _write_files_to_shared(
         shared_dir: Path, files_spec: Union[List[Any], Dict[str, Any]]
     ) -> None:
-        """Write starter files into the /shared/ workspace directory."""
+        """Write starter files into the /shared/ workspace directory with path traversal protection."""
+        resolved_shared = shared_dir.resolve()
+
+        def _resolve_target(p_str: str) -> Optional[Path]:
+            clean = p_str.strip().lstrip("/")
+            if clean.startswith("shared/"):
+                clean = clean[len("shared/"):]
+            if not clean:
+                return None
+            target = (resolved_shared / clean).resolve()
+            try:
+                target.relative_to(resolved_shared)
+            except ValueError:
+                logger.warning(f"Skipping initial file '{p_str}': escapes /shared/ directory.")
+                return None
+            return target
+
+        items: List[Tuple[str, Any]] = []
         if isinstance(files_spec, dict):
-            for path_str, content in files_spec.items():
-                target = shared_dir / path_str
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if isinstance(content, bytes):
-                    target.write_bytes(content)
-                else:
-                    target.write_text(str(content), encoding="utf-8")
+            items = list(files_spec.items())
         elif isinstance(files_spec, (list, tuple)):
             for item in files_spec:
                 if isinstance(item, (list, tuple)) and len(item) >= 2:
-                    path_str, content = item[0], item[1]
+                    items.append((item[0], item[1]))
                 elif isinstance(item, dict):
-                    path_str = item.get("path") or item.get("filename") or ""
-                    content = item.get("content", "")
-                else:
-                    continue
+                    p = item.get("path") or item.get("filename") or ""
+                    items.append((p, item.get("content", "")))
 
-                if not path_str:
-                    continue
-                target = shared_dir / path_str
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if isinstance(content, bytes):
-                    target.write_bytes(content)
-                else:
-                    target.write_text(str(content), encoding="utf-8")
+        for path_str, content in items:
+            target = _resolve_target(path_str)
+            if not target:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                target.write_bytes(content)
+            else:
+                target.write_text(str(content), encoding="utf-8")
 
 
 __all__ = [

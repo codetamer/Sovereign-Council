@@ -91,7 +91,7 @@ def calculate_cost_usd(
     model_lower = model_id.lower()
     pricing = (2.00, 0.50, 10.00)  # Default fallback rate
 
-    for pattern, rates in PRICING_TABLE_PER_MILLION.items():
+    for pattern, rates in sorted(PRICING_TABLE_PER_MILLION.items(), key=lambda x: len(x[0]), reverse=True):
         if pattern in model_lower:
             pricing = rates
             break
@@ -197,7 +197,58 @@ class AnthropicAdapter(ProviderAdapter):
             if isinstance(content, str):
                 anthropic_messages.append({"role": role, "content": content})
             elif isinstance(content, list):
-                anthropic_messages.append({"role": role, "content": content})
+                anth_blocks = []
+                for b in content:
+                    if isinstance(b, dict):
+                        btype = b.get("type")
+                        if btype == "text":
+                            anth_blocks.append(b)
+                        elif btype == "image":
+                            if "source" in b:
+                                anth_blocks.append(b)
+                            elif "path" in b:
+                                mime, b64 = encode_image_file_to_base64(b["path"])
+                                anth_blocks.append({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": mime,
+                                        "data": b64,
+                                    },
+                                })
+                            else:
+                                anth_blocks.append(b)
+                        elif btype == "image_url":
+                            url_val = b.get("image_url", {})
+                            url_str = url_val.get("url", "") if isinstance(url_val, dict) else str(url_val)
+                            if url_str.startswith("data:"):
+                                header, b64_data = url_str.split(";base64,", 1)
+                                media_type = header.replace("data:", "")
+                                anth_blocks.append({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": media_type,
+                                        "data": b64_data,
+                                    },
+                                })
+                            elif Path(url_str).is_file():
+                                mime, b64 = encode_image_file_to_base64(url_str)
+                                anth_blocks.append({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": mime,
+                                        "data": b64,
+                                    },
+                                })
+                            else:
+                                anth_blocks.append(b)
+                        else:
+                            anth_blocks.append(b)
+                    else:
+                        anth_blocks.append(b)
+                anthropic_messages.append({"role": role, "content": anth_blocks})
 
         # Format request payload
         temperature = config.get("temperature", 0.7)
@@ -298,7 +349,48 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         # Prepare message stream
         formatted_messages = [{"role": "system", "content": system_prompt}]
         for m in messages:
-            formatted_messages.append({"role": m["role"], "content": m["content"]})
+            content = m["content"]
+            if isinstance(content, list):
+                openai_blocks = []
+                for b in content:
+                    if isinstance(b, dict):
+                        btype = b.get("type")
+                        if btype == "image":
+                            if "source" in b:
+                                src = b["source"]
+                                media_type = src.get("media_type", "image/png")
+                                data = src.get("data", "")
+                                openai_blocks.append({
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:{media_type};base64,{data}"},
+                                })
+                            elif "path" in b:
+                                mime, b64 = encode_image_file_to_base64(b["path"])
+                                openai_blocks.append({
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:{mime};base64,{b64}"},
+                                })
+                            else:
+                                openai_blocks.append(b)
+                        elif btype == "image_url":
+                            url_val = b.get("image_url", {})
+                            url_str = url_val.get("url", "") if isinstance(url_val, dict) else str(url_val)
+                            if not url_str.startswith("http") and not url_str.startswith("data:") and Path(url_str).is_file():
+                                mime, b64 = encode_image_file_to_base64(url_str)
+                                detail = url_val.get("detail", "auto") if isinstance(url_val, dict) else "auto"
+                                openai_blocks.append({
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:{mime};base64,{b64}", "detail": detail},
+                                })
+                            else:
+                                openai_blocks.append(b)
+                        else:
+                            openai_blocks.append(b)
+                    else:
+                        openai_blocks.append(b)
+                formatted_messages.append({"role": m["role"], "content": openai_blocks})
+            else:
+                formatted_messages.append({"role": m["role"], "content": content})
 
         payload: Dict[str, Any] = {
             "model": model_id,
@@ -456,7 +548,7 @@ async def call_with_retry(
                 await asyncio.sleep(sleep_time)
             else:
                 raise e
-        except (httpx.ConnectError, httpx.TimeoutException) as e:
+        except (httpx.RequestError, httpx.TimeoutException) as e:
             last_exception = e
             if attempt < max_retries:
                 sleep_time = min(max_delay, base_delay * (2 ** attempt)) + random.uniform(0, jitter)

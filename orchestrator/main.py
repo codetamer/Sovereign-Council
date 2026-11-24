@@ -48,6 +48,15 @@ WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
 ARENAS_DIR.mkdir(parents=True, exist_ok=True)
 WEB_UI_DIR.mkdir(parents=True, exist_ok=True)
 
+# Register common web MIME types
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/javascript", ".mjs")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("application/json", ".json")
+
+
 
 # ==============================================================================
 # Pydantic Schemas
@@ -120,7 +129,13 @@ class HotRemoveSeatRequest(BaseModel):
 # ==============================================================================
 
 def get_session_dir(session_id: str) -> Path:
-    sdir = WORKSPACES_DIR / session_id
+    if not session_id or ".." in session_id or "/" in session_id or "\\" in session_id:
+        raise HTTPException(status_code=400, detail="Invalid session ID")
+    sdir = (WORKSPACES_DIR / session_id).resolve()
+    try:
+        sdir.relative_to(WORKSPACES_DIR.resolve())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid session ID")
     sdir.mkdir(parents=True, exist_ok=True)
     return sdir
 
@@ -149,7 +164,9 @@ def init_session_db(session_id: str) -> Path:
             config_json TEXT NOT NULL,
             budget_limit_usd REAL NOT NULL DEFAULT 10.0,
             total_cost_usd REAL NOT NULL DEFAULT 0.0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            auto_close_on_handoff INTEGER NOT NULL DEFAULT 0,
+            closing_initiator_seat_id TEXT
         );
 
         CREATE TABLE IF NOT EXISTS seats (
@@ -202,6 +219,13 @@ def init_session_db(session_id: str) -> Path:
         CREATE INDEX IF NOT EXISTS idx_events_visibility ON events(session_id, visibility, seq_id);
         CREATE INDEX IF NOT EXISTS idx_ipc_session ON ipc_audit_log(session_id, id);
         """)
+        # Ensure v2.1 session columns exist if database was created under previous schema
+        cur = conn.execute("PRAGMA table_info(sessions);")
+        existing_cols = {row[1] for row in cur.fetchall()}
+        if "auto_close_on_handoff" not in existing_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN auto_close_on_handoff INTEGER NOT NULL DEFAULT 0;")
+        if "closing_initiator_seat_id" not in existing_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN closing_initiator_seat_id TEXT;")
         conn.commit()
     return db_path
 
@@ -587,6 +611,7 @@ async def list_sessions() -> List[Dict[str, Any]]:
                         if s_row:
                             seat_count = cur.execute("SELECT COUNT(*) FROM seats WHERE session_id = ?", (item.name,)).fetchone()[0]
                             event_count = cur.execute("SELECT COUNT(*) FROM events WHERE session_id = ?", (item.name,)).fetchone()[0]
+                            closing_initiator = s_row["closing_initiator_seat_id"] if "closing_initiator_seat_id" in s_row.keys() else None
                             sessions.append({
                                 "id": s_row["id"],
                                 "parent_session_id": s_row["parent_session_id"],
@@ -599,6 +624,7 @@ async def list_sessions() -> List[Dict[str, Any]]:
                                 "seat_count": seat_count,
                                 "event_count": event_count,
                                 "created_at": s_row["created_at"],
+                                "closing_initiator_seat_id": closing_initiator,
                             })
                 except Exception as e:
                     print(f"Error reading session {item.name}: {e}")
@@ -710,6 +736,33 @@ async def get_session(session_id: str) -> Dict[str, Any]:
         event_count = cur.execute("SELECT COUNT(*) FROM events WHERE session_id = ?", (session_id,)).fetchone()[0]
         pending_fw_count = cur.execute("SELECT COUNT(*) FROM ipc_audit_log WHERE session_id = ? AND firewall_decision = 'PENDING_OBSERVER'", (session_id,)).fetchone()[0]
 
+        closing_initiator = s_row["closing_initiator_seat_id"] if "closing_initiator_seat_id" in s_row.keys() else None
+        agreed_count = None
+        total_active = len(seats_rows)
+        agreed_seats = []
+        pending_seats = []
+
+        mgr = get_council_manager()
+        runtime = mgr.get_council(session_id)
+        if runtime and hasattr(runtime, "engine") and hasattr(runtime.engine, "_closing_states"):
+            cs = runtime.engine._closing_states.get(session_id)
+            if cs:
+                closing_initiator = cs.initiator_seat_id
+                agreed_count = len(cs.agreed_seat_ids)
+                total_active = len(cs.agreed_seat_ids) + len(cs.pending_seat_ids)
+                agreed_seats = list(cs.agreed_seat_ids)
+                pending_seats = list(cs.pending_seat_ids)
+
+        if agreed_count is None:
+            if s_row["status"] == "AWAITING_REVIEW":
+                agreed_count = total_active
+                agreed_seats = [r["id"] for r in seats_rows]
+                pending_seats = []
+            elif s_row["status"] == "CLOSING_WINDOW":
+                agreed_count = 1
+                agreed_seats = [closing_initiator] if closing_initiator else []
+                pending_seats = [r["id"] for r in seats_rows if r["id"] != closing_initiator]
+
         return {
             "id": s_row["id"],
             "parent_session_id": s_row["parent_session_id"],
@@ -722,6 +775,11 @@ async def get_session(session_id: str) -> Dict[str, Any]:
             "created_at": s_row["created_at"],
             "event_count": event_count,
             "pending_firewall_count": pending_fw_count,
+            "closing_initiator_seat_id": closing_initiator,
+            "agreed_count": agreed_count,
+            "total_active": total_active,
+            "agreed_seats": agreed_seats,
+            "pending_seats": pending_seats,
             "seats": [
                 {
                     "id": r["id"],
@@ -1079,6 +1137,7 @@ async def post_observer_broadcast(session_id: str, req: ObserverBroadcastRequest
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
+    payload = {"content": req.content, "message": req.content, "mentions": req.mentions}
     with sqlite3.connect(str(db_path)) as conn:
         cur = conn.cursor()
         # Find current wave_id
@@ -1090,10 +1149,16 @@ async def post_observer_broadcast(session_id: str, req: ObserverBroadcastRequest
             session_id,
             last_wave,
             json.dumps(req.mentions),
-            json.dumps({"content": req.content, "mentions": req.mentions}),
+            json.dumps(payload),
         ))
         seq_id = cur.lastrowid
         conn.commit()
+
+    # Wake engine seats if council runtime is actively managed
+    mgr = get_council_manager()
+    runtime = mgr.get_council(session_id)
+    if runtime and hasattr(runtime, "engine") and runtime.engine:
+        runtime.engine.queue_seat_wake(session_id, req.mentions if req.mentions else None)
 
     event_payload = {
         "type": "EVENT",
@@ -1105,7 +1170,7 @@ async def post_observer_broadcast(session_id: str, req: ObserverBroadcastRequest
             "event_type": "OBSERVER_POST",
             "visibility": "PUBLIC",
             "target_seats": req.mentions,
-            "payload": {"content": req.content, "mentions": req.mentions},
+            "payload": payload,
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
     }
@@ -1120,25 +1185,33 @@ async def post_user_dm(session_id: str, req: UserDMRequest) -> Dict[str, Any]:
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
+    clean_seat_id = req.seat_id.lstrip("@")
     with sqlite3.connect(str(db_path)) as conn:
         cur = conn.cursor()
         # Verify seat exists
-        seat = cur.execute("SELECT id FROM seats WHERE session_id = ? AND id = ?", (session_id, req.seat_id)).fetchone()
+        seat = cur.execute("SELECT id FROM seats WHERE session_id = ? AND id = ?", (session_id, clean_seat_id)).fetchone()
         if not seat:
             raise HTTPException(status_code=404, detail=f"Seat {req.seat_id} not found in session")
 
         last_wave = cur.execute("SELECT MAX(wave_id) FROM events WHERE session_id = ?", (session_id,)).fetchone()[0] or 1
+        dm_payload = {"seat_id": clean_seat_id, "content": req.content, "message": req.content, "from": "Observer"}
         cur.execute("""
             INSERT INTO events (session_id, wave_id, seat_id, event_type, visibility, target_seats_json, payload_json)
             VALUES (?, ?, NULL, 'USER_DM', 'USER_DM', ?, ?)
         """, (
             session_id,
             last_wave,
-            json.dumps([req.seat_id]),
-            json.dumps({"seat_id": req.seat_id, "content": req.content}),
+            json.dumps([clean_seat_id]),
+            json.dumps(dm_payload),
         ))
         seq_id = cur.lastrowid
         conn.commit()
+
+    # Wake target seat in engine if runtime is active
+    mgr = get_council_manager()
+    runtime = mgr.get_council(session_id)
+    if runtime and hasattr(runtime, "engine") and runtime.engine:
+        runtime.engine.queue_seat_wake(session_id, [clean_seat_id])
 
     event_payload = {
         "type": "EVENT",
@@ -1149,8 +1222,8 @@ async def post_user_dm(session_id: str, req: UserDMRequest) -> Dict[str, Any]:
             "seat_id": None,
             "event_type": "USER_DM",
             "visibility": "USER_DM",
-            "target_seats": [req.seat_id],
-            "payload": {"seat_id": req.seat_id, "content": req.content},
+            "target_seats": [clean_seat_id],
+            "payload": dm_payload,
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
     }
@@ -1227,7 +1300,7 @@ async def get_seat_mind(session_id: str, seat_id: str) -> Dict[str, Any]:
             {
                 "seq_id": r["seq_id"],
                 "wave_id": r["wave_id"],
-                "content": json.loads(r["payload_json"]).get("thought", ""),
+                "content": json.loads(r["payload_json"] or "{}").get("thought") or json.loads(r["payload_json"] or "{}").get("content", ""),
                 "created_at": r["created_at"],
             }
             for r in thought_rows
@@ -1236,7 +1309,7 @@ async def get_seat_mind(session_id: str, seat_id: str) -> Dict[str, Any]:
             {
                 "seq_id": r["seq_id"],
                 "wave_id": r["wave_id"],
-                "content": json.loads(r["payload_json"]).get("content", ""),
+                "content": json.loads(r["payload_json"] or "{}").get("content") or json.loads(r["payload_json"] or "{}").get("message", ""),
                 "created_at": r["created_at"],
             }
             for r in dm_rows
@@ -1267,10 +1340,14 @@ async def list_seat_private_files(session_id: str, seat_id: str) -> Dict[str, An
 @app.get("/api/sessions/{session_id}/seats/{seat_id}/files/{file_path:path}")
 async def read_seat_private_file(session_id: str, seat_id: str, file_path: str) -> Response:
     """Read contents of a private file inside /private/<seat_id>/ with directory traversal protection."""
+    if not seat_id or ".." in seat_id or "/" in seat_id or "\\" in seat_id:
+        raise HTTPException(status_code=400, detail="Invalid seat ID")
     seat_private_dir = (get_session_dir(session_id) / "private" / seat_id).resolve()
     target_path = (seat_private_dir / file_path).resolve()
 
-    if not str(target_path).startswith(str(seat_private_dir)):
+    try:
+        target_path.relative_to(seat_private_dir)
+    except ValueError:
         raise HTTPException(status_code=403, detail="Directory traversal forbidden")
     if not target_path.exists() or not target_path.is_file():
         raise HTTPException(status_code=404, detail="File not found")
@@ -1317,7 +1394,9 @@ async def read_shared_file(session_id: str, path: str = Query(...)) -> Response:
     shared_dir = (get_session_dir(session_id) / "shared").resolve()
     target_path = (shared_dir / path).resolve()
 
-    if not str(target_path).startswith(str(shared_dir)):
+    try:
+        target_path.relative_to(shared_dir)
+    except ValueError:
         raise HTTPException(status_code=403, detail="Directory traversal forbidden")
     if not target_path.exists() or not target_path.is_file():
         raise HTTPException(status_code=404, detail="File not found")
@@ -1405,7 +1484,11 @@ async def get_git_diff(session_id: str, commit_sha: Optional[str] = None) -> Dic
         if commit_sha:
             cmd = ["git", "show", "--patch", commit_sha]
         else:
-            cmd = ["git", "diff", "HEAD"]
+            head_check = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=shared_dir, capture_output=True)
+            if head_check.returncode == 0:
+                cmd = ["git", "diff", "HEAD"]
+            else:
+                cmd = ["git", "diff"]
 
         res = subprocess.run(cmd, cwd=shared_dir, capture_output=True, text=True)
         diff_text = res.stdout
@@ -1465,6 +1548,7 @@ async def resolve_firewall_decision(session_id: str, call_id: int, req: Firewall
         raise HTTPException(status_code=404, detail="Session not found")
 
     with sqlite3.connect(str(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         row = cur.execute("SELECT * FROM ipc_audit_log WHERE session_id = ? AND id = ?", (session_id, call_id)).fetchone()
         if not row:
@@ -1476,6 +1560,28 @@ async def resolve_firewall_decision(session_id: str, call_id: int, req: Firewall
             WHERE session_id = ? AND id = ?
         """, (req.decision, session_id, call_id))
         conn.commit()
+
+    # If runtime IPC broker firewall is waiting on this pending action, resolve the future immediately
+    mgr = get_council_manager()
+    runtime = mgr.get_council(session_id)
+    if runtime and hasattr(runtime, "ipc_broker") and runtime.ipc_broker and hasattr(runtime.ipc_broker, "firewall"):
+        fw = runtime.ipc_broker.firewall
+        req_summary = json.loads(row["request_summary_json"] or "{}")
+        target_req_id = req_summary.get("request_id") or req_summary.get("id") or str(call_id)
+        if target_req_id in fw.pending_futures:
+            if req.decision == "APPROVED":
+                fw.approve_action(target_req_id, req.reason or "Approved by Observer")
+            else:
+                fw.reject_action(target_req_id, req.reason or "Rejected by Observer")
+        else:
+            seat_id = row["seat_id"]
+            for p_id, p_info in list(fw.pending_actions.items()):
+                if p_info.get("seat_id") == seat_id:
+                    if req.decision == "APPROVED":
+                        fw.approve_action(p_id, req.reason or "Approved by Observer")
+                    else:
+                        fw.reject_action(p_id, req.reason or "Rejected by Observer")
+                    break
 
     await hub.broadcast_to_session(session_id, {
         "type": "FIREWALL_RESOLVED",
@@ -1580,14 +1686,19 @@ async def serve_live_stage(session_id: str, filepath: str = "") -> Response:
         filepath = "index.html"
 
     target_file = (shared_web_dir / filepath).resolve()
+    if target_file.is_dir():
+        target_file = (target_file / "index.html").resolve()
 
     # Directory traversal prevention
-    if not str(target_file).startswith(str(shared_web_dir)):
-        raise HTTPException(status_code=403, detail="Forbidden")
+    try:
+        target_file.relative_to(shared_web_dir)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Directory traversal forbidden")
 
     if not target_file.exists():
-        # Fallback informative HTML if index.html doesn't exist yet
-        fallback_html = f"""<!DOCTYPE html>
+        if filepath == "index.html":
+            # Fallback informative HTML if index.html doesn't exist yet
+            fallback_html = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
@@ -1637,7 +1748,8 @@ async def serve_live_stage(session_id: str, filepath: str = "") -> Response:
     </div>
 </body>
 </html>"""
-        return HTMLResponse(content=fallback_html, status_code=200)
+            return HTMLResponse(content=fallback_html, status_code=200)
+        raise HTTPException(status_code=404, detail="File not found")
 
     content_type, _ = mimetypes.guess_type(str(target_file))
     content_type = content_type or "text/plain"
@@ -1659,6 +1771,9 @@ async def coordinator_websocket_endpoint(websocket: WebSocket) -> None:
         }))
         while True:
             text = await websocket.receive_text()
+            if text == "ping":
+                await websocket.send_text(json.dumps({"type": "pong"}))
+                continue
             try:
                 msg = json.loads(text)
                 action = msg.get("action")
@@ -1696,7 +1811,14 @@ async def global_websocket_endpoint(websocket: WebSocket) -> None:
         while True:
             text = await websocket.receive_text()
             if text == "ping":
-                await websocket.send_text("pong")
+                await websocket.send_text(json.dumps({"type": "pong"}))
+                continue
+            try:
+                msg = json.loads(text)
+                if msg.get("action") == "ping":
+                    await websocket.send_text(json.dumps({"type": "pong"}))
+            except Exception:
+                pass
     except WebSocketDisconnect:
         await hub.disconnect(websocket, None)
     except Exception:
@@ -1704,6 +1826,7 @@ async def global_websocket_endpoint(websocket: WebSocket) -> None:
 
 
 @app.websocket("/ws/{session_id}")
+@app.websocket("/ws/sessions/{session_id}")
 async def session_websocket_endpoint(websocket: WebSocket, session_id: str) -> None:
     """WebSocket stream for real-time events, chat, thoughts, and approvals."""
     await hub.connect(websocket, session_id)
@@ -1717,6 +1840,9 @@ async def session_websocket_endpoint(websocket: WebSocket, session_id: str) -> N
 
         while True:
             text = await websocket.receive_text()
+            if text == "ping":
+                await websocket.send_text(json.dumps({"type": "pong"}))
+                continue
             try:
                 msg = json.loads(text)
                 action = msg.get("action")

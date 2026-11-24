@@ -55,6 +55,18 @@ class FirewallDecision(str, Enum):
     REJECTED = "REJECTED"
 
 
+DEFAULT_REFERENCE_PRICES = {
+    "BTC/USD": 65000.0,
+    "ETH/USD": 3400.0,
+    "SPY": 540.0,
+    "AAPL": 220.0,
+    "MSFT": 440.0,
+    "NVDA": 125.0,
+    "GOOGL": 175.0,
+    "TSLA": 250.0
+}
+
+
 class ExecutionRiskFirewall:
     """
     Host Execution Risk Firewall.
@@ -80,6 +92,11 @@ class ExecutionRiskFirewall:
     def update_policy(self, updates: Dict[str, Any]):
         self.policy.update(updates)
 
+    def record_seat_loss(self, seat_id: str, loss_usd: float):
+        """Record loss for seat drawdown enforcement."""
+        clean_seat = seat_id.lstrip("@")
+        self.seat_daily_loss[clean_seat] = self.seat_daily_loss.get(clean_seat, 0.0) + max(0.0, float(loss_usd))
+
     def evaluate(
         self,
         seat_id: str,
@@ -94,6 +111,7 @@ class ExecutionRiskFirewall:
         """
         cfg = session_config or {}
         policy = {**self.policy, **cfg.get("firewall_policy", {})}
+        clean_seat = seat_id.lstrip("@") if seat_id else "unknown_seat"
 
         # 1. Read-only actions are always ALLOWED
         if module in ("search", "fetch", "papers"):
@@ -109,11 +127,25 @@ class ExecutionRiskFirewall:
             if action == "start":
                 if not policy.get("allow_preview_server", True):
                     return FirewallDecision.BLOCKED, "Preview servers are disabled by firewall policy."
-                port = args.get("port", 8765)
+                cmd = args.get("cmd", "")
+                if not cmd or not isinstance(cmd, str) or not cmd.strip():
+                    return FirewallDecision.BLOCKED, "Preview server command must be a non-empty string."
+                # Defense-in-depth: check for high-risk system commands
+                lower_cmd = cmd.lower()
+                dangerous_tokens = ["sudo ", "su ", "mkfs", "rm -rf /", "shutdown", "reboot", ":(){ :|:& };:"]
+                if any(tok in lower_cmd for tok in dangerous_tokens):
+                    return FirewallDecision.BLOCKED, "Command rejected by Execution Risk Firewall (high-risk system command)."
+                try:
+                    port = int(args.get("port", 8765))
+                except (ValueError, TypeError):
+                    return FirewallDecision.BLOCKED, "Invalid preview port specification."
                 port_min, port_max = policy.get("preview_port_range", [8000, 9500])
                 if not (port_min <= port <= port_max):
                     return FirewallDecision.BLOCKED, f"Requested port {port} outside allowed range [{port_min}, {port_max}]."
+                if policy.get("require_observer_approval_preview", False):
+                    return FirewallDecision.PENDING_OBSERVER, "Preview server start requires Observer approval."
                 return FirewallDecision.ALLOWED, "Preview start allowed."
+            return FirewallDecision.BLOCKED, f"Unknown preview action '{action}'."
 
         if module == "market":
             # Market read plane
@@ -124,26 +156,40 @@ class ExecutionRiskFirewall:
             if action == "place_order":
                 symbol = args.get("symbol", "").upper()
                 mode = args.get("mode", "paper").lower()
-                qty = float(args.get("quantity", 0.0))
-                price = float(args.get("price") or 0.0)
+                if mode not in ("paper", "live"):
+                    return FirewallDecision.BLOCKED, f"Invalid order mode '{mode}', must be 'paper' or 'live'."
+                try:
+                    qty = float(args.get("quantity", 0.0))
+                except (ValueError, TypeError):
+                    return FirewallDecision.BLOCKED, "Order quantity must be a valid number."
+                if qty <= 0.0:
+                    return FirewallDecision.BLOCKED, "Order quantity must be strictly greater than zero."
+                try:
+                    price_arg = args.get("price")
+                    price = float(price_arg) if price_arg is not None else 0.0
+                except (ValueError, TypeError):
+                    return FirewallDecision.BLOCKED, "Order price must be a valid number."
+                if price < 0.0:
+                    return FirewallDecision.BLOCKED, "Order price cannot be negative."
 
                 # Symbol check
                 allowed_symbols = policy.get("allowed_symbols", [])
                 if allowed_symbols and symbol not in allowed_symbols:
                     return FirewallDecision.BLOCKED, f"Symbol '{symbol}' is not in allowed symbols list: {allowed_symbols}."
 
-                # Max position size check
-                est_value = qty * (price if price > 0 else 100.0)
+                # Max position size check using explicit price or asset reference price
+                ref_price = price if price > 0 else policy.get("reference_prices", {}).get(symbol, DEFAULT_REFERENCE_PRICES.get(symbol, 100.0))
+                est_value = qty * ref_price
                 max_pos = float(policy.get("max_position_size_usd", 10000.0))
                 if est_value > max_pos:
                     return FirewallDecision.BLOCKED, f"Estimated order value ${est_value:,.2f} exceeds max position limit ${max_pos:,.2f}."
 
                 # Drawdown check
-                curr_loss = self.seat_daily_loss.get(seat_id, 0.0)
+                curr_loss = self.seat_daily_loss.get(clean_seat, 0.0)
                 starting_balance = 100000.0
                 max_drawdown = starting_balance * float(policy.get("max_daily_drawdown_pct", 0.05))
                 if curr_loss >= max_drawdown:
-                    return FirewallDecision.BLOCKED, f"Daily drawdown limit of ${max_drawdown:,.2f} reached for seat {seat_id}."
+                    return FirewallDecision.BLOCKED, f"Daily drawdown limit of ${max_drawdown:,.2f} reached for seat {clean_seat}."
 
                 # Paper mode is safe simulated execution
                 if mode == "paper":
@@ -161,6 +207,8 @@ class ExecutionRiskFirewall:
 
             if action == "cancel_order":
                 return FirewallDecision.ALLOWED, "Order cancellation allowed."
+
+            return FirewallDecision.BLOCKED, f"Unknown market action '{action}'."
 
         if module == "mcp":
             if action in ("list_servers", "list_tools"):
@@ -183,7 +231,7 @@ class ExecutionRiskFirewall:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
 
-        effective_seat = seat_id or request_data.get("seat_id", "")
+        effective_seat = (seat_id or request_data.get("seat_id", "")).lstrip("@")
         self.pending_actions[request_id] = {
             "request_id": request_id,
             "seat_id": effective_seat,
@@ -197,26 +245,43 @@ class ExecutionRiskFirewall:
             approved, reason = await asyncio.wait_for(fut, timeout=timeout_sec)
             return approved, reason
         except asyncio.TimeoutError:
+            return False, f"Approval request timed out after {timeout_sec}s."
+        finally:
             self.pending_actions.pop(request_id, None)
             self.pending_futures.pop(request_id, None)
-            return False, f"Approval request timed out after {timeout_sec}s."
 
     def cancel_pending_for_seat(self, seat_id: str, reason: str = "Seat removed / socket unregistered") -> int:
         """Cancel and reject any pending observer actions associated with a seat."""
+        clean_seat = seat_id.lstrip("@")
         cancelled = 0
         for req_id, action_info in list(self.pending_actions.items()):
-            act_seat = action_info.get("seat_id") or action_info.get("data", {}).get("seat_id")
-            if act_seat == seat_id:
+            act_seat = (action_info.get("seat_id") or action_info.get("data", {}).get("seat_id", "")).lstrip("@")
+            if act_seat == clean_seat:
                 self.reject_action(req_id, reason=reason)
                 cancelled += 1
         return cancelled
+
+    def _resolve_future(self, fut: asyncio.Future, result: Tuple[bool, str]):
+        """Safely resolve an asyncio Future, accommodating cross-thread Observer triggers."""
+        if fut.done():
+            return
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+
+        target_loop = fut.get_loop()
+        if current_loop is target_loop and target_loop.is_running():
+            fut.set_result(result)
+        else:
+            target_loop.call_soon_threadsafe(fut.set_result, result)
 
     def approve_action(self, request_id: str, note: str = "") -> bool:
         """Observer approves a pending action."""
         fut = self.pending_futures.pop(request_id, None)
         action = self.pending_actions.pop(request_id, None)
         if fut and not fut.done():
-            fut.set_result((True, note or "Approved by Observer."))
+            self._resolve_future(fut, (True, note or "Approved by Observer."))
             return True
         return False
 
@@ -225,7 +290,7 @@ class ExecutionRiskFirewall:
         fut = self.pending_futures.pop(request_id, None)
         action = self.pending_actions.pop(request_id, None)
         if fut and not fut.done():
-            fut.set_result((False, reason or "Rejected by Observer."))
+            self._resolve_future(fut, (False, reason or "Rejected by Observer."))
             return True
         return False
 
@@ -248,11 +313,14 @@ class SearchHandler:
         brave_key = os.environ.get("BRAVE_API_KEY")
         tavily_key = os.environ.get("TAVILY_API_KEY")
         searxng_url = os.environ.get("SEARXNG_URL")
+        exa_key = os.environ.get("EXA_API_KEY")
 
         if engine == "brave" and brave_key:
             return await self._search_brave(query, num_results, brave_key)
         elif engine == "tavily" and tavily_key:
             return await self._search_tavily(query, num_results, tavily_key)
+        elif engine == "exa" and exa_key:
+            return await self._search_exa(query, num_results, exa_key)
         elif engine == "searxng" and searxng_url:
             return await self._search_searxng(query, num_results, searxng_url)
         elif engine == "auto":
@@ -266,6 +334,11 @@ class SearchHandler:
                     return await self._search_tavily(query, num_results, tavily_key)
                 except Exception as e:
                     logger.warning(f"Tavily search failed, falling back: {e}")
+            if exa_key:
+                try:
+                    return await self._search_exa(query, num_results, exa_key)
+                except Exception as e:
+                    logger.warning(f"Exa search failed, falling back: {e}")
             if searxng_url:
                 try:
                     return await self._search_searxng(query, num_results, searxng_url)
@@ -274,6 +347,28 @@ class SearchHandler:
 
         # Simulated fallback (high-signal, domain-appropriate)
         return self._simulated_search(query, num_results)
+
+    async def _search_exa(self, query: str, count: int, api_key: str) -> List[Dict[str, Any]]:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                "https://api.exa.ai/search",
+                json={"query": query, "numResults": count},
+                headers={"x-api-key": api_key, "Content-Type": "application/json"}
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            results = []
+            for item in data.get("results", []):
+                snippet = item.get("text", "") or ""
+                if not snippet and item.get("highlights"):
+                    snippet = item.get("highlights")[0]
+                results.append({
+                    "title": item.get("title", ""),
+                    "url": item.get("url", ""),
+                    "snippet": snippet,
+                    "source": "exa"
+                })
+            return results
 
     async def _search_brave(self, query: str, count: int, api_key: str) -> List[Dict[str, Any]]:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -400,8 +495,9 @@ class FetchHandler:
 
         saved_path = None
         # Handle spillover if content exceeds max_chars
-        if len(clean_text) > max_chars and workspace_dir and seat_id:
-            logs_dir = workspace_dir / "private" / seat_id / ".logs"
+        if len(clean_text) > max_chars and workspace_dir:
+            clean_seat = seat_id.lstrip("@") if seat_id else None
+            logs_dir = workspace_dir / "private" / clean_seat / ".logs" if clean_seat else workspace_dir / "shared" / ".logs"
             logs_dir.mkdir(parents=True, exist_ok=True)
             url_hash = hashlib.sha256(url.encode()).hexdigest()[:12]
             dump_file = logs_dir / f"fetch_{url_hash}.txt"
@@ -524,11 +620,17 @@ class PapersHandler:
     async def download(self, paper_id: str, dest_filename: Optional[str] = None) -> Dict[str, Any]:
         """Download paper PDF into /shared/papers/."""
         clean_id = re.sub(r"[^a-zA-Z0-9\.\-_]", "_", paper_id)
-        fname = dest_filename or f"{clean_id}.pdf"
-        if not fname.endswith(".pdf"):
-            fname += ".pdf"
+        raw_fname = Path(dest_filename).name if dest_filename else f"{clean_id}.pdf"
+        if not raw_fname.endswith(".pdf"):
+            raw_fname += ".pdf"
 
-        dest_path = self.papers_dir / fname
+        # Security invariant: prevent path traversal outside /shared/papers/
+        dest_path = (self.papers_dir / raw_fname).resolve()
+        papers_dir_resolved = self.papers_dir.resolve()
+        try:
+            dest_path.relative_to(papers_dir_resolved)
+        except ValueError:
+            dest_path = self.papers_dir / f"{clean_id}.pdf"
 
         # If paper already downloaded
         if dest_path.exists():
@@ -555,6 +657,7 @@ class PapersHandler:
         except Exception as e:
             logger.info(f"Live PDF download failed: {e}. Writing simulated academic paper artifact.")
 
+        fname = raw_fname
         # Create structured PDF mock artifact
         pdf_mock_content = f"%PDF-1.4\n1 0 obj\n<< /Title (Paper {paper_id}) /Author (Council Research) >>\nendobj\n%%EOF\n# Academic Paper Artifact: {paper_id}\n\nDownloaded to /shared/papers/{fname}."
         dest_path.write_text(pdf_mock_content, encoding="utf-8")
@@ -587,7 +690,12 @@ class BrowserHandler:
         self._initialized = False
 
     async def _ensure_browser(self):
-        if self._initialized:
+        if self._initialized and self._browser:
+            if self._page is None or (hasattr(self._page, "is_closed") and self._page.is_closed()):
+                try:
+                    self._page = await self._browser.new_page()
+                except Exception:
+                    self._initialized = False
             return
         try:
             from playwright.async_api import async_playwright
@@ -640,7 +748,19 @@ class BrowserHandler:
 
     async def screenshot(self, path: str = "screenshot.png", full_page: bool = False) -> Dict[str, Any]:
         await self._ensure_browser()
-        dest_path = self.workspace_dir / path
+        clean_path = Path(path)
+        # Avoid path traversal / root escape
+        if clean_path.is_absolute() or ".." in clean_path.parts:
+            dest_path = (self.workspace_dir / clean_path.name).resolve()
+        else:
+            dest_path = (self.workspace_dir / clean_path).resolve()
+
+        workspace_resolved = self.workspace_dir.resolve()
+        try:
+            dest_path.relative_to(workspace_resolved)
+        except ValueError:
+            dest_path = self.workspace_dir / clean_path.name
+
         dest_path.parent.mkdir(parents=True, exist_ok=True)
 
         if self._page:
@@ -818,7 +938,23 @@ class MarketHandler:
     ) -> Dict[str, Any]:
         symbol = symbol.upper()
         side = side.lower()
-        fill_price = price if (order_type == "limit" and price) else self._get_current_price(symbol)
+        if side not in ("buy", "sell"):
+            raise ValueError(f"Invalid order side '{side}', must be 'buy' or 'sell'")
+        mode = mode.lower()
+        if mode not in ("paper", "live"):
+            raise ValueError(f"Invalid order mode '{mode}', must be 'paper' or 'live'")
+        order_type = order_type.lower()
+        if order_type not in ("market", "limit"):
+            raise ValueError(f"Invalid order_type '{order_type}', must be 'market' or 'limit'")
+        quantity = float(quantity)
+        if quantity <= 0.0:
+            raise ValueError(f"Order quantity must be positive, got {quantity}")
+        if price is not None and float(price) < 0.0:
+            raise ValueError(f"Order price cannot be negative, got {price}")
+        if order_type == "limit" and (price is None or float(price) <= 0.0):
+            raise ValueError(f"Limit order requires positive price, got {price}")
+
+        fill_price = float(price) if (order_type == "limit" and price) else self._get_current_price(symbol)
         order_val = fill_price * quantity
 
         order_id = f"ord_{self.order_counter}"
@@ -891,11 +1027,30 @@ class MarketHandler:
             "total_equity_usd": round(equity, 2)
         }
 
+    def cancel_order(self, order_id: str) -> Dict[str, Any]:
+        """Cancel an open order or update order status."""
+        for ord_record in self.orders:
+            if ord_record.get("order_id") == order_id:
+                if ord_record.get("status") == "FILLED":
+                    return {
+                        "order_id": order_id,
+                        "status": "ALREADY_FILLED",
+                        "message": f"Order {order_id} has already been filled."
+                    }
+                ord_record["status"] = "CANCELLED"
+                return {"order_id": order_id, "status": "CANCELLED"}
+        return {
+            "order_id": order_id,
+            "status": "NOT_FOUND",
+            "message": f"Order {order_id} not found."
+        }
+
 
 class PreviewHandler:
     """Managed local preview server manager (e.g. web games, charts)."""
 
-    def __init__(self):
+    def __init__(self, workspace_dir: Optional[Path] = None):
+        self.workspace_dir = Path(workspace_dir) if workspace_dir else None
         self.process: Optional[asyncio.subprocess.Process] = None
         self.cmd: str = ""
         self.port: int = 8765
@@ -909,11 +1064,13 @@ class PreviewHandler:
         self.start_time = time.time()
 
         try:
+            cwd_path = str(self.workspace_dir) if (self.workspace_dir and self.workspace_dir.exists()) else None
             self.process = await asyncio.create_subprocess_shell(
                 cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                preexec_fn=os.setsid
+                start_new_session=True,
+                cwd=cwd_path
             )
             return {
                 "status": "RUNNING",
@@ -928,26 +1085,39 @@ class PreviewHandler:
     async def stop(self) -> Dict[str, Any]:
         if self.process:
             try:
-                os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
-                await asyncio.sleep(0.2)
-                if self.process.returncode is None:
-                    os.killpg(os.getpgid(self.process.pid), signal.SIGKILL)
-            except Exception:
+                pgid = os.getpgid(self.process.pid)
+                os.killpg(pgid, signal.SIGTERM)
+                try:
+                    await asyncio.wait_for(self.process.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    os.killpg(pgid, signal.SIGKILL)
+                    await asyncio.wait_for(self.process.wait(), timeout=1.0)
+            except ProcessLookupError:
                 pass
+            except Exception as e:
+                logger.debug(f"Process cleanup notice: {e}")
             self.process = None
 
         return {"status": "STOPPED", "port": self.port}
 
     def status(self) -> Dict[str, Any]:
-        if self.process and self.process.returncode is None:
-            uptime = round(time.time() - self.start_time, 1)
-            return {
-                "running": True,
-                "pid": self.process.pid,
-                "port": self.port,
-                "uptime_sec": uptime,
-                "url": f"http://localhost:{self.port}"
-            }
+        if self.process:
+            if self.process.returncode is None:
+                uptime = round(time.time() - self.start_time, 1)
+                return {
+                    "running": True,
+                    "pid": self.process.pid,
+                    "port": self.port,
+                    "uptime_sec": uptime,
+                    "url": f"http://localhost:{self.port}"
+                }
+            else:
+                return {
+                    "running": False,
+                    "pid": self.process.pid,
+                    "port": self.port,
+                    "exit_code": self.process.returncode
+                }
         return {"running": False, "port": self.port}
 
 
@@ -983,7 +1153,7 @@ class IPCBroker:
         self.papers_handler = PapersHandler(self.papers_dir)
         self.browser_handler = BrowserHandler(self.workspace_dir)
         self.market_handler = MarketHandler()
-        self.preview_handler = PreviewHandler()
+        self.preview_handler = PreviewHandler(self.workspace_dir)
 
         self._lock: Optional[asyncio.Lock] = None
         self._socket_servers: Dict[str, asyncio.Server] = {}
@@ -1002,31 +1172,37 @@ class IPCBroker:
         """Ensure SQLite WAL ipc_audit_log table exists."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=10.0)
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("""
-            CREATE TABLE IF NOT EXISTS ipc_audit_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL,
-                seq_id INTEGER,
-                seat_id TEXT NOT NULL,
-                bridge_module TEXT NOT NULL,
-                action TEXT NOT NULL,
-                request_summary_json TEXT NOT NULL,
-                firewall_decision TEXT NOT NULL,
-                latency_ms INTEGER DEFAULT 0,
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-            """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_ipc_session ON ipc_audit_log(session_id, id);")
-            conn.commit()
-            conn.close()
+            with sqlite3.connect(str(self.db_path), timeout=10.0) as conn:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS ipc_audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    seq_id INTEGER,
+                    seat_id TEXT NOT NULL,
+                    bridge_module TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    request_summary_json TEXT NOT NULL,
+                    firewall_decision TEXT NOT NULL,
+                    latency_ms INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_ipc_session ON ipc_audit_log(session_id, id);")
+                conn.commit()
         except Exception as e:
             logger.warning(f"Error initializing ipc_audit_log schema: {e}")
 
     def subscribe_audit(self, callback: Callable[[Dict[str, Any]], None]):
         """Subscribe to live audit log entries (for WebSocket broadcaster)."""
         self._audit_subscribers.append(callback)
+
+    def unsubscribe_audit(self, callback: Callable[[Dict[str, Any]], None]):
+        """Unsubscribe from live audit log entries."""
+        try:
+            self._audit_subscribers.remove(callback)
+        except ValueError:
+            pass
 
     def log_audit(
         self,
@@ -1039,7 +1215,7 @@ class IPCBroker:
         seq_id: Optional[int] = None
     ):
         """Insert entry into ipc_audit_log and notify subscribers."""
-        summary_str = json.dumps(request_summary)
+        summary_str = json.dumps(request_summary, default=str)
         decision_str = firewall_decision.value if isinstance(firewall_decision, FirewallDecision) else str(firewall_decision)
         entry = {
             "session_id": self.session_id,
@@ -1054,17 +1230,16 @@ class IPCBroker:
         }
 
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-            conn.execute("""
-            INSERT INTO ipc_audit_log (session_id, seq_id, seat_id, bridge_module, action, request_summary_json, firewall_decision, latency_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (self.session_id, seq_id, seat_id, module, action, summary_str, decision_str, latency_ms))
-            conn.commit()
-            conn.close()
+            with sqlite3.connect(str(self.db_path), timeout=5.0) as conn:
+                conn.execute("""
+                INSERT INTO ipc_audit_log (session_id, seq_id, seat_id, bridge_module, action, request_summary_json, firewall_decision, latency_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (self.session_id, seq_id, seat_id, module, action, summary_str, decision_str, latency_ms))
+                conn.commit()
         except Exception as e:
             logger.warning(f"Failed to write to ipc_audit_log: {e}")
 
-        for sub in self._audit_subscribers:
+        for sub in list(self._audit_subscribers):
             try:
                 sub(entry)
             except Exception:
@@ -1091,6 +1266,8 @@ class IPCBroker:
         else:
             raise ValueError("seat_id must be provided")
 
+        target_seat_id = target_seat_id.lstrip("@")
+
         async with self.lock:
             # If socket for this seat is already registered, safely unregister it first
             if target_seat_id in self._socket_servers:
@@ -1105,9 +1282,11 @@ class IPCBroker:
                 except Exception:
                     pass
 
+            # Generous 16MB buffer limit to prevent 64KB line length overflow
             server = await asyncio.start_unix_server(
                 lambda r, w: self._handle_client(r, w, target_seat_id),
-                path=str(sock_path)
+                path=str(sock_path),
+                limit=16 * 1024 * 1024
             )
             self._socket_servers[target_seat_id] = server
             logger.info(f"IPC Broker registered dynamic socket for {target_seat_id} at {sock_path}")
@@ -1129,12 +1308,15 @@ class IPCBroker:
         else:
             raise ValueError("seat_id must be provided")
 
+        target_seat_id = target_seat_id.lstrip("@")
+
         async with self.lock:
             return await self._unregister_seat_socket_locked(target_seat_id)
 
     async def _unregister_seat_socket_locked(self, seat_id: str) -> bool:
         """Internal lock-guarded unregistration logic."""
-        server = self._socket_servers.pop(seat_id, None)
+        clean_seat_id = seat_id.lstrip("@")
+        server = self._socket_servers.pop(clean_seat_id, None)
         had_server = server is not None
 
         # 1. Stop server from accepting new connections
@@ -1142,23 +1324,22 @@ class IPCBroker:
             server.close()
 
         # 2. Cancel pending firewall approval requests for this seat
-        cancelled = self.firewall.cancel_pending_for_seat(seat_id)
+        cancelled = self.firewall.cancel_pending_for_seat(clean_seat_id)
         if cancelled > 0:
             # Brief yield to let _handle_client write the rejection response to the client
             await asyncio.sleep(0.02)
 
         # 3. Close open client streams
-        writers = list(self._seat_writers.pop(seat_id, set()))
+        writers = list(self._seat_writers.pop(clean_seat_id, set()))
         for w in writers:
             try:
                 w.close()
-                if hasattr(w, "transport") and w.transport and not w.transport.is_closing():
-                    w.transport.abort()
             except Exception:
                 pass
 
-        # 4. Cancel active in-flight client tasks
-        tasks = list(self._seat_tasks.pop(seat_id, set()))
+        # 4. Cancel active in-flight client tasks (filtering out current task to prevent self-cancellation)
+        current = asyncio.current_task()
+        tasks = [t for t in self._seat_tasks.pop(clean_seat_id, set()) if t is not current]
         for t in tasks:
             if not t.done():
                 t.cancel()
@@ -1170,21 +1351,24 @@ class IPCBroker:
             try:
                 await server.wait_closed()
             except Exception as e:
-                logger.warning(f"Error waiting for server closed on {seat_id}: {e}")
+                logger.warning(f"Error waiting for server closed on {clean_seat_id}: {e}")
 
-        # 6. Safely unlink socket file
-        sock_path = self.run_dir / f"seat_{seat_id}.sock"
-        if not sock_path.exists() and (self.run_dir / seat_id).exists():
-            sock_path = self.run_dir / seat_id
+        # 6. Safely unlink socket files across naming variants
+        candidates = [
+            self.run_dir / f"seat_{clean_seat_id}.sock",
+            self.run_dir / f"{clean_seat_id}.sock",
+            self.run_dir / clean_seat_id
+        ]
+        had_file = False
+        for sock_path in candidates:
+            if sock_path.exists():
+                had_file = True
+                try:
+                    sock_path.unlink()
+                except Exception as e:
+                    logger.warning(f"Error unlinking socket {sock_path}: {e}")
 
-        had_file = sock_path.exists()
-        if had_file:
-            try:
-                sock_path.unlink()
-            except Exception as e:
-                logger.warning(f"Error unlinking socket {sock_path}: {e}")
-
-        logger.info(f"Unregistered seat socket for {seat_id} (had_server={had_server}, had_file={had_file})")
+        logger.info(f"Unregistered seat socket for {clean_seat_id} (had_server={had_server}, had_file={had_file})")
         return had_server or had_file
 
     async def start_general_socket(self, sock_name: str = "council.sock") -> str:
@@ -1200,7 +1384,8 @@ class IPCBroker:
 
         server = await asyncio.start_unix_server(
             lambda r, w: self._handle_client(r, w, None),
-            path=str(sock_path)
+            path=str(sock_path),
+            limit=16 * 1024 * 1024
         )
         async with self.lock:
             self._socket_servers[sock_name] = server
@@ -1209,14 +1394,14 @@ class IPCBroker:
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, socket_seat_id: Optional[str]):
         """Handle incoming line-delimited JSON-RPC requests from the sandbox."""
         current_task = asyncio.current_task()
-        if socket_seat_id:
-            if socket_seat_id not in self._seat_tasks:
-                self._seat_tasks[socket_seat_id] = set()
-            if current_task:
-                self._seat_tasks[socket_seat_id].add(current_task)
-            if socket_seat_id not in self._seat_writers:
-                self._seat_writers[socket_seat_id] = set()
-            self._seat_writers[socket_seat_id].add(writer)
+        seat_key = socket_seat_id.lstrip("@") if socket_seat_id else "__general__"
+        if seat_key not in self._seat_tasks:
+            self._seat_tasks[seat_key] = set()
+        if current_task:
+            self._seat_tasks[seat_key].add(current_task)
+        if seat_key not in self._seat_writers:
+            self._seat_writers[seat_key] = set()
+        self._seat_writers[seat_key].add(writer)
 
         try:
             while True:
@@ -1224,9 +1409,13 @@ class IPCBroker:
                 if not line:
                     break
 
+                raw_line = line.decode("utf-8").strip()
+                if not raw_line:
+                    continue
+
                 t_start = time.time()
                 try:
-                    req = json.loads(line.decode("utf-8").strip())
+                    req = json.loads(raw_line)
                 except Exception as e:
                     resp = {"status": "error", "error": f"Invalid JSON payload: {e}"}
                     writer.write((json.dumps(resp) + "\n").encode("utf-8"))
@@ -1236,21 +1425,24 @@ class IPCBroker:
                 req_id = req.get("id", str(uuid.uuid4()))
                 module = req.get("module", "")
                 action = req.get("action", "")
-                args = req.get("args", {})
-                claimed_seat = req.get("seat_id", "unknown_seat")
+                args = req.get("args")
+                if not isinstance(args, dict):
+                    args = {}
+                raw_claimed_seat = req.get("seat_id", "unknown_seat")
+                claimed_seat = raw_claimed_seat.lstrip("@") if raw_claimed_seat else "unknown_seat"
 
                 # Security validation: Enforce seat identity
-                effective_seat = socket_seat_id or claimed_seat
-                if socket_seat_id and claimed_seat and claimed_seat != socket_seat_id:
+                effective_seat = seat_key if socket_seat_id else claimed_seat
+                if socket_seat_id and claimed_seat and claimed_seat != seat_key:
                     resp = {
                         "id": req_id,
                         "status": "error",
-                        "error": f"Seat spoofing blocked: socket bound to {socket_seat_id}, but request claimed {claimed_seat}.",
+                        "error": f"Seat spoofing blocked: socket bound to {seat_key}, but request claimed {claimed_seat}.",
                         "firewall_decision": FirewallDecision.BLOCKED.value
                     }
                     writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                     await writer.drain()
-                    self.log_audit(socket_seat_id, module, action, args, FirewallDecision.BLOCKED, 0)
+                    self.log_audit(seat_key, module, action, args, FirewallDecision.BLOCKED, 0)
                     continue
 
                 # Evaluate against Execution Risk Firewall
@@ -1322,11 +1514,10 @@ class IPCBroker:
         except Exception as e:
             logger.warning(f"Error in IPC client handler for seat {socket_seat_id}: {e}")
         finally:
-            if socket_seat_id:
-                if socket_seat_id in self._seat_tasks and current_task:
-                    self._seat_tasks[socket_seat_id].discard(current_task)
-                if socket_seat_id in self._seat_writers:
-                    self._seat_writers[socket_seat_id].discard(writer)
+            if seat_key in self._seat_tasks and current_task:
+                self._seat_tasks[seat_key].discard(current_task)
+            if seat_key in self._seat_writers:
+                self._seat_writers[seat_key].discard(writer)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -1413,6 +1604,8 @@ class IPCBroker:
                 return self.market_handler.get_positions()
             elif action == "get_balance":
                 return self.market_handler.get_balance()
+            elif action == "cancel_order":
+                return self.market_handler.cancel_order(order_id=args.get("order_id", ""))
 
         elif module == "preview":
             if action == "start":
@@ -1445,6 +1638,22 @@ class IPCBroker:
             for seat_id in list(self._socket_servers.keys()):
                 await self._unregister_seat_socket_locked(seat_id)
             self._socket_servers.clear()
+
+            # Clean up any remaining tasks/writers from general or detached sockets
+            current = asyncio.current_task()
+            for s_key in list(self._seat_tasks.keys()):
+                tasks = [t for t in self._seat_tasks.pop(s_key, set()) if t is not current]
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            for s_key in list(self._seat_writers.keys()):
+                for w in self._seat_writers.pop(s_key, set()):
+                    try:
+                        w.close()
+                    except Exception:
+                        pass
 
             await self.preview_handler.stop()
             await self.browser_handler.close()

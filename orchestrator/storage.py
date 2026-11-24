@@ -270,12 +270,23 @@ CREATE INDEX IF NOT EXISTS idx_events_wave ON events(session_id, wave_id);
 CREATE INDEX IF NOT EXISTS idx_ipc_session ON ipc_audit_log(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_seats_session ON seats(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_coordinator_messages_session ON coordinator_messages(active_session_id);
+CREATE INDEX IF NOT EXISTS idx_events_seat ON events(session_id, seat_id, seq_id);
 """
 
 
 # =====================================================================
 # Synchronous Storage Engine
 # =====================================================================
+
+class ManagedConnection(sqlite3.Connection):
+    """SQLite connection context manager that cleanly closes on __exit__."""
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
 
 class Storage:
     """Production SQLite WAL Storage Engine for Sovereign Multi-Seat Council.
@@ -305,20 +316,20 @@ class Storage:
             str(self.db_path),
             timeout=10.0,
             check_same_thread=False,
-            isolation_level=None  # Explicit transaction management
+            isolation_level=None,  # Explicit transaction management
+            factory=ManagedConnection,
         )
         conn.row_factory = sqlite3.Row
-        with conn:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.execute("PRAGMA foreign_keys = ON;")
-            conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
         return conn
 
     def init_db(self) -> None:
         """Initialize SQLite database with complete WAL schema, indices, and v2.1 automatic migrations."""
         with self._lock:
-            with sqlite3.connect(str(self.db_path), timeout=10.0) as conn:
+            with sqlite3.connect(str(self.db_path), timeout=10.0, factory=ManagedConnection) as conn:
                 conn.execute("PRAGMA journal_mode = WAL;")
                 conn.execute("PRAGMA synchronous = NORMAL;")
                 conn.execute("PRAGMA foreign_keys = ON;")
@@ -364,6 +375,9 @@ class Storage:
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_coordinator_messages_session ON coordinator_messages(active_session_id);"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_seat ON events(session_id, seat_id, seq_id);"
         )
 
     # -----------------------------------------------------------------
@@ -649,13 +663,13 @@ class Storage:
                     model_id = excluded.model_id,
                     role_brief = excluded.role_brief,
                     state = excluded.state,
-                    last_seen_seq_id = excluded.last_seen_seq_id,
-                    context_checkpoint_seq_id = excluded.context_checkpoint_seq_id,
-                    memory_checkpoint_text = excluded.memory_checkpoint_text,
-                    total_cost_usd = excluded.total_cost_usd,
-                    config_json = excluded.config_json,
+                    last_seen_seq_id = MAX(seats.last_seen_seq_id, excluded.last_seen_seq_id),
+                    context_checkpoint_seq_id = MAX(seats.context_checkpoint_seq_id, excluded.context_checkpoint_seq_id),
+                    memory_checkpoint_text = COALESCE(excluded.memory_checkpoint_text, seats.memory_checkpoint_text),
+                    total_cost_usd = CASE WHEN excluded.total_cost_usd > 0 THEN excluded.total_cost_usd ELSE seats.total_cost_usd END,
+                    config_json = CASE WHEN excluded.config_json IS NOT NULL AND excluded.config_json != '{}' THEN excluded.config_json ELSE seats.config_json END,
                     status = excluded.status,
-                    joined_at_seq_id = excluded.joined_at_seq_id,
+                    joined_at_seq_id = CASE WHEN seats.joined_at_seq_id > 0 THEN seats.joined_at_seq_id ELSE excluded.joined_at_seq_id END,
                     removed_at_seq_id = excluded.removed_at_seq_id
                 """,
                 (
@@ -940,7 +954,7 @@ class Storage:
                     (sid,)
                 )
                 sess_row = sess_cur.fetchone()
-                if sess_row and sess_row["status"] != "COMPLETED":
+                if sess_row and sess_row["status"] not in ("COMPLETED", "TERMINATED"):
                     if float(sess_row["total_cost_usd"]) >= float(sess_row["budget_limit_usd"]):
                         logger.warning(
                             "Session %s reached budget cap ($%.2f >= $%.2f). Transitioning to BUDGET_PAUSED.",
@@ -1056,7 +1070,7 @@ class Storage:
                     visibility = 'PUBLIC'
                     OR seat_id = ?
                     OR EXISTS (
-                        SELECT 1 FROM json_each(target_seats_json)
+                        SELECT 1 FROM json_each(CASE WHEN json_valid(target_seats_json) THEN target_seats_json ELSE '[]' END)
                         WHERE value = ?
                     )
                 )
@@ -1116,7 +1130,7 @@ class Storage:
         if not sid:
             return None
 
-        sql = "SELECT git_commit_sha FROM events WHERE session_id = ? AND git_commit_sha IS NOT NULL"
+        sql = "SELECT git_commit_sha FROM events WHERE session_id = ? AND git_commit_sha IS NOT NULL AND git_commit_sha != ''"
         params: List[Any] = [sid]
         if up_to_seq_id is not None:
             sql += " AND seq_id <= ?"
@@ -1277,6 +1291,11 @@ class Storage:
                 (role, sess_id, content, tool_calls_json, cost_usd)
             )
             msg_id = cursor.lastrowid
+            if cost_usd > 0 and sess_id:
+                conn.execute(
+                    "UPDATE sessions SET total_cost_usd = total_cost_usd + ? WHERE id = ?",
+                    (cost_usd, sess_id)
+                )
             conn.execute("COMMIT;")
 
         msg = self.get_coordinator_message(msg_id)
@@ -1380,7 +1399,7 @@ class Storage:
                 lim = float(sess_row["budget_limit_usd"])
                 if tot >= lim:
                     is_budget_exceeded = True
-                    if sess_row["status"] != "COMPLETED":
+                    if sess_row["status"] not in ("COMPLETED", "TERMINATED"):
                         conn.execute("UPDATE sessions SET status = 'BUDGET_PAUSED' WHERE id = ?", (sid,))
 
             conn.execute("COMMIT;")
@@ -1479,6 +1498,13 @@ class Storage:
                 (session_id, target_seq_id)
             )
             copied_ipc = ipc_cursor.fetchall()
+
+            # Coordinator messages
+            coord_cursor = conn.execute(
+                "SELECT * FROM coordinator_messages WHERE active_session_id = ? ORDER BY id ASC",
+                (session_id,)
+            )
+            copied_cmsgs = coord_cursor.fetchall()
 
         # Calculate exact cumulative costs up to target_seq_id
         total_fork_cost = sum(e.cost_usd for e in copied_events)
@@ -1613,11 +1639,7 @@ class Storage:
                 )
 
             # Insert cloned coordinator messages for this session
-            coord_cursor = conn.execute(
-                "SELECT * FROM coordinator_messages WHERE active_session_id = ? ORDER BY id ASC",
-                (session_id,)
-            )
-            for cmsg in coord_cursor.fetchall():
+            for cmsg in copied_cmsgs:
                 new_conn.execute(
                     """
                     INSERT INTO coordinator_messages (
@@ -1649,10 +1671,17 @@ class Storage:
             if new_shared.exists():
                 shutil.rmtree(new_shared, ignore_errors=True)
             try:
-                # Clone local repo cleanly
+                # Clone local repo cleanly with full object copy independence
                 subprocess.run(
-                    ["git", "clone", str(src_shared), str(new_shared)],
+                    ["git", "clone", "--no-hardlinks", str(src_shared), str(new_shared)],
                     check=True,
+                    capture_output=True,
+                    text=True
+                )
+                # Disconnect remote origin to guarantee timeline divergence and zero upstream contamination
+                subprocess.run(
+                    ["git", "remote", "remove", "origin"],
+                    cwd=str(new_shared),
                     capture_output=True,
                     text=True
                 )
@@ -1675,7 +1704,7 @@ class Storage:
         (new_shared / "papers").mkdir(parents=True, exist_ok=True)
         (new_shared / "tools").mkdir(parents=True, exist_ok=True)
 
-        # 5. Restore private scratchpad snapshots
+        # 5. Restore private scratchpad snapshots with socket/device protection
         src_private = src_ws / "private"
         new_private = new_ws / "private"
         if src_private.is_dir():
@@ -1687,11 +1716,20 @@ class Storage:
                     for item in seat_dir.iterdir():
                         if item.name == ".logs":
                             continue
+                        # Skip socket files, FIFOs, and special devices that cannot be copied via copy2
+                        try:
+                            if item.is_socket() or item.is_fifo():
+                                continue
+                        except Exception:
+                            pass
                         dst_item = dst_seat_dir / item.name
-                        if item.is_dir():
-                            shutil.copytree(item, dst_item, dirs_exist_ok=True)
-                        else:
-                            shutil.copy2(item, dst_item)
+                        try:
+                            if item.is_dir():
+                                shutil.copytree(item, dst_item, dirs_exist_ok=True, symlinks=True)
+                            else:
+                                shutil.copy2(item, dst_item, follow_symlinks=False)
+                        except Exception as e:
+                            logger.warning("Failed to copy private scratchpad item %s: %s", item, e)
 
         logger.info(
             "Time-Travel Fork complete: parent=%s, target_seq=%d, new_session=%s",

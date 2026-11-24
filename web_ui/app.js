@@ -72,6 +72,7 @@
     closingBanner: document.getElementById("closing-banner"),
     closingBannerIcon: document.getElementById("closing-banner-icon"),
     closingBannerTitle: document.getElementById("closing-banner-title"),
+    closingBannerCounter: document.getElementById("closing-banner-counter"),
     closingBannerDesc: document.getElementById("closing-banner-desc"),
     btnBannerViewHandoff: document.getElementById("btn-banner-view-handoff"),
     btnBannerAccept: document.getElementById("btn-banner-accept"),
@@ -306,21 +307,39 @@
       return;
     }
 
+    const totalSeats = s.total_active || (state.seats && state.seats.length ? state.seats.length : 3);
+    const agreed = s.agreed_count !== undefined && s.agreed_count !== null ? s.agreed_count : 1;
+
     if (s.status === "CLOSING_WINDOW") {
       el.closingBanner.style.display = "flex";
       el.closingBanner.className = "closing-window-banner";
       if (el.closingBannerIcon) el.closingBannerIcon.textContent = "🗳️";
       if (el.closingBannerTitle) el.closingBannerTitle.textContent = "Closing Ticket Active — All Members Must Agree";
+      if (el.closingBannerCounter) {
+        el.closingBannerCounter.style.display = "inline-flex";
+        el.closingBannerCounter.textContent = `${agreed}/${totalSeats} Agreed`;
+        el.closingBannerCounter.className = "agreement-counter-badge " + (agreed >= totalSeats ? "all-agreed" : "pending");
+      }
       const initiator = s.closing_initiator_seat_id ? `Seat '${s.closing_initiator_seat_id}'` : "A council seat";
-      if (el.closingBannerDesc) el.closingBannerDesc.textContent = `${initiator} issued a Closing Ticket. All active council members must agree before asking the Coordinator to handle from there.`;
+      if (el.closingBannerDesc) {
+        el.closingBannerDesc.textContent = `${initiator} issued a Closing Ticket (${agreed}/${totalSeats} members agreed). All active council members must agree before asking the Coordinator to handle from there.`;
+      }
     } else if (s.status === "AWAITING_REVIEW") {
       el.closingBanner.style.display = "flex";
       el.closingBanner.className = "closing-window-banner awaiting-review";
       if (el.closingBannerIcon) el.closingBannerIcon.textContent = "🏁";
       if (el.closingBannerTitle) el.closingBannerTitle.textContent = "Unanimous Consensus Reached — Handoff to Coordinator";
-      if (el.closingBannerDesc) el.closingBannerDesc.textContent = "All council members agreed to close. Coordinator is handling executive debrief and handoff.";
+      if (el.closingBannerCounter) {
+        el.closingBannerCounter.style.display = "inline-flex";
+        el.closingBannerCounter.textContent = `${totalSeats}/${totalSeats} Unanimous`;
+        el.closingBannerCounter.className = "agreement-counter-badge all-agreed";
+      }
+      if (el.closingBannerDesc) {
+        el.closingBannerDesc.textContent = `All council members (${totalSeats}/${totalSeats}) agreed to close. Coordinator is handling executive debrief and handoff.`;
+      }
     } else {
       el.closingBanner.style.display = "none";
+      if (el.closingBannerCounter) el.closingBannerCounter.style.display = "none";
     }
   }
 
@@ -385,9 +404,15 @@
   // WebSocket Hub Connection
   // =========================================================================
 
+  let wsReconnectDelay = 1500;
+
   function connectWebSocket(sessionId) {
     if (state.ws) {
-      state.ws.close();
+      state.ws.onopen = null;
+      state.ws.onclose = null;
+      state.ws.onerror = null;
+      state.ws.onmessage = null;
+      try { state.ws.close(); } catch (_) {}
       state.ws = null;
     }
     if (state.wsReconnectTimer) {
@@ -403,8 +428,11 @@
 
       state.ws.onopen = () => {
         console.log(`[WS] Connected to session ${sessionId}`);
+        wsReconnectDelay = 1500;
         // Send initial ping heartbeat
-        state.ws.send(JSON.stringify({ action: "ping" }));
+        try {
+          state.ws.send(JSON.stringify({ action: "ping" }));
+        } catch (_) {}
       };
 
       state.ws.onmessage = (event) => {
@@ -417,16 +445,18 @@
       };
 
       state.ws.onclose = () => {
-        console.log("[WS] Disconnected, scheduling reconnect...");
+        console.log(`[WS] Disconnected, scheduling reconnect in ${wsReconnectDelay}ms...`);
         state.wsReconnectTimer = setTimeout(() => {
           if (state.currentSessionId === sessionId) {
             connectWebSocket(sessionId);
           }
-        }, 2000);
+        }, wsReconnectDelay);
+        wsReconnectDelay = Math.min(wsReconnectDelay * 1.5, 10000);
       };
 
       state.ws.onerror = (err) => {
         console.warn("[WS] Error:", err);
+        try { state.ws.close(); } catch (_) {}
       };
     } catch (e) {
       console.error("[WS] Connection failed:", e);
@@ -447,22 +477,40 @@
         break;
 
       case "SESSION_STATE":
-        if (state.currentSession) {
+        const sMatch = state.sessions.find((s) => s.id === (msg.session_id || state.currentSessionId));
+        if (sMatch) sMatch.status = msg.status;
+        if (state.currentSession && (!msg.session_id || state.currentSession.id === msg.session_id)) {
           state.currentSession.status = msg.status;
           updateHeaderTelemetry();
           updateClosingBanner();
-          renderCouncilSwitcher();
         }
+        renderCouncilSwitcher();
         break;
 
       case "CLOSING_WINDOW":
       case "AWAITING_REVIEW":
-        if (state.currentSession) {
+        const sRev = state.sessions.find((s) => s.id === (msg.session_id || state.currentSessionId));
+        if (sRev) sRev.status = msg.status || msg.type;
+        if (state.currentSession && (!msg.session_id || state.currentSession.id === msg.session_id)) {
           state.currentSession.status = msg.status || msg.type;
-          state.currentSession.closing_initiator_seat_id = msg.initiator_seat_id;
+          state.currentSession.closing_initiator_seat_id = msg.closing_initiator_seat_id || msg.initiator_seat_id;
+          if (msg.agreed_count !== undefined) {
+            state.currentSession.agreed_count = msg.agreed_count;
+          }
+          if (msg.total_active !== undefined) {
+            state.currentSession.total_active = msg.total_active;
+          }
           updateHeaderTelemetry();
           updateClosingBanner();
-          renderCouncilSwitcher();
+        }
+        renderCouncilSwitcher();
+        break;
+
+      case "ROOM_EVENT":
+        if (msg.agreed_count !== undefined && state.currentSession) {
+          state.currentSession.agreed_count = msg.agreed_count;
+          state.currentSession.total_active = msg.total_active;
+          updateClosingBanner();
         }
         break;
 
@@ -729,7 +777,19 @@
     }
     // Filter chip check
     if (state.filter !== "all") {
-      if (ev.event_type !== state.filter) {
+      if (state.filter === "TOOL_CALL") {
+        if (ev.event_type !== "TOOL_CALL" && ev.event_type !== "TOOL_RESULT") {
+          return false;
+        }
+      } else if (state.filter === "BOARD_POST") {
+        if (ev.event_type !== "BOARD_POST" && ev.event_type !== "OBSERVER_POST") {
+          return false;
+        }
+      } else if (state.filter === "SYSTEM_NOTE") {
+        if (ev.event_type !== "SYSTEM_NOTE" && ev.event_type !== "SEAT_JOINED" && ev.event_type !== "SEAT_REMOVED" && ev.event_type !== "HANDOFF") {
+          return false;
+        }
+      } else if (ev.event_type !== state.filter) {
         return false;
       }
     }
@@ -776,7 +836,32 @@
           </div>
           <span class="event-meta-tag">#${ev.seq_id} &bull; ${formatTime(ev.created_at)}</span>
         </div>
-        <div class="event-body">${formatMarkdown(ev.payload?.content || "")}</div>
+        <div class="event-body">${formatMarkdown(ev.payload?.content || ev.payload?.message || "")}</div>
+      `;
+    } else if (ev.event_type === "COORDINATOR_PETITION" || ev.event_type === "SIGNAL_COORDINATOR") {
+      card.classList.add("is-petition");
+      card.innerHTML = `
+        <div class="event-header">
+          <div class="event-author-wrap">
+            <span class="badge badge-rose">⚡ PETITION</span>
+            <span class="event-author-name" style="color: ${color};">${escapeHtml(authorName)}</span>
+          </div>
+          <span class="event-meta-tag">#${ev.seq_id} &bull; ${formatTime(ev.created_at)}</span>
+        </div>
+        <div class="event-body">${formatMarkdown(ev.payload?.summary || ev.payload?.message || ev.payload?.content || JSON.stringify(ev.payload))}</div>
+      `;
+    } else if (ev.event_type === "SEAT_JOINED" || ev.event_type === "SEAT_REMOVED") {
+      card.classList.add("is-system");
+      const isJoin = ev.event_type === "SEAT_JOINED";
+      card.innerHTML = `
+        <div class="event-header">
+          <div class="event-author-wrap">
+            <span class="badge ${isJoin ? "badge-emerald" : "badge-rose"}">${isJoin ? "➕ SEAT JOINED" : "➖ SEAT RETIRED"}</span>
+            <span class="event-author-name">${escapeHtml(ev.payload?.display_name || ev.payload?.seat_id || authorName)}</span>
+          </div>
+          <span class="event-meta-tag">#${ev.seq_id} &bull; ${formatTime(ev.created_at)}</span>
+        </div>
+        <div class="event-body">${formatMarkdown(ev.payload?.message || ev.payload?.role_brief || ev.payload?.reason || "")}</div>
       `;
     } else if (ev.event_type === "TOOL_CALL" || ev.event_type === "TOOL_RESULT") {
       card.classList.add("is-tool");
@@ -980,7 +1065,11 @@
         const li = document.createElement("li");
         li.className = "file-item";
         li.textContent = `📄 ${f.path}`;
-        li.addEventListener("click", () => loadSharedFileContent(f.path));
+        li.addEventListener("click", () => {
+          el.sharedTreeList.querySelectorAll(".file-item").forEach((item) => item.classList.remove("active"));
+          li.classList.add("active");
+          loadSharedFileContent(f.path);
+        });
         el.sharedTreeList.appendChild(li);
       });
     } catch (e) {
@@ -990,6 +1079,11 @@
 
   async function loadSharedFileContent(filePath) {
     try {
+      if (el.sharedTreeList) {
+        el.sharedTreeList.querySelectorAll(".file-item").forEach((item) => {
+          item.classList.toggle("active", item.textContent.includes(filePath));
+        });
+      }
       const res = await fetch(`/api/sessions/${state.currentSessionId}/shared/file?path=${encodeURIComponent(filePath)}`);
       const text = await res.text();
       el.previewFilepath.textContent = `/shared/${filePath}`;
@@ -1129,6 +1223,9 @@
       const commits = await api(`/api/sessions/${state.currentSessionId}/git/log`);
       state.gitCommits = commits;
       renderGitCommitsList();
+      if (commits.length > 0 && !state.selectedCommitSha) {
+        selectGitCommit(commits[0].sha, commits[0]);
+      }
     } catch (e) {
       console.error("Failed to load git log:", e);
     }
@@ -1626,7 +1723,7 @@
         document.querySelector('.stage-tab[data-tab="files"]')?.classList.add("active");
         document.getElementById("tab-stage-view").classList.remove("active");
         document.getElementById("tab-files-view").classList.add("active");
-        fetchSharedFile(path);
+        loadSharedFileContent(path);
       });
     });
 
@@ -1660,9 +1757,20 @@
     }
   }
 
+  let coordinatorWsReconnectDelay = 2000;
+
   function initCoordinatorWebSocket() {
     if (state.coordinatorWs) {
+      state.coordinatorWs.onopen = null;
+      state.coordinatorWs.onclose = null;
+      state.coordinatorWs.onerror = null;
+      state.coordinatorWs.onmessage = null;
       try { state.coordinatorWs.close(); } catch (_) {}
+      state.coordinatorWs = null;
+    }
+    if (state.coordinatorWsReconnectTimer) {
+      clearTimeout(state.coordinatorWsReconnectTimer);
+      state.coordinatorWsReconnectTimer = null;
     }
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${proto}//${window.location.host}/ws/coordinator`;
@@ -1670,6 +1778,10 @@
     try {
       const ws = new WebSocket(wsUrl);
       state.coordinatorWs = ws;
+
+      ws.onopen = () => {
+        coordinatorWsReconnectDelay = 2000;
+      };
 
       ws.onmessage = (event) => {
         try {
@@ -1681,7 +1793,8 @@
       };
 
       ws.onclose = () => {
-        state.coordinatorWsReconnectTimer = setTimeout(initCoordinatorWebSocket, 4000);
+        state.coordinatorWsReconnectTimer = setTimeout(initCoordinatorWebSocket, coordinatorWsReconnectDelay);
+        coordinatorWsReconnectDelay = Math.min(coordinatorWsReconnectDelay * 1.5, 10000);
       };
       ws.onerror = () => {
         try { ws.close(); } catch (_) {}
@@ -1701,20 +1814,32 @@
         break;
       case "MUTATION_BADGE":
         renderMutationBadge(msg);
+        loadSessions();
         break;
       case "ASSISTANCE_PETITION":
         renderAssistancePetition(msg);
         break;
       case "HANDOFF_CARD":
         renderHandoffCard(msg.handoff || msg);
+        loadSessions();
         break;
       case "CLOSING_WINDOW":
+      case "AWAITING_REVIEW":
+        const sMatch = state.sessions.find((s) => s.id === msg.session_id);
+        if (sMatch) sMatch.status = msg.status || msg.type;
         if (state.currentSession && state.currentSession.id === msg.session_id) {
-          state.currentSession.status = msg.status || "CLOSING_WINDOW";
-          state.currentSession.closing_initiator_seat_id = msg.initiator_seat_id;
+          state.currentSession.status = msg.status || msg.type;
+          state.currentSession.closing_initiator_seat_id = msg.closing_initiator_seat_id || msg.initiator_seat_id;
+          if (msg.agreed_count !== undefined) {
+            state.currentSession.agreed_count = msg.agreed_count;
+          }
+          if (msg.total_active !== undefined) {
+            state.currentSession.total_active = msg.total_active;
+          }
           updateHeaderTelemetry();
           updateClosingBanner();
         }
+        renderCouncilSwitcher();
         break;
       default:
         break;

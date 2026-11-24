@@ -177,6 +177,12 @@ class PapersClient:
             "dest_filename": dest_filename
         })
 
+    async def async_get_metadata(self, paper_id: str) -> Dict[str, Any]:
+        """Asynchronously get structured metadata for a specific paper."""
+        return await self._bridge.async_send_request("papers", "get_metadata", {
+            "paper_id": paper_id
+        })
+
 
 class BrowserClient:
     """Client for hybrid Playwright browser automation (accessibility tree & screenshots)."""
@@ -246,6 +252,19 @@ class BrowserClient:
         return await self._bridge.async_send_request("browser", "screenshot", {
             "path": path,
             "full_page": full_page
+        })
+
+    async def async_click(self, selector: str) -> Dict[str, Any]:
+        """Asynchronously click an element by CSS selector."""
+        return await self._bridge.async_send_request("browser", "click", {
+            "selector": selector
+        })
+
+    async def async_type(self, selector: str, text: str) -> Dict[str, Any]:
+        """Asynchronously type text into an input element."""
+        return await self._bridge.async_send_request("browser", "type", {
+            "selector": selector,
+            "text": text
         })
 
 
@@ -343,6 +362,77 @@ class MarketClient:
             "order_id": order_id
         })
 
+    async def async_get_ohlcv(self, symbol: str, timeframe: str = "1h", limit: int = 100) -> List[Dict[str, Any]]:
+        """Asynchronously get OHLCV candlestick bars."""
+        res = await self._bridge.async_send_request("market", "get_ohlcv", {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "limit": limit
+        })
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "candles" in res:
+            return res["candles"]
+        return [res] if res else []
+
+    async def async_get_orderbook(self, symbol: str, depth: int = 20) -> Dict[str, Any]:
+        """Asynchronously get live orderbook snapshot for symbol."""
+        return await self._bridge.async_send_request("market", "get_orderbook", {
+            "symbol": symbol,
+            "depth": depth
+        })
+
+    async def async_get_macro_calendar(self) -> List[Dict[str, Any]]:
+        """Asynchronously get upcoming macroeconomic events."""
+        res = await self._bridge.async_send_request("market", "get_macro_calendar", {})
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "events" in res:
+            return res["events"]
+        return [res] if res else []
+
+    async def async_get_tickers(self) -> List[Dict[str, Any]]:
+        """Asynchronously get list of active tickers."""
+        res = await self._bridge.async_send_request("market", "get_tickers", {})
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "tickers" in res:
+            return res["tickers"]
+        return [res] if res else []
+
+    async def async_place_order(
+        self,
+        symbol: str,
+        side: str,
+        quantity: float,
+        price: Optional[float] = None,
+        order_type: str = "market",
+        mode: str = "paper"
+    ) -> Dict[str, Any]:
+        """Asynchronously place a trading order."""
+        return await self._bridge.async_send_request("market", "place_order", {
+            "symbol": symbol,
+            "side": side.lower(),
+            "quantity": float(quantity),
+            "price": float(price) if price is not None else None,
+            "order_type": order_type.lower(),
+            "mode": mode.lower()
+        })
+
+    async def async_get_positions(self) -> Dict[str, Any]:
+        """Asynchronously get current portfolio positions."""
+        return await self._bridge.async_send_request("market", "get_positions", {})
+
+    async def async_get_balance(self) -> Dict[str, Any]:
+        """Asynchronously get current account balance and total equity."""
+        return await self._bridge.async_send_request("market", "get_balance", {})
+
+    async def async_cancel_order(self, order_id: str) -> Dict[str, Any]:
+        """Asynchronously cancel an open order."""
+        return await self._bridge.async_send_request("market", "cancel_order", {
+            "order_id": order_id
+        })
+
 
 class MCPClient:
     """Client for calling dynamic MCP server tools via the host gateway."""
@@ -392,6 +482,26 @@ class MCPClient:
             "tool_name": tool_name,
             "arguments": arguments or {}
         })
+
+    async def async_list_tools(self, server: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Asynchronously list available tools on a server or all servers."""
+        res = await self._bridge.async_send_request("mcp", "list_tools", {
+            "server": server
+        })
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "tools" in res:
+            return res["tools"]
+        return [res] if res else []
+
+    async def async_list_servers(self) -> List[str]:
+        """Asynchronously list configured MCP servers."""
+        res = await self._bridge.async_send_request("mcp", "list_servers", {})
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and "servers" in res:
+            return res["servers"]
+        return [res] if res else []
 
 
 class PreviewClient:
@@ -448,16 +558,19 @@ class CouncilBridge:
         socket_path: Optional[str] = None,
         seat_id: Optional[str] = None,
         session_id: Optional[str] = None,
-        timeout: float = 60.0
+        timeout: float = 60.0,
+        retries: int = 1
     ):
         self._socket_path = (
             socket_path
             or os.environ.get("COUNCIL_SOCK")
             or "/run/council.sock"
         )
-        self.seat_id = seat_id or os.environ.get("SEAT_ID", "default_seat")
+        raw_seat = seat_id or os.environ.get("SEAT_ID", "default_seat")
+        self.seat_id = raw_seat.lstrip("@")
         self.session_id = session_id or os.environ.get("SESSION_ID", "default_session")
         self.default_timeout = timeout
+        self.retries = max(0, retries)
 
         # Sub-clients
         self.search = SearchClient(self)
@@ -477,10 +590,15 @@ class CouncilBridge:
         # Check relative or workspace socket paths (useful in unit testing outside sandbox)
         candidate_paths = [
             f"workspaces/{self.session_id}/run/seat_{self.seat_id}.sock",
+            f"workspaces/{self.session_id}/run/seat_seat_{self.seat_id}.sock",
             f"workspaces/{self.session_id}/run/council.sock",
+            f"run/seat_{self.seat_id}.sock",
+            f"./run/seat_{self.seat_id}.sock",
+            f"./run/seat_seat_{self.seat_id}.sock",
+            f"./run/council.sock",
             f"/tmp/seat_{self.seat_id}.sock",
             f"/tmp/council_{self.session_id}.sock",
-            "./run/council.sock"
+            f"/run/seat_{self.seat_id}.sock",
         ]
         for candidate in candidate_paths:
             if os.path.exists(candidate):
@@ -512,47 +630,59 @@ class CouncilBridge:
         }
         raw_msg = (json.dumps(payload) + "\n").encode("utf-8")
 
-        client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        client_sock.settimeout(timeout)
+        max_attempts = self.retries + 1
+        for attempt in range(max_attempts):
+            client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client_sock.settimeout(timeout)
 
-        try:
-            client_sock.connect(sock_path)
-            client_sock.sendall(raw_msg)
-
-            # Read newline-delimited response
-            buffer = bytearray()
-            while True:
-                chunk = client_sock.recv(4096)
-                if not chunk:
-                    break
-                buffer.extend(chunk)
-                if b"\n" in chunk:
-                    break
-
-            if not buffer:
-                raise BridgeError(f"Empty response from IPC server on {sock_path}")
-
-            line = buffer.decode("utf-8").strip().split("\n")[0]
-            resp = json.loads(line)
-
-            if resp.get("status") == "error":
-                decision = resp.get("firewall_decision")
-                err_msg = resp.get("error", "Unknown IPC error")
-                raise BridgeError(f"IPC request failed: {err_msg}", firewall_decision=decision, response_data=resp)
-
-            return resp.get("result")
-
-        except FileNotFoundError:
-            raise BridgeError(f"Council socket not found at {sock_path}. Is IPC Broker running?")
-        except ConnectionRefusedError:
-            raise BridgeError(f"Connection refused at {sock_path}. Is IPC Broker running?")
-        except socket.timeout:
-            raise BridgeError(f"IPC request timed out after {timeout} seconds on {sock_path}")
-        finally:
             try:
-                client_sock.close()
-            except Exception:
-                pass
+                client_sock.connect(sock_path)
+                client_sock.sendall(raw_msg)
+
+                # Read newline-delimited response
+                buffer = bytearray()
+                while True:
+                    chunk = client_sock.recv(4096)
+                    if not chunk:
+                        break
+                    buffer.extend(chunk)
+                    if b"\n" in chunk:
+                        break
+
+                if not buffer:
+                    raise BridgeError(f"Empty response from IPC server on {sock_path}")
+
+                line = buffer.decode("utf-8").strip().split("\n")[0]
+                try:
+                    resp = json.loads(line)
+                except Exception as e:
+                    raise BridgeError(f"Invalid JSON response from IPC server on {sock_path}: {e}")
+
+                if resp.get("status") == "error":
+                    decision = resp.get("firewall_decision")
+                    err_msg = resp.get("error", "Unknown IPC error")
+                    raise BridgeError(f"IPC request failed: {err_msg}", firewall_decision=decision, response_data=resp)
+
+                return resp.get("result")
+
+            except FileNotFoundError as e:
+                if attempt < max_attempts - 1:
+                    time.sleep(0.05 * (attempt + 1))
+                    sock_path = self._resolve_socket_path()
+                    continue
+                raise BridgeError(f"Council socket not found at {sock_path}. Is IPC Broker running?")
+            except ConnectionRefusedError as e:
+                if attempt < max_attempts - 1:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                raise BridgeError(f"Connection refused at {sock_path}. Is IPC Broker running?")
+            except socket.timeout:
+                raise BridgeError(f"IPC request timed out after {timeout} seconds on {sock_path}")
+            finally:
+                try:
+                    client_sock.close()
+                except Exception:
+                    pass
 
     async def async_send_request(
         self,
@@ -578,34 +708,51 @@ class CouncilBridge:
         }
         raw_msg = (json.dumps(payload) + "\n").encode("utf-8")
 
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_unix_connection(sock_path),
-                timeout=timeout
-            )
-            writer.write(raw_msg)
-            await writer.drain()
+        max_attempts = self.retries + 1
+        for attempt in range(max_attempts):
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_unix_connection(sock_path, limit=16 * 1024 * 1024),
+                    timeout=timeout
+                )
+                writer.write(raw_msg)
+                await writer.drain()
 
-            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-            writer.close()
-            await writer.wait_closed()
+                line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
 
-            if not line:
-                raise BridgeError(f"Empty response from IPC server on {sock_path}")
+                if not line:
+                    raise BridgeError(f"Empty response from IPC server on {sock_path}")
 
-            resp = json.loads(line.decode("utf-8").strip())
+                try:
+                    resp = json.loads(line.decode("utf-8").strip())
+                except Exception as e:
+                    raise BridgeError(f"Invalid JSON response from IPC server on {sock_path}: {e}")
 
-            if resp.get("status") == "error":
-                decision = resp.get("firewall_decision")
-                err_msg = resp.get("error", "Unknown IPC error")
-                raise BridgeError(f"IPC request failed: {err_msg}", firewall_decision=decision, response_data=resp)
+                if resp.get("status") == "error":
+                    decision = resp.get("firewall_decision")
+                    err_msg = resp.get("error", "Unknown IPC error")
+                    raise BridgeError(f"IPC request failed: {err_msg}", firewall_decision=decision, response_data=resp)
 
-            return resp.get("result")
+                return resp.get("result")
 
-        except (FileNotFoundError, ConnectionRefusedError) as e:
-            raise BridgeError(f"Council socket error at {sock_path}: {e}")
-        except asyncio.TimeoutError:
-            raise BridgeError(f"Async IPC request timed out after {timeout}s on {sock_path}")
+            except FileNotFoundError as e:
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+                    sock_path = self._resolve_socket_path()
+                    continue
+                raise BridgeError(f"Council socket not found at {sock_path}. Is IPC Broker running?")
+            except ConnectionRefusedError as e:
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+                    continue
+                raise BridgeError(f"Connection refused at {sock_path}. Is IPC Broker running?")
+            except asyncio.TimeoutError:
+                raise BridgeError(f"Async IPC request timed out after {timeout}s on {sock_path}")
 
 
 # Global default bridge singleton

@@ -361,7 +361,7 @@ TOOL_EXAMPLES: Dict[str, List[Dict[str, Any]]] = {
 
 
 def _raw_tool_definitions() -> List[Dict[str, Any]]:
-    """Return the raw definitions of the 11 Tier 1 Core Kernel primitives."""
+    """Return the raw definitions of the Tier 1 Core Kernel primitives."""
     return [
         {
             "name": "think",
@@ -857,7 +857,7 @@ def execute_write_file(
     existing_sha = compute_file_sha256(target_file) if target_file.exists() else ""
 
     # Conflict check
-    if base_sha256 and existing_sha and base_sha256 != existing_sha:
+    if base_sha256 and base_sha256 != existing_sha:
         # Generate diff between on-disk content and attempted content
         current_content = target_file.read_text(encoding="utf-8", errors="replace") if target_file.is_file() else ""
         diff = "\n".join(difflib.unified_diff(
@@ -1112,11 +1112,19 @@ def execute_run_command(
     except SecurityError as e:
         return make_error_payload("ACCESS_DENIED", str(e))
 
+    python_path = os.environ.get("PYTHONPATH", "")
+    bridge_sdk_path = str((Path(__file__).parent.parent / "bridge_sdk").resolve())
+    extra_paths = [bridge_sdk_path, str(workspace_dir), str(Path(workspace_dir) / "shared" / "tools")]
+    combined_python_path = ":".join([p for p in extra_paths if p] + ([python_path] if python_path else []))
+
     clean_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(resolve_scope_path(workspace_dir, seat_id, "private", ".")),
         "SEAT_ID": seat_id,
         "TERM": "dumb",
+        "PYTHONPATH": combined_python_path,
+        "COUNCIL_SOCK": os.environ.get("COUNCIL_SOCK", ""),
+        "PYTHONUNBUFFERED": "1",
     }
 
     try:

@@ -121,6 +121,14 @@ class ExecutionResult:
             "command",
         ]
 
+    def items(self) -> List[Tuple[str, Any]]:
+        """Dictionary items method."""
+        return [(k, self[k]) for k in self.keys()]
+
+    def values(self) -> List[Any]:
+        """Dictionary values method."""
+        return [self[k] for k in self.keys()]
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert result to dictionary."""
         return {
@@ -137,6 +145,43 @@ class ExecutionResult:
             "is_sandboxed": self.is_sandboxed,
             "command": self.command,
         }
+
+
+# ==============================================================================
+# Thread-Safe & Asyncio Concurrency Limiter
+# ==============================================================================
+
+class HybridSemaphore:
+    """Thread-safe and event-loop-safe concurrency semaphore.
+    
+    Prevents cross-thread deadlocks when run() or execute() is called
+    concurrently from different threads or event loops.
+    """
+    def __init__(self, value: int = 2):
+        self._thread_sem = threading.Semaphore(value)
+        self._initial_value = value
+
+    async def acquire(self) -> bool:
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, self._thread_sem.acquire)
+        return True
+
+    def release(self) -> None:
+        self._thread_sem.release()
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        self.release()
+
+    def locked(self) -> bool:
+        acquired = self._thread_sem.acquire(blocking=False)
+        if acquired:
+            self._thread_sem.release()
+            return False
+        return True
 
 
 # ==============================================================================
@@ -251,7 +296,7 @@ class SandboxRunner:
             bridge_sdk_dir=Path(bridge_sdk_dir) if bridge_sdk_dir else None,
             force_fallback=force_fallback,
         )
-        self._semaphore = asyncio.Semaphore(self.config.max_concurrent_exec)
+        self._semaphore = HybridSemaphore(self.config.max_concurrent_exec)
         self._cmd_seq = 0
         self._seq_lock = threading.Lock()
 
@@ -410,8 +455,12 @@ class SandboxRunner:
         # 8. Environment clearing and sterile sandbox injection
         bwrap_args.append("--clearenv")
 
+        path_str = "/opt/council_venv/bin:/usr/bin:/bin"
+        if Path("/home/linuxbrew/.linuxbrew/bin").exists():
+            path_str += ":/home/linuxbrew/.linuxbrew/bin"
+
         sterile_env = {
-            "PATH": "/opt/council_venv/bin:/usr/bin:/bin",
+            "PATH": path_str,
             "PYTHONPATH": "/opt/bridge_sdk:/workspace/.bridge_stubs:/workspace/shared/tools",
             "HOME": "/workspace/private",
             "COUNCIL_SOCK": "/run/council.sock",
@@ -445,7 +494,7 @@ class SandboxRunner:
             prefix.extend([
                 "timeout",
                 f"--kill-after={self.config.kill_after_sec}s",
-                f"{int(timeout_sec)}s",
+                f"{timeout_sec}s",
             ])
 
         return prefix + bwrap_args
@@ -562,6 +611,7 @@ class SandboxRunner:
                 if proc:
                     try:
                         proc.kill()
+                        await proc.wait()
                     except ProcessLookupError:
                         pass
                 stdout_bytes, stderr_bytes = b"", b"Command execution timed out."
@@ -615,6 +665,8 @@ class SandboxRunner:
         sdk_path = self.config.bridge_sdk_dir
 
         bin_path = f"{venv_path}/bin:/usr/bin:/bin" if venv_path else "/usr/bin:/bin"
+        if Path("/home/linuxbrew/.linuxbrew/bin").exists():
+            bin_path += ":/home/linuxbrew/.linuxbrew/bin"
         python_path = f"{sdk_path}:{bridge_stubs_dir}:{shared_dir / 'tools'}"
 
         sterile_env = {
@@ -632,8 +684,9 @@ class SandboxRunner:
         # Build fallback execution command
         exec_args = []
         if shutil.which("timeout"):
-            exec_args.extend(["timeout", f"--kill-after={self.config.kill_after_sec}s", f"{int(timeout_sec)}s"])
-        exec_args.extend(["/bin/bash", "-c", cmd])
+            exec_args.extend(["timeout", f"--kill-after={self.config.kill_after_sec}s", f"{timeout_sec}s"])
+        bash_bin = shutil.which("bash") or "/bin/sh"
+        exec_args.extend([bash_bin, "-c", cmd])
 
         timed_out = False
         try:
@@ -657,6 +710,7 @@ class SandboxRunner:
                 if proc:
                     try:
                         proc.kill()
+                        await proc.wait()
                     except ProcessLookupError:
                         pass
                 stdout_bytes, stderr_bytes = b"", b"Command execution timed out."
@@ -734,8 +788,9 @@ class SandboxRunner:
             except Exception as e:
                 logger.error(f"Failed to write output spillover log to {log_file}: {e}")
 
-            head_count = self.config.truncation_head_lines
-            tail_count = self.config.truncation_tail_lines
+            head_count = min(self.config.truncation_head_lines, total_lines)
+            remaining = max(0, total_lines - head_count)
+            tail_count = min(self.config.truncation_tail_lines, remaining)
 
             head_lines = lines[:head_count]
             tail_lines = lines[-tail_count:] if tail_count > 0 else []

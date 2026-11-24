@@ -319,3 +319,253 @@ def test_coordinator_websocket_endpoint():
         websocket.send_json({"action": "ping"})
         pong = websocket.receive_json()
         assert pong["type"] == "pong"
+
+
+@pytest.mark.anyio
+async def test_stage_security_path_traversal_and_mimes(temp_workspace, monkeypatch):
+    """Verify live stage security, directory traversal defense, 404s, and MIME types."""
+    test_workspaces = temp_workspace / "workspaces"
+    test_workspaces.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_workspaces)
+
+    sid = "sess_stage_security_test"
+    init_workspace_dirs(sid)
+    init_session_db(sid)
+    web_dir = get_session_dir(sid) / "shared" / "web"
+    web_dir.mkdir(parents=True, exist_ok=True)
+
+    (web_dir / "app.js").write_text("console.log('test');")
+    (web_dir / "style.css").write_text("body { color: red; }")
+    (web_dir / "data.json").write_text('{"status": "ok"}')
+    (web_dir / "icon.svg").write_text('<svg></svg>')
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # 1. MIME types verification
+        r_js = await client.get(f"/stage/{sid}/app.js")
+        assert r_js.status_code == 200
+        assert "application/javascript" in r_js.headers["content-type"]
+
+        r_css = await client.get(f"/stage/{sid}/style.css")
+        assert r_css.status_code == 200
+        assert "text/css" in r_css.headers["content-type"]
+
+        r_json = await client.get(f"/stage/{sid}/data.json")
+        assert r_json.status_code == 200
+        assert "application/json" in r_json.headers["content-type"]
+
+        r_svg = await client.get(f"/stage/{sid}/icon.svg")
+        assert r_svg.status_code == 200
+        assert "image/svg+xml" in r_svg.headers["content-type"]
+
+        # 2. Missing non-index asset -> 404
+        r_404 = await client.get(f"/stage/{sid}/nonexistent.js")
+        assert r_404.status_code == 404
+
+        # 3. Path traversal protection -> 403 or 400
+        r_trav = await client.get(f"/stage/{sid}/../../outside.txt")
+        assert r_trav.status_code in (400, 403, 404)
+
+        # 4. Invalid session ID with directory traversal
+        r_bad_sid = await client.get("/stage/..%2F..%2Fetc/index.html")
+        assert r_bad_sid.status_code in (400, 403, 404)
+
+
+@pytest.mark.anyio
+async def test_shared_and_private_files_traversal_protection(temp_workspace, monkeypatch):
+    """Verify /shared/ and /private/ file endpoints enforce traversal barriers."""
+    test_workspaces = temp_workspace / "workspaces"
+    test_workspaces.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_workspaces)
+
+    sid = "sess_files_guard_test"
+    init_workspace_dirs(sid)
+    init_session_db(sid)
+    sdir = get_session_dir(sid)
+
+    # Populate shared file
+    shared_doc = sdir / "shared" / "doc.txt"
+    shared_doc.write_text("Shared confidential council notes")
+
+    # Populate seat private file
+    priv_file = sdir / "private" / "seat_1" / "scratch.md"
+    priv_file.parent.mkdir(parents=True, exist_ok=True)
+    priv_file.write_text("Seat 1 private thoughts")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # Valid shared file read
+        r_shared = await client.get(f"/api/sessions/{sid}/shared/file?path=doc.txt")
+        assert r_shared.status_code == 200
+        assert "Shared confidential" in r_shared.text
+
+        # Traversal on shared file -> 403
+        r_shared_trav = await client.get(f"/api/sessions/{sid}/shared/file?path=../../outside.txt")
+        assert r_shared_trav.status_code == 403
+
+        # Valid private file read
+        r_priv = await client.get(f"/api/sessions/{sid}/seats/seat_1/files/scratch.md")
+        assert r_priv.status_code == 200
+        assert "Seat 1 private" in r_priv.text
+
+        # Traversal on private file -> 403 or 404
+        r_priv_trav = await client.get(f"/api/sessions/{sid}/seats/seat_1/files/..%2F..%2Fsecret.txt")
+        assert r_priv_trav.status_code in (400, 403, 404)
+
+        # Private files listing
+        r_priv_list = await client.get(f"/api/sessions/{sid}/seats/seat_1/files")
+        assert r_priv_list.status_code == 200
+        files = r_priv_list.json()["files"]
+        assert any(f["path"] == "scratch.md" for f in files)
+
+
+@pytest.mark.anyio
+async def test_time_travel_fork_and_git_endpoints(temp_workspace, monkeypatch):
+    """Test POST /api/sessions/{sid}/fork and GET /git/diff and /git/log."""
+    test_workspaces = temp_workspace / "workspaces"
+    test_workspaces.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_workspaces)
+
+    sid = "sess_fork_git_test"
+    init_workspace_dirs(sid)
+    init_session_db(sid)
+    db_path = get_db_path(sid)
+
+    storage = Storage(str(db_path), session_id=sid)
+    storage.create_session(id=sid, title="Fork Master", objective="Time-travel testing")
+    storage.upsert_seat(SeatRecord("seat_1", sid, "Architect", "anthropic", "claude-3", "Lead"))
+    ev1 = storage.log_event(session_id=sid, wave_id=1, seat_id="seat_1", event_type="BOARD_POST", visibility="PUBLIC", payload={"content": "Step 1"})
+    ev2 = storage.log_event(session_id=sid, wave_id=2, seat_id="seat_1", event_type="BOARD_POST", visibility="PUBLIC", payload={"content": "Step 2"})
+    seq1 = ev1.seq_id
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Test Git diff & log
+        r_log = await client.get(f"/api/sessions/{sid}/git/log")
+        assert r_log.status_code == 200
+        assert isinstance(r_log.json(), list)
+
+        r_diff = await client.get(f"/api/sessions/{sid}/git/diff")
+        assert r_diff.status_code == 200
+        assert "diff" in r_diff.json()
+
+        # 2. Time-travel fork at seq1
+        fork_payload = {
+            "target_seq_id": seq1,
+            "title": "Forked at Seq 1",
+        }
+        r_fork = await client.post(f"/api/sessions/{sid}/fork", json=fork_payload)
+        assert r_fork.status_code == 200
+        fork_data = r_fork.json()
+        assert fork_data["status"] == "ok"
+        fork_sid = fork_data["forked_session_id"]
+
+        # Verify forked session details
+        r_fork_sess = await client.get(f"/api/sessions/{fork_sid}")
+        assert r_fork_sess.status_code == 200
+        f_details = r_fork_sess.json()
+        assert f_details["parent_session_id"] == sid
+        assert f_details["forked_from_seq_id"] == seq1
+        assert f_details["status"] == "PAUSED"
+
+
+def test_session_and_global_websockets(temp_workspace, monkeypatch):
+    """Test /ws (global) and /ws/{sid} /ws/sessions/{sid} (session-level) WebSockets."""
+    test_workspaces = temp_workspace / "workspaces"
+    test_workspaces.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_workspaces)
+
+    from fastapi.testclient import TestClient
+    client = TestClient(app)
+
+    # 1. Global WebSocket
+    with client.websocket_connect("/ws") as ws_global:
+        init_g = ws_global.receive_json()
+        assert init_g["type"] == "CONNECTED_GLOBAL"
+        ws_global.send_text("ping")
+        pong_g = ws_global.receive_json()
+        assert pong_g["type"] == "pong"
+
+    # 2. Session WebSocket
+    sid = "sess_ws_test"
+    init_workspace_dirs(sid)
+    init_session_db(sid)
+    db_path = get_db_path(sid)
+    storage = Storage(str(db_path), session_id=sid)
+    storage.create_session(id=sid, title="WS Test", objective="Test WS actions")
+    storage.upsert_seat(SeatRecord("seat_1", sid, "Tester", "anthropic", "claude-3", "Tester"))
+
+    with client.websocket_connect(f"/ws/sessions/{sid}") as ws_sess:
+        init_s = ws_sess.receive_json()
+        assert init_s["type"] == "CONNECTED"
+        assert init_s["session_id"] == sid
+
+        # Ping
+        ws_sess.send_json({"action": "ping"})
+        pong_s = ws_sess.receive_json()
+        assert pong_s["type"] == "pong"
+
+        # Observer broadcast via WS
+        ws_sess.send_json({"action": "observer_post", "content": "Broadcast via WS test"})
+        msg_broadcast = ws_sess.receive_json()
+        assert msg_broadcast["type"] == "EVENT"
+        assert msg_broadcast["event"]["event_type"] == "OBSERVER_POST"
+
+
+@pytest.mark.anyio
+async def test_session_consensus_telemetry_and_mind(temp_workspace, monkeypatch):
+    """Test closing consensus counters, telemetry stats, and mind endpoint."""
+    test_workspaces = temp_workspace / "workspaces"
+    test_workspaces.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_workspaces)
+
+    sid = "sess_consensus_mind_test"
+    init_workspace_dirs(sid)
+    init_session_db(sid)
+    db_path = get_db_path(sid)
+
+    storage = Storage(str(db_path), session_id=sid)
+    storage.create_session(id=sid, title="Consensus Test", objective="Closing ticket audit")
+    storage.upsert_seat(SeatRecord("seat_1", sid, "Seat 1", "anthropic", "claude-3", "Role 1"))
+    storage.upsert_seat(SeatRecord("seat_2", sid, "Seat 2", "openai", "gpt-4o", "Role 2"))
+
+    # Log thought and DM
+    storage.log_event(session_id=sid, wave_id=1, seat_id="seat_1", event_type="THOUGHT", visibility="PRIVATE", payload={"thought": "Autonomous reasoning test"})
+    storage.log_event(session_id=sid, wave_id=1, seat_id=None, event_type="USER_DM", visibility="USER_DM", target_seats=["seat_1"], payload={"content": "Direct observer guidance"})
+
+    # Set status to AWAITING_REVIEW
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("UPDATE sessions SET status = 'AWAITING_REVIEW', closing_initiator_seat_id = 'seat_1' WHERE id = ?", (sid,))
+        conn.commit()
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Check get_session returns unanimous consensus info
+        res_sess = await client.get(f"/api/sessions/{sid}")
+        assert res_sess.status_code == 200
+        s_data = res_sess.json()
+        assert s_data["status"] == "AWAITING_REVIEW"
+        assert s_data["agreed_count"] == 2
+        assert s_data["total_active"] == 2
+        assert s_data["closing_initiator_seat_id"] == "seat_1"
+
+        # 2. Check list_sessions
+        res_list = await client.get("/api/sessions")
+        assert res_list.status_code == 200
+        matching = [s for s in res_list.json() if s["id"] == sid]
+        assert len(matching) == 1
+        assert matching[0]["closing_initiator_seat_id"] == "seat_1"
+
+        # 3. Check mind endpoint
+        res_mind = await client.get(f"/api/sessions/{sid}/seats/seat_1/mind")
+        assert res_mind.status_code == 200
+        mind_data = res_mind.json()
+        assert len(mind_data["thoughts"]) == 1
+        assert "Autonomous reasoning test" in mind_data["thoughts"][0]["content"]
+        assert len(mind_data["dms"]) == 1
+        assert "Direct observer guidance" in mind_data["dms"][0]["content"]
+
+        # 4. Check stats endpoint
+        res_stats = await client.get(f"/api/sessions/{sid}/stats")
+        assert res_stats.status_code == 200
+        stats = res_stats.json()
+        assert "total_cost_usd" in stats
+        assert "budget_limit_usd" in stats
+        assert len(stats["seats"]) == 2
+

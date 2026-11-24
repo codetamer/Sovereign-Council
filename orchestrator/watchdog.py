@@ -134,7 +134,7 @@ class Watchdog:
         if budget_exceeded:
             action_taken = "BUDGET_PAUSED"
             msg = f"Budget limit reached (${current_cost:.4f} / ${budget_limit:.2f}). Session paused to protect wallet."
-            if status_str not in ("BUDGET_PAUSED", "COMPLETED"):
+            if status_str not in ("BUDGET_PAUSED", "COMPLETED", "TERMINATED", "AWAITING_REVIEW"):
                 logger.warning(f"Watchdog: {msg} for session {session_id}")
 
                 # Transition session status

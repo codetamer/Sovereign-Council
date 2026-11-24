@@ -127,9 +127,81 @@ if __name__ == "__main__":
     assert len(tools) == 1
     assert tools[0]["name"] == "add"
 
+    # Async list tools & servers
+    async_tools = await bridge.mcp.async_list_tools("math_service")
+    assert len(async_tools) == 1
+    servers = await bridge.mcp.async_list_servers()
+    assert "math_service" in servers
+
     # Call tool
     res = await asyncio.to_thread(bridge.mcp.call_tool, "math_service", "add", {"a": 25, "b": 17})
     assert float(res) == 42.0
 
+    # Async call tool
+    async_res = await bridge.mcp.async_call_tool("math_service", "add", {"a": 100, "b": 250})
+    assert float(async_res) == 350.0
+
+    # Concurrency test: multiple concurrent tool calls serialized cleanly over stdio transport
+    tasks = [bridge.mcp.async_call_tool("math_service", "add", {"a": i, "b": 10}) for i in range(10)]
+    results = await asyncio.gather(*tasks)
+    assert [float(r) for r in results] == [float(i + 10) for i in range(10)]
+
     await broker.close()
     await mcp_gateway.close_all()
+
+
+@pytest.mark.anyio
+async def test_mcp_idle_server_reaping(temp_workspace):
+    mock_server_script = temp_workspace / "mock_reap_server.py"
+    mock_server_script.write_text("""
+import sys, json
+
+def main():
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        req_id = req.get("id")
+        method = req.get("method")
+        if method == "initialize":
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}}
+        elif method == "notifications/initialized":
+            continue
+        elif method == "tools/list":
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": []}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "Method not found"}}
+        sys.stdout.write(json.dumps(resp) + "\\n")
+        sys.stdout.flush()
+
+if __name__ == "__main__":
+    main()
+""", encoding="utf-8")
+
+    gateway = MCPGateway()
+    gateway.register_server({
+        "name": "ephemeral_server",
+        "transport": "stdio",
+        "command": sys.executable,
+        "args": ["-u", str(mock_server_script)],
+        "idle_timeout": 0.05
+    })
+
+    # Trigger connection
+    await gateway.list_tools("ephemeral_server")
+    assert "ephemeral_server" in gateway._active_servers
+    active = gateway._active_servers["ephemeral_server"]
+    assert active.process is not None
+
+    # Wait for idle timeout
+    await asyncio.sleep(0.08)
+    await gateway.reap_idle_servers(max_idle_seconds=0.05)
+
+    assert "ephemeral_server" not in gateway._active_servers
+    assert active.process is None
+
+    await gateway.close_all()

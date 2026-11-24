@@ -255,3 +255,70 @@ async def test_unregister_cancels_pending_firewall_requests(temp_workspace):
 
     await broker.close()
 
+
+@pytest.mark.anyio
+async def test_firewall_reference_price_and_mode_validation(temp_workspace):
+    broker = IPCBroker("sess_ref_price", temp_workspace)
+    sock_path = await broker.start_seat_socket("seat_rf")
+    bridge = CouncilBridge(socket_path=sock_path, seat_id="seat_rf", session_id="sess_ref_price")
+
+    # 1. Market order for 1.0 BTC without explicit price trips $10,000 limit via reference price ($65,000)
+    with pytest.raises(BridgeError) as exc_info:
+        await asyncio.to_thread(
+            bridge.market.place_order, "BTC/USD", "buy", 1.0, mode="paper"
+        )
+    assert exc_info.value.firewall_decision == "BLOCKED"
+    assert "exceeds max position limit" in str(exc_info.value)
+
+    # 2. Invalid order mode blocked
+    with pytest.raises(BridgeError) as exc_info:
+        await asyncio.to_thread(
+            bridge.market.place_order, "BTC/USD", "buy", 0.01, mode="invalid_mode"
+        )
+    assert exc_info.value.firewall_decision == "BLOCKED"
+    assert "Invalid order mode" in str(exc_info.value)
+
+    # 3. Unknown market action blocked
+    with pytest.raises(BridgeError) as exc_info:
+        await bridge.async_send_request("market", "withdraw_all", {})
+    assert exc_info.value.firewall_decision == "BLOCKED"
+    assert "Unknown market action" in str(exc_info.value)
+
+    # 4. Unknown preview action blocked
+    with pytest.raises(BridgeError) as exc_info:
+        await bridge.async_send_request("preview", "restart", {})
+    assert exc_info.value.firewall_decision == "BLOCKED"
+    assert "Unknown preview action" in str(exc_info.value)
+
+    await broker.close()
+
+
+@pytest.mark.anyio
+async def test_cross_thread_observer_approval(temp_workspace):
+    import threading
+    import time as pytime
+
+    broker = IPCBroker("sess_cross_thread", temp_workspace)
+    sock_path = await broker.start_seat_socket("seat_ct")
+    bridge = CouncilBridge(socket_path=sock_path, seat_id="seat_ct", session_id="sess_cross_thread")
+
+    def background_observer_approver():
+        # Simulate an external thread (e.g. FastAPI / Web UI worker) approving after 50ms
+        for _ in range(100):
+            pending = broker.firewall.list_pending_actions()
+            if pending:
+                broker.firewall.approve_action(pending[0]["request_id"], note="Approved from background thread")
+                return
+            pytime.sleep(0.01)
+
+    th = threading.Thread(target=background_observer_approver, daemon=True)
+    th.start()
+
+    res = await asyncio.to_thread(
+        bridge.market.place_order, "BTC/USD", "buy", 0.01, mode="live"
+    )
+    assert res["status"] == "FILLED"
+    th.join(timeout=2.0)
+
+    await broker.close()
+
