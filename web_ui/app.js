@@ -82,6 +82,8 @@
     hotAddName: document.getElementById("hot-add-name"),
     hotAddProvider: document.getElementById("hot-add-provider"),
     hotAddModel: document.getElementById("hot-add-model"),
+    hotAddModelsList: document.getElementById("hot-add-models-list"),
+    providerReadinessBanner: document.getElementById("provider-readiness-banner"),
     hotAddBrief: document.getElementById("hot-add-brief"),
     btnConfirmHotAddSeat: document.getElementById("btn-confirm-hot-add-seat"),
     reopenCouncilModal: document.getElementById("reopen-council-modal"),
@@ -201,6 +203,7 @@
 
   async function init() {
     setupEventListeners();
+    await loadModelsCatalog();
     await loadArenas();
     await loadSessions();
     initCoordinatorWebSocket();
@@ -236,6 +239,59 @@
       renderCouncilSwitcher();
     } catch (e) {
       console.error("Failed to load sessions:", e);
+    }
+  }
+
+  async function loadModelsCatalog() {
+    try {
+      const catalog = await api("/api/models");
+      state.modelsCatalog = catalog.models || [];
+      state.configuredProviders = catalog.configured_providers || {};
+      const activeNames = Object.entries(state.configuredProviders)
+        .filter(([, ok]) => ok)
+        .map(([name]) => name);
+
+      if (el.providerReadinessBanner) {
+        if (activeNames.length > 0) {
+          el.providerReadinessBanner.textContent =
+            `Configured Providers: ${activeNames.join(", ")} (Coordinator: ${catalog.coordinator?.provider || "mock"} / ${catalog.coordinator?.model_id || ""})`;
+        } else {
+          el.providerReadinessBanner.textContent = "No external provider keys detected; mock fallback active.";
+        }
+      }
+
+      if (el.hotAddProvider) {
+        const preferredProvider = state.configuredProviders.ollama
+          ? "ollama"
+          : (activeNames[0] || "ollama");
+        el.hotAddProvider.value = preferredProvider;
+        syncHotAddModelOptions(preferredProvider, true);
+      }
+    } catch (e) {
+      console.warn("Could not load /api/models catalog:", e);
+    }
+  }
+
+  function syncHotAddModelOptions(provider, resetInput = false) {
+    const defaults = {
+      ollama: "glm-5.3",
+      anthropic: "claude-3-7-sonnet-latest",
+      openai: "gpt-4o",
+      deepseek: "deepseek-reasoner",
+      gemini: "gemini-2.0-flash",
+      openrouter: "openai/gpt-4o",
+    };
+    const matching = (state.modelsCatalog || []).filter((m) => m.provider === provider);
+    if (el.hotAddModelsList) {
+      el.hotAddModelsList.innerHTML = "";
+      matching.forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = m.model_id;
+        el.hotAddModelsList.appendChild(opt);
+      });
+    }
+    if (resetInput && el.hotAddModel) {
+      el.hotAddModel.value = (matching[0] && matching[0].model_id) || defaults[provider] || "";
     }
   }
 
@@ -2051,6 +2107,11 @@
     // Confirm Create Session & Fork
     el.btnConfirmCreateSession.addEventListener("click", createCustomSession);
     el.btnConfirmFork.addEventListener("click", executeTimeTravelFork);
+    if (el.hotAddProvider) {
+      el.hotAddProvider.addEventListener("change", (e) => {
+        syncHotAddModelOptions(e.target.value, true);
+      });
+    }
 
     // Council Switcher Dropdown
     if (el.btnCouncilSwitcher) {

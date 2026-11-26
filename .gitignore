@@ -8,3 +8,7 @@ workspaces/
 *.db-shm
 *.db-wal
 .DS_Store
+.env
+.env.local
+.env.*.local
+!.env.example

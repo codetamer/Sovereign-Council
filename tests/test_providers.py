@@ -62,3 +62,71 @@ def test_provider_factory():
 
     ollama = get_provider_adapter("ollama")
     assert ollama.__class__.__name__ == "OpenAICompatibleAdapter"
+
+
+@pytest.mark.anyio
+async def test_ollama_cloud_keys_rotation_failover_and_reasoning(monkeypatch, tmp_path):
+    """Verify OLLAMA_API_KEYS parsing, Ollama Cloud base URL, round-robin failover, and reasoning field."""
+    import httpx
+    from orchestrator.providers import (
+        get_ollama_api_keys,
+        get_ollama_base_url,
+        load_env_file,
+    )
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("OLLAMA_API_KEYS=key_one, key_two\nOLLAMA_BASE_URL=https://ollama.com/api\n")
+    monkeypatch.delenv("OLLAMA_API_KEYS", raising=False)
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+
+    assert load_env_file(env_file, override=True) is True
+    keys = get_ollama_api_keys()
+    assert keys == ["key_one", "key_two"]
+    assert get_ollama_base_url("ollama") == "https://ollama.com/v1"
+    assert get_ollama_base_url("local") == "http://localhost:11434/v1"
+
+    seen_auths = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auths.append(request.headers.get("authorization"))
+        # First key hits 429, second succeeds with Ollama Cloud 'reasoning' field
+        if len(seen_auths) == 1:
+            return httpx.Response(429, json={"error": "rate_limited"}, request=request)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Ollama Cloud verified.",
+                            "reasoning": "Chain-of-thought from Ollama Cloud.",
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 30},
+            },
+            request=request,
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as mock_client:
+        adapter = get_provider_adapter("ollama", client=mock_client)
+        assert adapter.base_url == "https://ollama.com/v1"
+        resp = await adapter.generate(
+            model_id="glm-5.3",
+            system_prompt="System",
+            messages=[{"role": "user", "content": "Ping"}],
+            tools=[],
+            config={},
+        )
+
+    assert len(seen_auths) == 2
+    assert seen_auths[0] != seen_auths[1]
+    assert set(seen_auths) == {"Bearer key_one", "Bearer key_two"}
+    assert resp.content == "Ollama Cloud verified."
+    assert resp.thought == "Chain-of-thought from Ollama Cloud."
+    assert resp.input_tokens == 120
+    assert resp.output_tokens == 30
+    assert resp.cost_usd == 0.0

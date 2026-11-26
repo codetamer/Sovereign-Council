@@ -403,12 +403,58 @@ def get_coordinator():
     """Retrieve or initialize ControlPlaneCoordinator singleton."""
     global control_coordinator
     from orchestrator.coordinator import ControlPlaneCoordinator
+    from orchestrator.providers import get_configured_providers, load_env_file
+
+    load_env_file()
     mgr = get_council_manager()
+
+    # Select live configured provider outside pytest unless explicitly overridden
+    in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    env_provider = os.environ.get("COORDINATOR_PROVIDER", "").strip().lower()
+    env_model = os.environ.get("COORDINATOR_MODEL", "").strip()
+    configured = get_configured_providers()
+
+    if in_pytest:
+        provider_name = "mock"
+        model_id = env_model or "claude-3-7-sonnet-latest"
+    elif env_provider and (env_provider == "mock" or configured.get(env_provider, False)):
+        provider_name = env_provider
+        if env_model:
+            model_id = env_model
+        elif provider_name == "ollama":
+            model_id = "glm-5.3"
+        elif provider_name == "openai":
+            model_id = "gpt-4o"
+        elif provider_name == "deepseek":
+            model_id = "deepseek-chat"
+        elif provider_name == "gemini":
+            model_id = "gemini-2.0-flash"
+        else:
+            model_id = "claude-3-7-sonnet-latest"
+    elif configured.get("ollama"):
+        provider_name = "ollama"
+        model_id = env_model or "glm-5.3"
+    elif configured.get("anthropic"):
+        provider_name = "anthropic"
+        model_id = env_model or "claude-3-7-sonnet-latest"
+    elif configured.get("openai"):
+        provider_name = "openai"
+        model_id = env_model or "gpt-4o"
+    elif configured.get("gemini"):
+        provider_name = "gemini"
+        model_id = env_model or "gemini-2.0-flash"
+    elif configured.get("deepseek"):
+        provider_name = "deepseek"
+        model_id = env_model or "deepseek-chat"
+    else:
+        provider_name = "mock"
+        model_id = env_model or "claude-3-7-sonnet-latest"
+
     if control_coordinator is None or getattr(control_coordinator, "manager", None) != mgr:
         control_coordinator = ControlPlaneCoordinator(
             manager=mgr,
-            provider_name="mock",
-            model_id="claude-3-7-sonnet-latest",
+            provider_name=provider_name,
+            model_id=model_id,
             arenas_dir=ARENAS_DIR,
         )
     return control_coordinator
@@ -634,6 +680,79 @@ async def list_sessions() -> List[Dict[str, Any]]:
     return sessions
 
 
+_OLLAMA_PERSONA_MODEL_MAP: Dict[str, str] = {
+    "anthropic": "kimi-k3.1-pro",
+    "openai": "glm-5.3",
+    "gemini": "gemma4:31b",
+    "deepseek": "deepseek-v4.1-flash",
+    "openrouter": "mistral-large-4",
+}
+_OLLAMA_ROTATION_MODELS: List[str] = [
+    "glm-5.3",
+    "deepseek-v4.1-flash",
+    "kimi-k3.1-pro",
+    "gemma4:31b",
+    "mistral-large-4",
+    "muse-spark-open",
+]
+
+
+def _default_seats_for_configured_providers() -> List[SeatConfig]:
+    """Return 3 epistemically diverse seats using currently configured providers."""
+    from orchestrator.providers import get_configured_providers
+
+    configured = get_configured_providers()
+    if configured.get("ollama") and not (
+        configured.get("anthropic") and configured.get("openai") and configured.get("deepseek")
+    ):
+        return [
+            SeatConfig(id="seat_1", display_name="Synthesizer", provider="ollama", model_id="glm-5.3", role_brief="Synthesis and Architecture"),
+            SeatConfig(id="seat_2", display_name="Implementer", provider="ollama", model_id="deepseek-v4.1-flash", role_brief="Code Builder and Tool Operator"),
+            SeatConfig(id="seat_3", display_name="Auditor", provider="ollama", model_id="kimi-k3.1-pro", role_brief="Adversarial Verification"),
+        ]
+    return [
+        SeatConfig(id="seat_1", display_name="Synthesizer", provider="anthropic", model_id="claude-3-7-sonnet-latest", role_brief="Synthesis and Architecture"),
+        SeatConfig(id="seat_2", display_name="Implementer", provider="openai", model_id="gpt-4o", role_brief="Code Builder and Tool Operator"),
+        SeatConfig(id="seat_3", display_name="Auditor", provider="deepseek", model_id="deepseek-reasoner", role_brief="Adversarial Verification"),
+    ]
+
+
+def _adapt_arena_seats_to_configured_providers(seats: List[SeatConfig]) -> List[SeatConfig]:
+    """Map unconfigured seat providers onto diverse Ollama Cloud models when Ollama is active."""
+    from orchestrator.providers import get_configured_providers
+
+    configured = get_configured_providers()
+    if not configured.get("ollama"):
+        return seats
+
+    used_models: Set[str] = set()
+    adapted: List[SeatConfig] = []
+    for idx, seat in enumerate(seats):
+        prov = (seat.provider or "").lower()
+        if configured.get(prov) or prov in ("mock", "test", "ollama", "ollama_cloud", "ollama-cloud", "local"):
+            adapted.append(seat)
+            continue
+
+        candidate = _OLLAMA_PERSONA_MODEL_MAP.get(prov)
+        if not candidate or candidate in used_models:
+            candidate = next(
+                (m for m in _OLLAMA_ROTATION_MODELS if m not in used_models),
+                _OLLAMA_ROTATION_MODELS[idx % len(_OLLAMA_ROTATION_MODELS)],
+            )
+        used_models.add(candidate)
+        adapted.append(
+            SeatConfig(
+                id=seat.id,
+                display_name=seat.display_name,
+                provider="ollama",
+                model_id=candidate,
+                role_brief=seat.role_brief,
+                config=seat.config,
+            )
+        )
+    return adapted
+
+
 @app.post("/api/sessions")
 async def create_session(req: CreateSessionRequest) -> Dict[str, Any]:
     """Create a new session, initializing workspace and seats."""
@@ -663,11 +782,7 @@ async def create_session(req: CreateSessionRequest) -> Dict[str, Any]:
 
     # Fallback default seats if still empty
     if not seats_to_insert:
-        seats_to_insert = [
-            SeatConfig(id="seat_1", display_name="Synthesizer", provider="anthropic", model_id="claude-3-7-sonnet-latest", role_brief="Synthesis and Architecture"),
-            SeatConfig(id="seat_2", display_name="Implementer", provider="openai", model_id="gpt-4o", role_brief="Code Builder and Tool Operator"),
-            SeatConfig(id="seat_3", display_name="Auditor", provider="deepseek", model_id="deepseek-reasoner", role_brief="Adversarial Verification"),
-        ]
+        seats_to_insert = _default_seats_for_configured_providers()
 
     # Write initial files into workspace
     sdir = get_session_dir(session_id)
@@ -804,7 +919,7 @@ async def pause_session(session_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=404, detail="Session not found")
 
     mgr = get_council_manager()
-    runtime = mgr.get_council(session_id)
+    runtime = await mgr.ensure_runtime(session_id)
     if runtime:
         await mgr.pause_council(session_id)
     else:
@@ -828,7 +943,7 @@ async def resume_session(session_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=404, detail="Session not found")
 
     mgr = get_council_manager()
-    runtime = mgr.get_council(session_id)
+    runtime = await mgr.ensure_runtime(session_id)
     if runtime:
         await mgr.resume_council(session_id)
     else:
@@ -852,7 +967,7 @@ async def step_session(session_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=404, detail="Session not found")
 
     mgr = get_council_manager()
-    runtime = mgr.get_council(session_id)
+    runtime = await mgr.ensure_runtime(session_id)
     if runtime:
         await mgr.step_council(session_id)
 
@@ -927,6 +1042,7 @@ async def hot_add_seat(session_id: str, req: HotAddSeatRequest) -> Dict[str, Any
     """Hot-add a seat dynamically to a running or active council."""
     mgr = get_council_manager()
     try:
+        await mgr.ensure_runtime(session_id)
         seat_info = await mgr.add_seat(
             session_id=session_id,
             display_name=req.display_name,
@@ -1065,11 +1181,30 @@ async def get_arena(arena_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Failed to parse arena config: {e}")
 
 
+@app.get("/api/models")
+async def list_models_endpoint() -> Dict[str, Any]:
+    """Return configured providers, available models (including Ollama Cloud), and coordinator target."""
+    from orchestrator.coordinator import list_available_models
+    from orchestrator.providers import get_configured_providers
+
+    coord = get_coordinator()
+    return {
+        "configured_providers": get_configured_providers(),
+        "coordinator": {
+            "provider": coord.provider_name,
+            "model_id": coord.model_id,
+        },
+        "models": list_available_models(),
+    }
+
+
 @app.post("/api/arenas/{arena_id}/launch")
-async def launch_arena(arena_id: str) -> Dict[str, Any]:
+async def launch_arena(arena_id: str, adapt: bool = Query(True)) -> Dict[str, Any]:
     """Launch a new session pre-configured with the arena."""
     arena = await get_arena(arena_id)
     seats = [SeatConfig(**s) for s in arena.get("seats", [])]
+    if adapt and not os.environ.get("PYTEST_CURRENT_TEST"):
+        seats = _adapt_arena_seats_to_configured_providers(seats)
     req = CreateSessionRequest(
         title=arena.get("title", f"Arena {arena_id}"),
         objective=arena.get("objective", ""),

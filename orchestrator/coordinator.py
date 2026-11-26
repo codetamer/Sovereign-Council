@@ -41,9 +41,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from orchestrator.git_ledger import GitLedger
 from orchestrator.providers import (
     LLMResponse,
+    OLLAMA_CLOUD_MODELS_FALLBACK,
     PRICING_TABLE_PER_MILLION,
     ProviderAdapter,
     ToolCall,
+    fetch_ollama_models,
+    get_configured_providers,
     get_provider_adapter,
 )
 
@@ -64,6 +67,7 @@ Your mission is to assist the Sovereign Observer (the human user) in designing, 
    - When designing or launching councils, specify WHAT the objective is and the acceptance criteria. NEVER prescribe sequential how-to steps (no "Step 1... Step 2..."), no inter-seat reporting hierarchies ("report to Seat 1"), and no forced consensus ("must agree").
 2. Epistemic Plurality:
    - Construct councils using complementary epistemic lenses (e.g., Architect, Adversary, Synthesizer, Formalist, Empirical Validator). Diverse perspectives yield robust, self-correcting results.
+   - Always call `list_models_and_arenas` before casting and select diverse model families from providers whose `configured` status is `true` (e.g., distinct Ollama Cloud model families such as `glm-5.3`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `gemma4:31b`, `mistral-large-4` when Ollama Cloud is active).
 3. Zero-Token Dormancy:
    - You operate only when invoked by the user or when a council reaches AWAITING_REVIEW. You do not poll or consume tokens in idle loops.
 4. Complete Transparency:
@@ -820,8 +824,28 @@ def list_available_arenas(arenas_dir: Union[str, Path] = "arenas") -> List[Dict[
 
 
 def list_available_models() -> List[Dict[str, Any]]:
-    """List supported model providers, pricing, and capabilities."""
+    """List supported model providers, pricing, capabilities, and active configuration status."""
+    configured = get_configured_providers()
     models: List[Dict[str, Any]] = []
+
+    # Discover Ollama Cloud / local models first when configured (or include fallback catalog)
+    ollama_entries = fetch_ollama_models() or OLLAMA_CLOUD_MODELS_FALLBACK
+    for entry in ollama_entries:
+        mid = entry.get("model_id", "")
+        if not mid:
+            continue
+        models.append({
+            "model_id": mid,
+            "provider": "ollama",
+            "configured": configured.get("ollama", False),
+            "capabilities": entry.get("capabilities", ["completion", "thinking", "tools"]),
+            "pricing_per_1m": {
+                "input_tokens": 0.0,
+                "cached_input_tokens": 0.0,
+                "output_tokens": 0.0,
+            },
+        })
+
     for model_id, rates in PRICING_TABLE_PER_MILLION.items():
         if "claude" in model_id:
             provider = "anthropic"
@@ -837,6 +861,7 @@ def list_available_models() -> List[Dict[str, Any]]:
         models.append({
             "model_id": model_id,
             "provider": provider,
+            "configured": configured.get(provider, False),
             "pricing_per_1m": {
                 "input_tokens": rates[0],
                 "cached_input_tokens": rates[1],
@@ -1057,7 +1082,9 @@ class ControlPlaneCoordinator:
 
     def list_models_and_arenas(self, category: str = "all") -> Dict[str, Any]:
         """Tool 1: Discover supported models and starter arena templates."""
-        result: Dict[str, Any] = {}
+        result: Dict[str, Any] = {
+            "configured_providers": get_configured_providers(),
+        }
         if category in ("all", "models"):
             result["models"] = list_available_models()
         if category in ("all", "arenas"):

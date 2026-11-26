@@ -375,6 +375,25 @@ class CouncilManager:
         """Retrieve an active council runtime by session_id."""
         return self.councils.get(session_id)
 
+    async def ensure_runtime(self, session_id: str) -> Optional[CouncilRuntime]:
+        """Retrieve a loaded CouncilRuntime or recover it from workspace on disk."""
+        existing = self.councils.get(session_id)
+        if existing is not None:
+            return existing
+
+        ws_dir = self.workspaces_dir / session_id
+        if not (ws_dir / "council.db").exists():
+            return None
+
+        async with self._lock:
+            existing = self.councils.get(session_id)
+            if existing is not None:
+                return existing
+            runtime = await self._recover_council_from_dir(session_id, ws_dir)
+            if runtime is not None:
+                self.councils[session_id] = runtime
+            return runtime
+
     async def list_councils(self) -> List[Dict[str, Any]]:
         """List all managed councils with telemetry and budgetary status."""
         results: List[Dict[str, Any]] = []

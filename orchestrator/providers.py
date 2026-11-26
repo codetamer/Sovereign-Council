@@ -24,6 +24,8 @@ import logging
 import mimetypes
 import os
 import random
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
@@ -31,6 +33,167 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 import httpx
 
 logger = logging.getLogger("council.providers")
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+_ENV_LOADED = False
+_OLLAMA_KEY_COUNTER = 0
+_OLLAMA_KEY_LOCK = threading.Lock()
+_OLLAMA_MODELS_CACHE: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
+
+
+def load_env_file(env_path: Optional[Union[str, Path]] = None, override: bool = False) -> bool:
+    """Load key=value pairs from .env into os.environ without extra dependencies."""
+    global _ENV_LOADED
+    if env_path is None and _ENV_LOADED and not override:
+        return True
+
+    path = Path(env_path) if env_path else (BASE_DIR / ".env")
+    if not path.is_file():
+        return False
+
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if not key:
+                continue
+            if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+                val = val[1:-1]
+            if override or key not in os.environ:
+                os.environ[key] = val
+        _ENV_LOADED = True
+        return True
+    except Exception as e:
+        logger.warning(f"Failed loading .env file from {path}: {e}")
+        return False
+
+
+load_env_file()
+
+
+def get_ollama_api_keys(explicit_key: Optional[str] = None) -> List[str]:
+    """Collect configured Ollama API keys from OLLAMA_API_KEYS and OLLAMA_API_KEY."""
+    load_env_file()
+    candidates: List[str] = []
+    if explicit_key and explicit_key != "ollama":
+        candidates.extend(explicit_key.replace(";", ",").split(","))
+    else:
+        for var_name in ("OLLAMA_API_KEYS", "OLLAMA_API_KEY"):
+            raw = os.environ.get(var_name, "")
+            if raw:
+                candidates.extend(raw.replace("\n", ",").replace(";", ",").split(","))
+
+    seen = set()
+    keys: List[str] = []
+    for item in candidates:
+        k = item.strip()
+        if k and k != "ollama" and k not in seen:
+            seen.add(k)
+            keys.append(k)
+    return keys
+
+
+def get_ollama_base_url(provider_name: str = "ollama", has_keys: Optional[bool] = None) -> str:
+    """Resolve OpenAI-compatible base URL for Ollama Cloud or local Ollama daemon."""
+    load_env_file()
+    p = provider_name.lower()
+    if p == "local":
+        return os.environ.get("LOCAL_OLLAMA_BASE_URL", "http://localhost:11434/v1").rstrip("/")
+
+    env_url = os.environ.get("OLLAMA_BASE_URL", "").strip()
+    if env_url:
+        normalized = env_url.rstrip("/")
+        if normalized.endswith("/api"):
+            normalized = normalized[:-4] + "/v1"
+        elif not normalized.endswith("/v1"):
+            normalized = normalized + "/v1"
+        return normalized
+
+    keys_present = has_keys if has_keys is not None else bool(get_ollama_api_keys())
+    if keys_present or p in ("ollama_cloud", "ollama-cloud"):
+        return "https://ollama.com/v1"
+    return "http://localhost:11434/v1"
+
+
+def get_configured_providers() -> Dict[str, bool]:
+    """Return mapping of provider name -> whether credentials/endpoints are configured."""
+    load_env_file()
+    return {
+        "ollama": bool(get_ollama_api_keys()) or bool(os.environ.get("OLLAMA_BASE_URL")),
+        "anthropic": bool(os.environ.get("ANTHROPIC_API_KEY")),
+        "openai": bool(os.environ.get("OPENAI_API_KEY")),
+        "deepseek": bool(os.environ.get("DEEPSEEK_API_KEY")),
+        "gemini": bool(os.environ.get("GEMINI_API_KEY")),
+        "openrouter": bool(os.environ.get("OPENROUTER_API_KEY")),
+    }
+
+
+OLLAMA_CLOUD_MODELS_FALLBACK: List[Dict[str, Any]] = [
+    {"model_id": "glm-5.3", "capabilities": ["completion", "thinking", "tools"]},
+    {"model_id": "glm-5.3-flash", "capabilities": ["completion", "thinking", "tools", "vision"]},
+    {"model_id": "deepseek-v4.1-flash", "capabilities": ["completion", "thinking", "tools", "vision"]},
+    {"model_id": "deepseek-v4-pro:0813", "capabilities": ["completion", "tools", "thinking"]},
+    {"model_id": "kimi-k3.1-pro", "capabilities": ["vision", "thinking", "completion", "tools"]},
+    {"model_id": "kimi-k2.7-code", "capabilities": ["vision", "thinking", "completion", "tools"]},
+    {"model_id": "gemma4:31b", "capabilities": ["completion", "thinking", "tools", "vision"]},
+    {"model_id": "mistral-large-4", "capabilities": ["completion", "thinking", "tools", "vision"]},
+    {"model_id": "mimo-v2.6-pro", "capabilities": ["completion", "thinking", "tools", "vision"]},
+    {"model_id": "muse-spark-open", "capabilities": ["completion", "thinking", "tools", "vision"]},
+    {"model_id": "nemotron-3-ultra", "capabilities": ["completion", "thinking", "tools"]},
+    {"model_id": "gpt-oss:120b", "capabilities": ["completion", "tools", "thinking"]},
+]
+
+
+def fetch_ollama_models(force_refresh: bool = False) -> List[Dict[str, Any]]:
+    """Discover available Ollama Cloud/local models via /api/tags with a 60s cache."""
+    global _OLLAMA_MODELS_CACHE
+    keys = get_ollama_api_keys()
+    if not keys and not os.environ.get("OLLAMA_BASE_URL"):
+        return []
+
+    now = time.monotonic()
+    cached_at, cached_models = _OLLAMA_MODELS_CACHE
+    if not force_refresh and cached_models and (now - cached_at) < 60.0:
+        return cached_models
+
+    # Never hit external network during pytest unless forced
+    if os.environ.get("PYTEST_CURRENT_TEST") and not force_refresh:
+        return [dict(m) for m in OLLAMA_CLOUD_MODELS_FALLBACK]
+
+    base_v1 = get_ollama_base_url("ollama", has_keys=bool(keys))
+    host_root = base_v1[:-3] if base_v1.endswith("/v1") else base_v1
+    tags_url = f"{host_root}/api/tags"
+    headers = {"Authorization": f"Bearer {keys[0]}"} if keys else {}
+
+    try:
+        resp = httpx.get(tags_url, headers=headers, timeout=5.0)
+        resp.raise_for_status()
+        payload = resp.json()
+        models: List[Dict[str, Any]] = []
+        for entry in payload.get("models", []):
+            name = entry.get("name") or entry.get("model")
+            if not name:
+                continue
+            caps = entry.get("capabilities") or []
+            # Keep tool-capable completion models prioritized, still expose all valid ones
+            if caps and "completion" not in caps and "tools" not in caps:
+                continue
+            models.append({"model_id": name, "capabilities": caps})
+        if models:
+            _OLLAMA_MODELS_CACHE = (now, models)
+            return models
+    except Exception as e:
+        logger.debug(f"Ollama /api/tags lookup fallback used: {e}")
+
+    return [dict(m) for m in OLLAMA_CLOUD_MODELS_FALLBACK]
 
 
 # ---------------------------------------------------------------------------
@@ -322,21 +485,35 @@ class AnthropicAdapter(ProviderAdapter):
 # ---------------------------------------------------------------------------
 
 class OpenAICompatibleAdapter(ProviderAdapter):
-    """Adapter for OpenAI, DeepSeek, OpenRouter, Gemini, and Ollama."""
+    """Adapter for OpenAI, DeepSeek, OpenRouter, Gemini, and Ollama (Cloud & Local)."""
 
     def __init__(
         self,
         base_url: str = "https://api.openai.com/v1",
         api_key: Optional[str] = None,
+        api_keys: Optional[List[str]] = None,
         default_headers: Optional[Dict[str, str]] = None,
         client: Optional[httpx.AsyncClient] = None,
         provider_name: str = "openai",
     ):
         self.base_url = base_url.rstrip("/")
-        self.api_key = api_key or os.environ.get(f"{provider_name.upper()}_API_KEY", "")
+        resolved_keys = [k.strip() for k in (api_keys or []) if k and k.strip()]
+        primary = api_key or (resolved_keys[0] if resolved_keys else os.environ.get(f"{provider_name.upper()}_API_KEY", ""))
+        self.api_key = primary
+        self.api_keys = resolved_keys or ([primary] if primary else [])
         self.default_headers = default_headers or {}
         self._client = client
         self.provider_name = provider_name
+
+    def _next_api_key_sequence(self) -> List[str]:
+        """Return ordered API keys for round-robin load sharing and failover."""
+        global _OLLAMA_KEY_COUNTER
+        if len(self.api_keys) <= 1:
+            return [self.api_key] if self.api_key else [""]
+        with _OLLAMA_KEY_LOCK:
+            start = _OLLAMA_KEY_COUNTER % len(self.api_keys)
+            _OLLAMA_KEY_COUNTER += 1
+        return self.api_keys[start:] + self.api_keys[:start]
 
     async def generate(
         self,
@@ -402,19 +579,33 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
 
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        headers.update(self.default_headers)
-
         endpoint = f"{self.base_url}/chat/completions"
+        key_sequence = self._next_api_key_sequence()
 
         async def _do_post():
+            last_err: Optional[Exception] = None
             client = self._client or httpx.AsyncClient(timeout=120.0)
             try:
-                resp = await client.post(endpoint, headers=headers, json=payload)
-                resp.raise_for_status()
-                return resp.json()
+                for idx, candidate_key in enumerate(key_sequence):
+                    headers = {"Content-Type": "application/json"}
+                    if candidate_key:
+                        headers["Authorization"] = f"Bearer {candidate_key}"
+                    headers.update(self.default_headers)
+                    try:
+                        resp = await client.post(endpoint, headers=headers, json=payload)
+                        resp.raise_for_status()
+                        return resp.json()
+                    except httpx.HTTPStatusError as exc:
+                        last_err = exc
+                        # Fail over immediately to next rotated key on quota/auth errors before outer backoff
+                        if exc.response.status_code in (401, 403, 429) and idx + 1 < len(key_sequence):
+                            logger.warning(
+                                f"{self.provider_name} key #{idx + 1} returned HTTP {exc.response.status_code}; failing over to next key."
+                            )
+                            continue
+                        raise
+                if last_err:
+                    raise last_err
             finally:
                 if self._client is None:
                     await client.aclose()
@@ -426,8 +617,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         message = choice.get("message", {})
         content = message.get("content") or ""
 
-        # Extract reasoning content (DeepSeek R1 / o-series)
-        thought = message.get("reasoning_content") or None
+        # Extract reasoning content (DeepSeek R1 / o-series / Ollama Cloud thinking models)
+        thought = message.get("reasoning_content") or message.get("reasoning") or None
 
         tool_calls: List[ToolCall] = []
         raw_tool_calls = message.get("tool_calls", [])
@@ -455,7 +646,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         )
 
         cost = 0.0
-        if self.provider_name != "ollama":
+        if self.provider_name not in ("ollama", "ollama_cloud", "ollama-cloud", "local"):
             cost = calculate_cost_usd(model_id, in_tok, cached_tok, out_tok)
 
         return LLMResponse(
@@ -616,12 +807,16 @@ def get_provider_adapter(
             provider_name="gemini",
         )
 
-    elif p in ("ollama", "local"):
+    elif p in ("ollama", "ollama_cloud", "ollama-cloud", "local"):
+        ollama_keys = get_ollama_api_keys(api_key)
+        base_url = get_ollama_base_url(p, has_keys=bool(ollama_keys))
+        primary_key = ollama_keys[0] if ollama_keys else "ollama"
         return OpenAICompatibleAdapter(
-            base_url="http://localhost:11434/v1",
-            api_key="ollama",
+            base_url=base_url,
+            api_key=primary_key,
+            api_keys=ollama_keys or ["ollama"],
             client=client,
-            provider_name="ollama",
+            provider_name="ollama" if p != "local" else "local",
         )
 
     elif p in ("mock", "test"):

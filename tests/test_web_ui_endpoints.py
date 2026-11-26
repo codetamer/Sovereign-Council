@@ -569,3 +569,38 @@ async def test_session_consensus_telemetry_and_mind(temp_workspace, monkeypatch)
         assert "budget_limit_usd" in stats
         assert len(stats["seats"]) == 2
 
+
+@pytest.mark.anyio
+async def test_models_endpoint_and_ui_session_runtime_hydration(temp_workspace, monkeypatch):
+    """Verify /api/models exposes Ollama Cloud catalog and ensure_runtime hydrates UI sessions."""
+    test_workspaces = temp_workspace / "workspaces"
+    test_workspaces.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_workspaces)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        res_models = await client.get("/api/models")
+        assert res_models.status_code == 200
+        payload = res_models.json()
+        assert "configured_providers" in payload
+        assert "ollama" in payload["configured_providers"]
+        assert payload["configured_providers"]["ollama"] is True
+        ollama_models = [m for m in payload["models"] if m["provider"] == "ollama"]
+        assert any(m["model_id"] == "glm-5.3" for m in ollama_models)
+
+        # Create session with default seats (auto-selects Ollama Cloud when only Ollama key exists)
+        res_create = await client.post("/api/sessions", json={
+            "title": "Ollama Live Test",
+            "objective": "Verify Ollama hydration",
+            "budget_limit_usd": 5.0,
+        })
+        assert res_create.status_code == 200
+        sid = res_create.json()["session_id"]
+
+        from orchestrator.main import get_council_manager
+        mgr = get_council_manager()
+        assert mgr.get_council(sid) is None
+        runtime = await mgr.ensure_runtime(sid)
+        assert runtime is not None
+        assert runtime.session_id == sid
+        await mgr.end_council(sid, mode="immediate", generate_debrief=False)
+

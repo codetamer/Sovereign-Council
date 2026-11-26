@@ -511,6 +511,7 @@
       </div>
       <div class="modal-body">
         <p class="dim">Launch a specialized sovereign council pre-configured for high-impact domains:</p>
+        <div id="provider-readiness-banner" class="dim" style="margin-bottom: 10px; font-size: 12px;"></div>
         <div id="arenas-cards-grid" class="arenas-grid">
           <div class="empty-state">Loading arena configurations...</div>
         </div>
@@ -593,15 +594,18 @@
         <div class="form-group">
           <label>Provider</label>
           <select id="hot-add-provider" class="form-input">
+            <option value="ollama">Ollama Cloud / Local</option>
             <option value="anthropic">Anthropic</option>
             <option value="openai">OpenAI</option>
             <option value="deepseek">DeepSeek</option>
             <option value="gemini">Google Gemini</option>
+            <option value="openrouter">OpenRouter</option>
           </select>
         </div>
         <div class="form-group">
           <label>Model ID</label>
-          <input type="text" id="hot-add-model" class="form-input" value="claude-3-7-sonnet-latest" />
+          <input type="text" id="hot-add-model" list="hot-add-models-list" class="form-input" value="glm-5.3" />
+          <datalist id="hot-add-models-list"></datalist>
         </div>
         <div class="form-group">
           <label>Role Brief (Epistemic Lens)</label>
