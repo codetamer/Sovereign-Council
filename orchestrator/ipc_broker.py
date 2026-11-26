@@ -1170,10 +1170,12 @@ class IPCBroker:
 
     def _init_db(self):
         """Ensure SQLite WAL ipc_audit_log table exists."""
+        from contextlib import closing
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with sqlite3.connect(str(self.db_path), timeout=10.0) as conn:
+            with closing(sqlite3.connect(str(self.db_path), timeout=10.0)) as conn:
                 conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA busy_timeout=5000;")
                 conn.execute("""
                 CREATE TABLE IF NOT EXISTS ipc_audit_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1213,11 +1215,12 @@ class IPCBroker:
         firewall_decision: FirewallDecision,
         latency_ms: int,
         seq_id: Optional[int] = None
-    ):
+    ) -> Optional[int]:
         """Insert entry into ipc_audit_log and notify subscribers."""
+        from contextlib import closing
         summary_str = json.dumps(request_summary, default=str)
         decision_str = firewall_decision.value if isinstance(firewall_decision, FirewallDecision) else str(firewall_decision)
-        entry = {
+        entry: Dict[str, Any] = {
             "session_id": self.session_id,
             "seq_id": seq_id,
             "seat_id": seat_id,
@@ -1229,12 +1232,16 @@ class IPCBroker:
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
         }
 
+        audit_id: Optional[int] = None
         try:
-            with sqlite3.connect(str(self.db_path), timeout=5.0) as conn:
-                conn.execute("""
+            with closing(sqlite3.connect(str(self.db_path), timeout=5.0)) as conn:
+                conn.execute("PRAGMA busy_timeout=5000;")
+                cur = conn.execute("""
                 INSERT INTO ipc_audit_log (session_id, seq_id, seat_id, bridge_module, action, request_summary_json, firewall_decision, latency_ms)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """, (self.session_id, seq_id, seat_id, module, action, summary_str, decision_str, latency_ms))
+                audit_id = cur.lastrowid
+                entry["id"] = audit_id
                 conn.commit()
         except Exception as e:
             logger.warning(f"Failed to write to ipc_audit_log: {e}")
@@ -1244,6 +1251,29 @@ class IPCBroker:
                 sub(entry)
             except Exception:
                 pass
+        return audit_id
+
+    def update_audit_decision(
+        self,
+        audit_id: Optional[int],
+        firewall_decision: FirewallDecision,
+        latency_ms: int,
+    ) -> None:
+        """Update an existing ipc_audit_log row when a pending firewall decision resolves."""
+        if audit_id is None:
+            return
+        from contextlib import closing
+        decision_str = firewall_decision.value if isinstance(firewall_decision, FirewallDecision) else str(firewall_decision)
+        try:
+            with closing(sqlite3.connect(str(self.db_path), timeout=5.0)) as conn:
+                conn.execute("PRAGMA busy_timeout=5000;")
+                conn.execute(
+                    "UPDATE ipc_audit_log SET firewall_decision = ?, latency_ms = ? WHERE id = ?",
+                    (decision_str, latency_ms, audit_id),
+                )
+                conn.commit()
+        except Exception as e:
+            logger.warning(f"Failed to update ipc_audit_log id={audit_id}: {e}")
 
     async def start_seat_socket(self, seat_id: str) -> str:
         """Start a dedicated Unix domain socket server for a given seat."""
@@ -1461,7 +1491,12 @@ class IPCBroker:
                     await writer.drain()
                     continue
 
+                pending_audit_id: Optional[int] = None
                 if decision == FirewallDecision.PENDING_OBSERVER:
+                    pending_summary = {**args, "request_id": req_id}
+                    pending_audit_id = self.log_audit(
+                        effective_seat, module, action, pending_summary, FirewallDecision.PENDING_OBSERVER, 0
+                    )
                     # Wait for Observer approval
                     approved, obs_reason = await self.firewall.register_pending(
                         req_id, req, seat_id=effective_seat, timeout_sec=60.0
@@ -1474,7 +1509,10 @@ class IPCBroker:
                             "firewall_decision": FirewallDecision.REJECTED.value
                         }
                         latency = int((time.time() - t_start) * 1000)
-                        self.log_audit(effective_seat, module, action, args, FirewallDecision.REJECTED, latency)
+                        if pending_audit_id is not None:
+                            self.update_audit_decision(pending_audit_id, FirewallDecision.REJECTED, latency)
+                        else:
+                            self.log_audit(effective_seat, module, action, args, FirewallDecision.REJECTED, latency)
                         writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                         await writer.drain()
                         continue
@@ -1485,7 +1523,10 @@ class IPCBroker:
                 try:
                     result = await self._route_request(module, action, args, effective_seat)
                     latency = int((time.time() - t_start) * 1000)
-                    self.log_audit(effective_seat, module, action, args, decision, latency)
+                    if pending_audit_id is not None:
+                        self.update_audit_decision(pending_audit_id, decision, latency)
+                    else:
+                        self.log_audit(effective_seat, module, action, args, decision, latency)
                     resp = {
                         "id": req_id,
                         "status": "success",
@@ -1496,7 +1537,10 @@ class IPCBroker:
                 except Exception as e:
                     latency = int((time.time() - t_start) * 1000)
                     logger.error(f"Error processing bridge request {module}.{action}: {e}")
-                    self.log_audit(effective_seat, module, action, args, FirewallDecision.BLOCKED, latency)
+                    if pending_audit_id is not None:
+                        self.update_audit_decision(pending_audit_id, FirewallDecision.BLOCKED, latency)
+                    else:
+                        self.log_audit(effective_seat, module, action, args, FirewallDecision.BLOCKED, latency)
                     resp = {
                         "id": req_id,
                         "status": "error",

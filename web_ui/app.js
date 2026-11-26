@@ -14,10 +14,14 @@
     seats: [],
     events: [],
     arenas: [],
+    modelsCatalog: [],
+    configuredProviders: {},
+    coordinatorInfo: { provider: "ollama", model_id: "glm-5.3" },
+    coordinatorBusy: false,
     filter: "all",
     whisperRadar: true,
     autoscroll: true,
-    activeView: "deck",
+    activeView: "studio",
     activeDrawerTab: "thoughts",
     activeStageTab: "stage",
     selectedSeatId: null,
@@ -32,10 +36,16 @@
     coordinatorWsReconnectTimer: null,
     unreadCoordinatorCount: 0,
     activeHandoff: null,
+    studioAutoEnterTimer: null,
+    lastCoordResponseKey: null,
+    lastCoordResponseAt: 0,
+    lastLaunchCardKey: null,
+    lastLaunchCardAt: 0,
   };
 
   // DOM Elements Cache
   const el = {
+    btnBrandStudio: document.getElementById("btn-brand-studio"),
     sessionSelect: document.getElementById("session-select"),
     btnCouncilSwitcher: document.getElementById("btn-council-switcher"),
     currentCouncilLabel: document.getElementById("current-council-label"),
@@ -59,16 +69,35 @@
     firewallPill: document.getElementById("firewall-pill"),
     fwPendingCount: document.getElementById("fw-pending-count"),
     btnCoordinatorToggle: document.getElementById("btn-coordinator-toggle"),
+    godCoordDormancy: document.getElementById("god-coord-dormancy"),
     coordBadge: document.getElementById("coord-badge"),
     coordinatorDrawer: document.getElementById("coordinator-drawer"),
     coordinatorDrawerOverlay: document.getElementById("coordinator-drawer-overlay"),
     btnCloseCoordinator: document.getElementById("btn-close-coordinator"),
     btnCoordHistoryRefresh: document.getElementById("btn-coord-history-refresh"),
     coordSessionFocus: document.getElementById("coord-session-focus"),
+    coordDrawerSub: document.getElementById("coord-drawer-sub"),
+    coordDrawerDormancyBadge: document.getElementById("coord-drawer-dormancy-badge"),
+    coordDrawerDot: document.getElementById("coord-drawer-dot"),
     coordinatorChatStream: document.getElementById("coordinator-chat-stream"),
     coordinatorPetitionsContainer: document.getElementById("coordinator-petitions-container"),
     coordinatorInput: document.getElementById("coordinator-input"),
     btnSendCoordinator: document.getElementById("btn-send-coordinator"),
+    // Studio Elements
+    studioCoordStatusPill: document.getElementById("studio-coord-status-pill"),
+    studioCoordStatusText: document.getElementById("studio-coord-status-text"),
+    studioCoordModelText: document.getElementById("studio-coord-model-text"),
+    studioPromptInput: document.getElementById("studio-prompt-input"),
+    studioBudgetInput: document.getElementById("studio-budget-input"),
+    btnStudioArchitect: document.getElementById("btn-studio-architect"),
+    btnStudioArenas: document.getElementById("btn-studio-arenas"),
+    btnStudioManual: document.getElementById("btn-studio-manual"),
+    btnStudioDrawer: document.getElementById("btn-studio-drawer"),
+    studioCastStage: document.getElementById("studio-cast-stage"),
+    studioSessionsCount: document.getElementById("studio-sessions-count"),
+    studioSessionsGrid: document.getElementById("studio-sessions-grid"),
+    btnStudioRefreshSessions: document.getElementById("btn-studio-refresh-sessions"),
+    // Closing Banner & Modals
     closingBanner: document.getElementById("closing-banner"),
     closingBannerIcon: document.getElementById("closing-banner-icon"),
     closingBannerTitle: document.getElementById("closing-banner-title"),
@@ -157,7 +186,7 @@
   }
 
   function escapeHtml(str) {
-    if (!str) return "";
+    if (str === null || str === undefined) return "";
     return String(str)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
@@ -198,36 +227,94 @@
   }
 
   // =========================================================================
+  // Coordinator Dormancy Indicator Sync
+  // =========================================================================
+
+  function setCoordinatorActivity(isWorking, activeLabel = "Architecting Council...") {
+    state.coordinatorBusy = isWorking;
+
+    if (el.studioCoordStatusPill) {
+      el.studioCoordStatusPill.classList.toggle("is-working", isWorking);
+      el.studioCoordStatusPill.classList.toggle("is-dormant", !isWorking);
+    }
+    if (el.studioCoordStatusText) {
+      el.studioCoordStatusText.textContent = isWorking
+        ? `Coordinator: ${activeLabel}`
+        : "Coordinator: Idle (Dormant · 0 tokens)";
+    }
+    if (el.btnCoordinatorToggle) {
+      el.btnCoordinatorToggle.classList.toggle("is-active", isWorking);
+      el.btnCoordinatorToggle.title = isWorking
+        ? `Coordinator: ${activeLabel}`
+        : "Coordinator: Idle (Dormant · 0 tokens) — Open Control-Plane (Ctrl+K)";
+    }
+    if (el.godCoordDormancy) {
+      el.godCoordDormancy.textContent = isWorking ? "Active..." : "Idle · 0t";
+    }
+    if (el.coordDrawerSub) {
+      el.coordDrawerSub.textContent = isWorking
+        ? `Control-Plane // ${activeLabel}`
+        : "Coordinator: Idle (Dormant · 0 tokens)";
+    }
+    if (el.coordDrawerDormancyBadge) {
+      el.coordDrawerDormancyBadge.textContent = isWorking
+        ? activeLabel
+        : "Idle · Dormant · 0 tokens";
+    }
+    if (el.coordDrawerDot) {
+      el.coordDrawerDot.className = "status-dot " + (isWorking ? "running" : "completed");
+    }
+  }
+
+  function updateCoordinatorIdentityUI() {
+    const prov = state.coordinatorInfo?.provider || "ollama";
+    const mod = state.coordinatorInfo?.model_id || "glm-5.3";
+    if (el.studioCoordModelText) {
+      el.studioCoordModelText.textContent = `Model: ${mod} · ${prov}`;
+    }
+  }
+
+  // =========================================================================
   // Initialization & Session Management
   // =========================================================================
 
   async function init() {
     setupEventListeners();
+    setCoordinatorActivity(false);
     await loadModelsCatalog();
     await loadArenas();
     await loadSessions();
     initCoordinatorWebSocket();
     loadCoordinatorHistory();
 
-    // Check if URL has ?session=...
+    // Enter specific council ONLY when ?session=<id> matches a valid session;
+    // otherwise present the Starting Coordinator Studio.
     const urlParams = new URLSearchParams(window.location.search);
     const sid = urlParams.get("session");
     if (sid && state.sessions.some((s) => s.id === sid)) {
       await selectSession(sid);
-    } else if (state.sessions.length > 0) {
-      await selectSession(state.sessions[0].id);
     } else {
-      // Auto-launch Game Forge starter arena if no sessions exist
-      if (state.arenas.length > 0) {
-        const gameForge = state.arenas.find((a) => a.id === "game_forge") || state.arenas[0];
-        try {
-          const res = await api(`/api/arenas/${gameForge.id}/launch`, { method: "POST" });
-          await loadSessions();
-          await selectSession(res.session_id);
-        } catch (e) {
-          console.warn("Could not auto-launch arena:", e);
-        }
-      }
+      openStudioView(false);
+    }
+  }
+
+  function openStudioView(clearUrlSession = false) {
+    if (state.studioAutoEnterTimer) {
+      clearTimeout(state.studioAutoEnterTimer);
+      state.studioAutoEnterTimer = null;
+    }
+    if (clearUrlSession) {
+      const url = new URL(window.location);
+      url.searchParams.delete("session");
+      window.history.replaceState({}, "", url);
+    }
+    switchView("studio");
+    renderStudioSessions();
+    if (!state.currentSession && el.sessionStatusText) {
+      el.sessionStatusText.textContent = "ARCHITECT";
+    }
+    if (el.studioPromptInput) {
+      setTimeout(() => el.studioPromptInput.focus(), 60);
     }
   }
 
@@ -237,6 +324,7 @@
       state.sessions = sessions;
       renderSessionPicker();
       renderCouncilSwitcher();
+      renderStudioSessions();
     } catch (e) {
       console.error("Failed to load sessions:", e);
     }
@@ -247,6 +335,10 @@
       const catalog = await api("/api/models");
       state.modelsCatalog = catalog.models || [];
       state.configuredProviders = catalog.configured_providers || {};
+      if (catalog.coordinator) {
+        state.coordinatorInfo = catalog.coordinator;
+        updateCoordinatorIdentityUI();
+      }
       const activeNames = Object.entries(state.configuredProviders)
         .filter(([, ok]) => ok)
         .map(([name]) => name);
@@ -303,6 +395,338 @@
     } catch (e) {
       console.error("Failed to load arenas:", e);
     }
+  }
+
+  function renderStudioSessions() {
+    if (!el.studioSessionsGrid) return;
+    const sessions = state.sessions || [];
+    if (el.studioSessionsCount) {
+      el.studioSessionsCount.textContent = `${sessions.length} ${sessions.length === 1 ? "council" : "councils"}`;
+    }
+
+    if (sessions.length === 0) {
+      el.studioSessionsGrid.innerHTML =
+        '<div class="empty-state">No councils created yet. Describe your first council above or launch a Starter Arena.</div>';
+      return;
+    }
+
+    el.studioSessionsGrid.innerHTML = "";
+    sessions.forEach((s) => {
+      const card = document.createElement("div");
+      card.className = "studio-session-card";
+      const status = s.status || "PAUSED";
+      let badgeCls = "badge-paused";
+      if (status === "RUNNING") badgeCls = "badge-active";
+      else if (status === "AWAITING_REVIEW" || status === "CLOSING_WINDOW") badgeCls = "badge-review";
+      else if (status === "COMPLETED" || status === "TERMINATED") badgeCls = "badge-completed";
+
+      card.innerHTML = `
+        <div class="studio-session-top">
+          <span class="studio-session-title" title="${escapeHtml(s.title || s.id)}">${escapeHtml(s.title || s.id)}</span>
+          <span class="switcher-item-badge ${badgeCls}">${escapeHtml(status)}</span>
+        </div>
+        <div class="studio-session-obj">${escapeHtml(s.objective || "Autonomous multi-seat council session.")}</div>
+        <div class="studio-session-meta">
+          <span>${s.seat_count || 0} seats &bull; ${s.event_count || 0} events</span>
+          <span>$${Number(s.total_cost_usd || 0).toFixed(2)} / $${Number(s.budget_limit_usd || 10).toFixed(0)}</span>
+        </div>
+      `;
+      card.addEventListener("click", () => selectSession(s.id));
+      el.studioSessionsGrid.appendChild(card);
+    });
+  }
+
+  // =========================================================================
+  // Starting Coordinator Studio Architecting Flow
+  // =========================================================================
+
+  async function architectCouncilFromStudio() {
+    if (!el.studioPromptInput || !el.studioCastStage) return;
+    const prompt = el.studioPromptInput.value.trim();
+    if (!prompt) {
+      el.studioPromptInput.focus();
+      return;
+    }
+    const budget = parseFloat(el.studioBudgetInput?.value || "10") || 10.0;
+
+    if (state.studioAutoEnterTimer) {
+      clearTimeout(state.studioAutoEnterTimer);
+      state.studioAutoEnterTimer = null;
+    }
+
+    const prevSessionIds = new Set(state.sessions.map((s) => s.id));
+    const prov = state.coordinatorInfo?.provider || "ollama";
+    const mod = state.coordinatorInfo?.model_id || "glm-5.3";
+
+    setCoordinatorActivity(true, "Architecting Council...");
+    if (el.btnStudioArchitect) el.btnStudioArchitect.disabled = true;
+
+    el.studioCastStage.style.display = "flex";
+    el.studioCastStage.innerHTML = `
+      <div class="studio-working-state">
+        <div class="studio-spinner"></div>
+        <div>
+          <div style="font-weight:700; font-size:13px; color:#f8fafc;">
+            Starting Coordinator (${escapeHtml(mod)} · ${escapeHtml(prov)}) is casting your council...
+          </div>
+          <div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">
+            Selecting complementary epistemic roles, diverse model families, and validating objective sovereignty.
+          </div>
+        </div>
+      </div>
+    `;
+
+    try {
+      const fullMessage = `${prompt}\n\n[Observer Budget Cap: $${budget.toFixed(2)} USD]`;
+      const res = await api("/api/coordinator/message", {
+        method: "POST",
+        body: JSON.stringify({
+          message: fullMessage,
+          active_session_id: null,
+        }),
+      });
+
+      // Dedup any WS echo for this exact turn
+      state.lastCoordResponseKey = (res.response || "").trim();
+      state.lastCoordResponseAt = Date.now();
+
+      const toolCalls = Array.isArray(res.tool_calls) ? res.tool_calls : [];
+      const createCall = toolCalls.find((tc) => tc.name === "create_council");
+      const richLaunchCard = (Array.isArray(res.launch_cards) && res.launch_cards[0]) || res.launch_card || null;
+      if (createCall || richLaunchCard) {
+        state.lastLaunchCardKey = JSON.stringify((createCall && createCall.arguments) || richLaunchCard || {});
+        state.lastLaunchCardAt = Date.now();
+      }
+
+      // Sync drawer chat history cleanly
+      renderCoordMessage("user", fullMessage, [], new Date().toISOString());
+      renderCoordMessage("coordinator", res.response || res.content || "", toolCalls, new Date().toISOString());
+
+      await loadSessions();
+      setCoordinatorActivity(false);
+
+      const cardArgs = (richLaunchCard && richLaunchCard.seats ? richLaunchCard : null) || (createCall && createCall.arguments) || null;
+      const directSessionId = res.created_session_id || (richLaunchCard && richLaunchCard.session_id) || null;
+
+      if (cardArgs || directSessionId) {
+        const args = cardArgs || {};
+        const createdSession = directSessionId
+          ? (state.sessions.find((s) => s.id === directSessionId) || { id: directSessionId })
+          : findNewlyCreatedSession(prevSessionIds, args.name || args.title);
+        const createdId = directSessionId || (createdSession ? createdSession.id : null);
+        renderStudioCastResult({
+          title: args.name || args.title || "Autonomous Sovereign Council",
+          objective: args.objective || prompt,
+          budgetUsd: Number(args.budget_usd || args.budget_limit_usd || budget),
+          seats: args.seats || [],
+          coordinatorReply: res.response || "Council provisioned and active.",
+          createdSessionId: createdId,
+          costUsd: res.cost_usd || 0,
+        });
+      } else {
+        // Coordinator answered conversationally without calling create_council yet
+        renderStudioConversationalReply(res.response || "Coordinator replied.", prompt, budget);
+      }
+    } catch (e) {
+      setCoordinatorActivity(false);
+      el.studioCastStage.innerHTML = `
+        <div class="studio-cast-header">
+          <div class="studio-cast-title-wrap">
+            <span class="studio-cast-kicker" style="color:var(--accent-rose);">ARCHITECTING ERROR</span>
+            <div class="studio-cast-title">Coordinator could not spin up council</div>
+          </div>
+        </div>
+        <div class="studio-coord-reply-note" style="color:#fda4af;">${escapeHtml(e.message)}</div>
+      `;
+    } finally {
+      if (el.btnStudioArchitect) el.btnStudioArchitect.disabled = false;
+    }
+  }
+
+  function findNewlyCreatedSession(prevIds, expectedTitle) {
+    const fresh = state.sessions.find((s) => !prevIds.has(s.id));
+    if (fresh) return fresh;
+    if (expectedTitle) {
+      const byTitle = state.sessions.find((s) => s.title === expectedTitle);
+      if (byTitle) return byTitle;
+    }
+    return state.sessions[0] || null;
+  }
+
+  function renderStudioCastResult({ title, objective, budgetUsd, seats, coordinatorReply, createdSessionId, costUsd }) {
+    if (!el.studioCastStage) return;
+
+    const seatsHtml = (seats || []).map((s, idx) => {
+      const sid = s.id || `seat_${idx + 1}`;
+      const avatar = getAvatarEmoji(s.role_brief || s.display_name || "");
+      return `
+        <div class="studio-member-card">
+          <div class="studio-member-top">
+            <div class="studio-member-identity">
+              <span>${avatar}</span>
+              <span class="studio-member-name" title="${escapeHtml(s.display_name || sid)}">${escapeHtml(s.display_name || sid)}</span>
+            </div>
+            <span class="studio-member-model">${escapeHtml(s.provider || "api")} / ${escapeHtml(s.model_id || "")}</span>
+          </div>
+          <div style="font-family:var(--font-mono); font-size:10px; color:var(--accent-blue);">${escapeHtml(sid)}</div>
+          <div class="studio-member-brief">${escapeHtml(s.role_brief || "Autonomous Epistemic Specialist")}</div>
+        </div>
+      `;
+    }).join("");
+
+    const statusBadge = createdSessionId
+      ? '<span class="switcher-item-badge badge-active">RUNNING</span>'
+      : '<span class="switcher-item-badge badge-paused">BLUEPRINT READY</span>';
+
+    const autoEnterNotice = createdSessionId
+      ? `<span class="studio-enter-countdown" style="font-family:var(--font-mono); font-size:11px; color:var(--accent-emerald);">● Coordinator: Idle (Dormant · 0 tokens) — Entering live Council Room...</span>`
+      : `<span style="font-family:var(--font-mono); font-size:11px; color:var(--accent-emerald);">● Coordinator: Idle (Dormant · 0 tokens)</span>`;
+
+    const actionButtons = createdSessionId
+      ? `
+        <div style="display:flex; gap:8px; align-items:center;">
+          <button class="btn btn-sm btn-ghost btn-studio-stay" type="button">Stay in Studio</button>
+          <button class="btn btn-sm btn-primary btn-studio-enter-live" type="button">Enter Live Council Room →</button>
+        </div>
+      `
+      : `
+        <button class="btn btn-sm btn-primary btn-studio-provision-card" type="button">Spin Up &amp; Enter Council ⚡</button>
+      `;
+
+    el.studioCastStage.style.display = "flex";
+    el.studioCastStage.innerHTML = `
+      <div class="studio-cast-header">
+        <div class="studio-cast-title-wrap">
+          <span class="studio-cast-kicker">${createdSessionId ? "COUNCIL SPUN UP BY STARTING COORDINATOR" : "PROPOSED COUNCIL CAST"}</span>
+          <div class="studio-cast-title">${escapeHtml(title)}</div>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px;">
+          ${createdSessionId ? `<span class="badge badge-dim">${escapeHtml(createdSessionId)}</span>` : ""}
+          <span class="badge badge-blue">$${Number(budgetUsd || 10).toFixed(2)} cap</span>
+          ${statusBadge}
+        </div>
+      </div>
+
+      <div class="studio-cast-objective">
+        <div style="font-family:var(--font-mono); font-size:10px; color:var(--text-muted); margin-bottom:4px;">OBJECTIVE</div>
+        <div>${escapeHtml(objective)}</div>
+      </div>
+
+      ${seats && seats.length > 0 ? `<div class="studio-cast-grid">${seatsHtml}</div>` : ""}
+
+      ${coordinatorReply ? `<div class="studio-coord-reply-note">${escapeHtml(coordinatorReply)}</div>` : ""}
+
+      <div class="studio-cast-footer">
+        ${autoEnterNotice}
+        ${actionButtons}
+      </div>
+    `;
+
+    if (createdSessionId) {
+      const enterBtn = el.studioCastStage.querySelector(".btn-studio-enter-live");
+      const stayBtn = el.studioCastStage.querySelector(".btn-studio-stay");
+      const countdownEl = el.studioCastStage.querySelector(".studio-enter-countdown");
+
+      enterBtn?.addEventListener("click", () => {
+        if (state.studioAutoEnterTimer) {
+          clearTimeout(state.studioAutoEnterTimer);
+          state.studioAutoEnterTimer = null;
+        }
+        selectSession(createdSessionId);
+      });
+
+      stayBtn?.addEventListener("click", () => {
+        if (state.studioAutoEnterTimer) {
+          clearTimeout(state.studioAutoEnterTimer);
+          state.studioAutoEnterTimer = null;
+        }
+        if (countdownEl) {
+          countdownEl.textContent = "● Coordinator: Idle (Dormant · 0 tokens) — Council running in background.";
+        }
+        stayBtn.style.display = "none";
+      });
+
+      state.studioAutoEnterTimer = setTimeout(() => {
+        state.studioAutoEnterTimer = null;
+        if (state.activeView === "studio") {
+          selectSession(createdSessionId);
+        }
+      }, 1400);
+    } else {
+      const provBtn = el.studioCastStage.querySelector(".btn-studio-provision-card");
+      provBtn?.addEventListener("click", async () => {
+        provBtn.disabled = true;
+        try {
+          const payload = {
+            title,
+            objective,
+            budget_limit_usd: Number(budgetUsd || 10),
+            seats: (seats || []).map((s, idx) => ({
+              id: s.id || `seat_${idx + 1}`,
+              display_name: s.display_name || `Seat ${idx + 1}`,
+              provider: s.provider || "ollama",
+              model_id: s.model_id || "glm-5.3",
+              role_brief: s.role_brief || "Autonomous Specialist",
+            })),
+          };
+          const created = await api("/api/sessions", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          if (created.session_id) {
+            await api(`/api/sessions/${created.session_id}/resume`, { method: "POST" }).catch(() => {});
+            await loadSessions();
+            await selectSession(created.session_id);
+          }
+        } catch (err) {
+          alert(`Failed to launch council: ${err.message}`);
+          provBtn.disabled = false;
+        }
+      });
+    }
+  }
+
+  function renderStudioConversationalReply(replyText, originalPrompt, budget) {
+    if (!el.studioCastStage) return;
+    el.studioCastStage.style.display = "flex";
+    el.studioCastStage.innerHTML = `
+      <div class="studio-cast-header">
+        <div class="studio-cast-title-wrap">
+          <span class="studio-cast-kicker">COORDINATOR RESPONSE</span>
+          <div class="studio-cast-title">Review or spin up immediately</div>
+        </div>
+        <span class="badge badge-emerald">Idle · Dormant · 0 tokens</span>
+      </div>
+      <div class="studio-coord-reply-note">${escapeHtml(replyText)}</div>
+      <div class="studio-cast-footer">
+        <span style="font-size:11px; color:var(--text-muted);">Refine your prompt above or quick-spin a council directly from this brief.</span>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-sm btn-outline btn-studio-open-chat" type="button">Continue in Chat</button>
+          <button class="btn btn-sm btn-primary btn-studio-quick-spin" type="button">Spin Up Default Council ⚡</button>
+        </div>
+      </div>
+    `;
+    el.studioCastStage.querySelector(".btn-studio-open-chat")?.addEventListener("click", openCoordinatorDrawer);
+    el.studioCastStage.querySelector(".btn-studio-quick-spin")?.addEventListener("click", async () => {
+      try {
+        const shortTitle = originalPrompt.split(/[.!?\n]/)[0].trim().slice(0, 48) || "Sovereign Council";
+        const created = await api("/api/sessions", {
+          method: "POST",
+          body: JSON.stringify({
+            title: shortTitle,
+            objective: originalPrompt,
+            budget_limit_usd: budget,
+          }),
+        });
+        if (created.session_id) {
+          await api(`/api/sessions/${created.session_id}/resume`, { method: "POST" }).catch(() => {});
+          await loadSessions();
+          await selectSession(created.session_id);
+        }
+      } catch (err) {
+        alert(`Failed to spin up council: ${err.message}`);
+      }
+    });
   }
 
   function renderCouncilSwitcher() {
@@ -420,10 +844,18 @@
 
   async function selectSession(sessionId) {
     if (!sessionId) return;
+    if (state.studioAutoEnterTimer) {
+      clearTimeout(state.studioAutoEnterTimer);
+      state.studioAutoEnterTimer = null;
+    }
     state.currentSessionId = sessionId;
     const url = new URL(window.location);
     url.searchParams.set("session", sessionId);
     window.history.replaceState({}, "", url);
+
+    if (state.activeView === "studio") {
+      switchView("deck");
+    }
 
     renderSessionPicker();
     renderCouncilSwitcher();
@@ -485,7 +917,6 @@
       state.ws.onopen = () => {
         console.log(`[WS] Connected to session ${sessionId}`);
         wsReconnectDelay = 1500;
-        // Send initial ping heartbeat
         try {
           state.ws.send(JSON.stringify({ action: "ping" }));
         } catch (_) {}
@@ -532,7 +963,7 @@
         reloadStageIframe();
         break;
 
-      case "SESSION_STATE":
+      case "SESSION_STATE": {
         const sMatch = state.sessions.find((s) => s.id === (msg.session_id || state.currentSessionId));
         if (sMatch) sMatch.status = msg.status;
         if (state.currentSession && (!msg.session_id || state.currentSession.id === msg.session_id)) {
@@ -541,10 +972,12 @@
           updateClosingBanner();
         }
         renderCouncilSwitcher();
+        renderStudioSessions();
         break;
+      }
 
       case "CLOSING_WINDOW":
-      case "AWAITING_REVIEW":
+      case "AWAITING_REVIEW": {
         const sRev = state.sessions.find((s) => s.id === (msg.session_id || state.currentSessionId));
         if (sRev) sRev.status = msg.status || msg.type;
         if (state.currentSession && (!msg.session_id || state.currentSession.id === msg.session_id)) {
@@ -560,7 +993,9 @@
           updateClosingBanner();
         }
         renderCouncilSwitcher();
+        renderStudioSessions();
         break;
+      }
 
       case "ROOM_EVENT":
         if (msg.agreed_count !== undefined && state.currentSession) {
@@ -649,7 +1084,6 @@
     if (ev.wave_id) {
       el.currentWaveNumber.textContent = `#${ev.wave_id}`;
     }
-    // Update mention targets if new seats identified
     renderMentionTargetOptions();
   }
 
@@ -664,6 +1098,7 @@
       state.seats = seats;
       renderSeatsRoster();
       renderMentionTargetOptions();
+      updateHeaderTelemetry();
     } catch (e) {
       console.error("Failed to load seats:", e);
     }
@@ -684,30 +1119,32 @@
       card.dataset.seatId = seat.id;
 
       const seatColor = getSeatColor(seat.id);
-      const stateClass = `state-${(seat.state || "parked").toLowerCase()}`;
+      const rawState = (seat.state || "PARKED").toUpperCase();
+      const stateClass = `state-${rawState.toLowerCase()}`;
 
       card.innerHTML = `
         <div class="seat-card-top">
-          <span class="seat-id-badge" style="color: ${seatColor}">● ${escapeHtml(seat.id)}</span>
-          <span class="seat-state-tag ${stateClass}">${escapeHtml(seat.state || "PARKED")}</span>
+          <span class="seat-id-badge" style="color: ${seatColor}" title="${escapeHtml(seat.id)}">● ${escapeHtml(seat.id)}</span>
+          <span class="seat-state-tag ${stateClass}">${escapeHtml(rawState)}</span>
         </div>
         <div class="seat-card-main">
           <div class="seat-avatar" style="border-color: ${seatColor}">
             <span>${getAvatarEmoji(seat.role_brief || seat.display_name)}</span>
           </div>
           <div class="seat-meta">
-            <span class="seat-name">${escapeHtml(seat.display_name)}</span>
-            <span class="seat-model">${escapeHtml(seat.model_id)}</span>
+            <span class="seat-name" title="${escapeHtml(seat.display_name)}">${escapeHtml(seat.display_name)}</span>
+            <span class="seat-model" title="${escapeHtml(seat.model_id)}">${escapeHtml(seat.model_id)}</span>
           </div>
         </div>
+        ${seat.role_brief ? `<div class="seat-role-snippet" title="${escapeHtml(seat.role_brief)}">${escapeHtml(seat.role_brief)}</div>` : ""}
         <div class="seat-card-metrics">
           <span>Spend: $${Number(seat.total_cost_usd || 0).toFixed(3)}</span>
-          <span>${seat.provider || "api"}</span>
+          <span>${escapeHtml(seat.provider || "api")}</span>
         </div>
         <div class="seat-card-actions">
-          <button class="btn btn-xs btn-outline btn-open-mind" data-seat-id="${seat.id}">Mind</button>
-          <button class="btn btn-xs btn-primary btn-open-dm" data-seat-id="${seat.id}">Direct DM</button>
-          <button class="btn btn-xs btn-ghost btn-retire-seat" data-seat-id="${seat.id}" title="Hot-remove seat" style="color:var(--accent-rose);">✕</button>
+          <button class="btn btn-xs btn-outline btn-open-mind" type="button" data-seat-id="${escapeHtml(seat.id)}">Mind</button>
+          <button class="btn btn-xs btn-primary btn-open-dm" type="button" data-seat-id="${escapeHtml(seat.id)}">Direct DM</button>
+          <button class="btn btn-xs btn-ghost btn-retire-seat" type="button" data-seat-id="${escapeHtml(seat.id)}" title="Hot-remove seat" style="color:var(--accent-rose);">✕</button>
         </div>
       `;
 
@@ -741,6 +1178,7 @@
     if (t.includes("risk") || t.includes("officer")) return "🛡️";
     if (t.includes("debate") || t.includes("affirmative")) return "⚖️";
     if (t.includes("negative") || t.includes("skeptic")) return "🔍";
+    if (t.includes("audit") || t.includes("security")) return "🛡️";
     return "🤖";
   }
 
@@ -771,11 +1209,9 @@
   }
 
   function appendEvent(ev) {
-    // Check if already in list
     if (state.events.some((e) => e.seq_id === ev.seq_id)) return;
     state.events.push(ev);
 
-    // If auto-reload trigger
     if (ev.event_type === "TOOL_RESULT" || ev.event_type === "GIT_COMMIT") {
       const p = JSON.stringify(ev.payload || {});
       if (p.includes("/shared/web/") || p.includes("index.html")) {
@@ -806,10 +1242,8 @@
 
     let lastWave = null;
     state.events.forEach((ev) => {
-      // Filter check
       if (!isEventVisible(ev)) return;
 
-      // Wave header
       if (ev.wave_id && ev.wave_id !== lastWave) {
         lastWave = ev.wave_id;
         const divider = document.createElement("div");
@@ -827,11 +1261,9 @@
   }
 
   function isEventVisible(ev) {
-    // If whisper and radar is off, hide
     if (ev.event_type === "WHISPER" && !state.whisperRadar) {
       return false;
     }
-    // Filter chip check
     if (state.filter !== "all") {
       if (state.filter === "TOOL_CALL") {
         if (ev.event_type !== "TOOL_CALL" && ev.event_type !== "TOOL_RESULT") {
@@ -842,7 +1274,12 @@
           return false;
         }
       } else if (state.filter === "SYSTEM_NOTE") {
-        if (ev.event_type !== "SYSTEM_NOTE" && ev.event_type !== "SEAT_JOINED" && ev.event_type !== "SEAT_REMOVED" && ev.event_type !== "HANDOFF") {
+        if (
+          ev.event_type !== "SYSTEM_NOTE" &&
+          ev.event_type !== "SEAT_JOINED" &&
+          ev.event_type !== "SEAT_REMOVED" &&
+          ev.event_type !== "HANDOFF"
+        ) {
           return false;
         }
       } else if (ev.event_type !== state.filter) {
@@ -860,7 +1297,7 @@
     card.id = `event-${ev.seq_id}`;
 
     let authorName = ev.seat_id || "System";
-    let color = getSeatColor(ev.seat_id);
+    const color = getSeatColor(ev.seat_id);
     let avatarEmoji = "⚡";
 
     const seat = state.seats.find((s) => s.id === ev.seat_id);
@@ -869,7 +1306,6 @@
       avatarEmoji = getAvatarEmoji(seat.role_brief);
     }
 
-    // Specialize by event_type
     if (ev.event_type === "WHISPER") {
       card.classList.add("is-whisper");
       const targetSeats = Array.isArray(ev.target_seats) ? ev.target_seats.join(", ") : "";
@@ -949,7 +1385,6 @@
         </div>
       `;
     } else {
-      // Standard BOARD_POST or SYSTEM_NOTE
       const content = ev.payload?.content || ev.payload?.message || JSON.stringify(ev.payload);
       card.innerHTML = `
         <div class="event-header">
@@ -969,18 +1404,11 @@
   function formatMarkdown(text) {
     if (!text) return "";
     let formatted = escapeHtml(text);
-
-    // Code blocks
     formatted = formatted.replace(/```([\s\S]*?)```/g, "<pre><code>$1</code></pre>");
-    // Inline code
     formatted = formatted.replace(/`([^`]+)`/g, "<code>$1</code>");
-    // Bold
     formatted = formatted.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    // Line breaks
     formatted = formatted.replace(/\n/g, "<br/>");
-    // @mentions highlight
     formatted = formatted.replace(/(@[a-zA-Z0-9_\-]+)/g, '<span class="badge badge-blue">$1</span>');
-
     return formatted;
   }
 
@@ -1023,10 +1451,8 @@
     if (!state.selectedSeatId || !state.currentSessionId) return;
 
     try {
-      // 1. Fetch mind (thoughts & DMs)
       const mindData = await api(`/api/sessions/${state.currentSessionId}/seats/${state.selectedSeatId}/mind`);
 
-      // Render Thoughts
       el.drawerThoughtsList.innerHTML = "";
       if (mindData.thoughts.length === 0) {
         el.drawerThoughtsList.innerHTML = '<div class="empty-state">No thoughts logged for this seat yet.</div>';
@@ -1042,7 +1468,6 @@
         });
       }
 
-      // Render DMs
       el.drawerDmHistory.innerHTML = "";
       if (mindData.dms.length === 0) {
         el.drawerDmHistory.innerHTML = '<div class="empty-state">No direct messages sent to this seat yet.</div>';
@@ -1058,7 +1483,6 @@
         });
       }
 
-      // 2. Fetch private files
       const filesData = await api(`/api/sessions/${state.currentSessionId}/seats/${state.selectedSeatId}/files`);
       el.privateFilesList.innerHTML = "";
       if (filesData.files.length === 0) {
@@ -1159,8 +1583,9 @@
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    // Handle high DPI
     const rect = canvas.parentElement.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
     canvas.width = rect.width * window.devicePixelRatio;
     canvas.height = rect.height * window.devicePixelRatio;
     ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
@@ -1177,7 +1602,6 @@
       return;
     }
 
-    // Nodes in circle
     const centerX = w / 2;
     const centerY = h / 2;
     const radius = Math.min(w, h) * 0.35;
@@ -1191,14 +1615,11 @@
       nodePositions[seat.id] = { x, y, seat };
     });
 
-    // Add Observer Node at center
     nodePositions["Observer"] = { x: centerX, y: centerY, seat: { id: "Observer", display_name: "Observer" } };
 
-    // Draw Edges from events up to current replaySeq
     const maxSeq = state.replaySeq > 0 ? state.replaySeq : Infinity;
     const activeEvents = state.events.filter((e) => e.seq_id <= maxSeq);
 
-    // Aggregate interactions
     const interactions = {};
     activeEvents.forEach((ev) => {
       const src = ev.seat_id || "Observer";
@@ -1214,7 +1635,6 @@
       });
     });
 
-    // Draw links
     Object.values(interactions).forEach((link) => {
       const p1 = nodePositions[link.src];
       const p2 = nodePositions[link.tgt];
@@ -1228,12 +1648,10 @@
       ctx.stroke();
     });
 
-    // Draw Nodes
     Object.entries(nodePositions).forEach(([id, node]) => {
       const isObserver = id === "Observer";
       const color = isObserver ? "#38bdf8" : getSeatColor(id);
 
-      // Outer glow
       ctx.beginPath();
       ctx.arc(node.x, node.y, 20, 0, 2 * Math.PI);
       ctx.fillStyle = "#111827";
@@ -1242,7 +1660,6 @@
       ctx.strokeStyle = color;
       ctx.stroke();
 
-      // Label
       ctx.fillStyle = "#f8fafc";
       ctx.font = "bold 11px sans-serif";
       ctx.textAlign = "center";
@@ -1251,7 +1668,6 @@
       ctx.fillStyle = "#94a3b8";
       ctx.fillText(id, node.x, node.y + 44);
 
-      // Glyph inside node
       ctx.font = "14px sans-serif";
       ctx.fillStyle = "#fff";
       ctx.fillText(isObserver ? "👁️" : "🤖", node.x, node.y + 5);
@@ -1392,8 +1808,8 @@
           ${escapeHtml(JSON.stringify(item.request_summary, null, 2))}
         </div>
         <div style="display: flex; gap: 8px; margin-top: 4px;">
-          <button class="btn btn-sm btn-success btn-fw-approve" data-call-id="${item.id}" style="flex: 1;">✓ 1-Click Approve</button>
-          <button class="btn btn-sm btn-danger btn-fw-reject" data-call-id="${item.id}" style="flex: 1;">✕ Reject</button>
+          <button class="btn btn-sm btn-success btn-fw-approve" type="button" data-call-id="${item.id}" style="flex: 1;">✓ 1-Click Approve</button>
+          <button class="btn btn-sm btn-danger btn-fw-reject" type="button" data-call-id="${item.id}" style="flex: 1;">✕ Reject</button>
         </div>
       `;
 
@@ -1458,7 +1874,7 @@
         <div style="font-size: 10px; font-family: monospace; color: var(--accent-blue); margin-top: auto;">
           ${arena.seat_count} Autonomous Seats &bull; Budget $${arena.budget_limit_usd}
         </div>
-        <button class="btn btn-sm btn-primary" style="margin-top: 6px;">Launch Arena</button>
+        <button class="btn btn-sm btn-primary" type="button" style="margin-top: 6px;">Launch Arena</button>
       `;
       card.querySelector("button").addEventListener("click", () => launchArena(arena.id));
       el.arenasCardsGrid.appendChild(card);
@@ -1598,8 +2014,10 @@
     const text = el.coordinatorInput.value.trim();
     if (!text) return;
 
+    const prevSessionIds = new Set(state.sessions.map((s) => s.id));
     el.coordinatorInput.value = "";
     renderCoordMessage("user", text, [], new Date().toISOString());
+    setCoordinatorActivity(true, "Processing Directive...");
 
     try {
       const payload = {
@@ -1611,25 +2029,45 @@
         body: JSON.stringify(payload),
       });
 
-      renderCoordMessage("coordinator", res.response || res.content || "", res.tool_calls || [], new Date().toISOString());
+      const respText = res.response || res.content || "";
+      state.lastCoordResponseKey = respText.trim();
+      state.lastCoordResponseAt = Date.now();
 
-      if (res.launch_card) {
-        renderLaunchCard(res.launch_card);
+      const toolCalls = Array.isArray(res.tool_calls) ? res.tool_calls : [];
+      const createCall = toolCalls.find((tc) => tc.name === "create_council");
+      const richLaunchCard = (Array.isArray(res.launch_cards) && res.launch_cards[0]) || res.launch_card || null;
+      if (createCall || richLaunchCard) {
+        state.lastLaunchCardKey = JSON.stringify((createCall && createCall.arguments) || richLaunchCard || {});
+        state.lastLaunchCardAt = Date.now();
+      }
+
+      renderCoordMessage("coordinator", respText, toolCalls, new Date().toISOString());
+
+      await loadSessions();
+      setCoordinatorActivity(false);
+
+      const cardArgs = (richLaunchCard && richLaunchCard.seats ? richLaunchCard : null) || (createCall && createCall.arguments) || null;
+      const directSessionId = res.created_session_id || (richLaunchCard && richLaunchCard.session_id) || null;
+      if (cardArgs) {
+        const createdSession = directSessionId
+          ? { id: directSessionId }
+          : findNewlyCreatedSession(prevSessionIds, cardArgs.name || cardArgs.title);
+        renderLaunchCard(cardArgs, createdSession ? createdSession.id : null);
       }
       if (res.handoff_card) {
         renderHandoffCard(res.handoff_card);
       }
 
-      await loadSessions();
       if (state.currentSessionId) {
         await selectSession(state.currentSessionId);
       }
     } catch (e) {
+      setCoordinatorActivity(false);
       renderCoordMessage("coordinator", `[Error] ${e.message}`, [], new Date().toISOString());
     }
   }
 
-  function renderLaunchCard(cardData) {
+  function renderLaunchCard(cardData, createdSessionId = null) {
     if (!el.coordinatorChatStream) return;
     const card = document.createElement("div");
     card.className = "launch-card";
@@ -1642,24 +2080,31 @@
       </div>
     `).join("");
 
+    const actionLabel = createdSessionId ? "Enter Live Council Room →" : "Launch Council Now";
+
     card.innerHTML = `
       <div class="launch-card-header">
-        <span class="launch-card-title">🚀 PROPOSED COUNCIL: ${escapeHtml(cardData.title || cardData.name || "New Council")}</span>
+        <span class="launch-card-title">🚀 ${createdSessionId ? "SPUN UP COUNCIL" : "PROPOSED COUNCIL"}: ${escapeHtml(cardData.title || cardData.name || "New Council")}</span>
         <span class="badge badge-blue">$${Number(cardData.budget_limit_usd || cardData.budget_usd || 10).toFixed(2)}</span>
       </div>
       <p style="font-size:11px; color:#cbd5e1;">${escapeHtml(cardData.objective || "")}</p>
       <div class="launch-seats-grid">
-        <div style="font-size:10px; font-weight:700; color:#94a3b8;">PROPOSED SEAT ROSTER (${seats.length}):</div>
+        <div style="font-size:10px; font-weight:700; color:#94a3b8;">CAST ROSTER (${seats.length}):</div>
         ${seatsHtml}
       </div>
-      <button class="launch-action-btn">
-        <span>Launch Council Now</span>
+      <button class="launch-action-btn" type="button">
+        <span>${actionLabel}</span>
         <span>⚡</span>
       </button>
     `;
 
     card.querySelector(".launch-action-btn").addEventListener("click", async () => {
       try {
+        if (createdSessionId) {
+          closeCoordinatorDrawer();
+          await selectSession(createdSessionId);
+          return;
+        }
         const payload = {
           title: cardData.title || cardData.name,
           objective: cardData.objective,
@@ -1667,8 +2112,8 @@
           seats: seats.map((s, idx) => ({
             id: s.id || `seat_${idx + 1}`,
             display_name: s.display_name || `Seat ${idx + 1}`,
-            provider: s.provider || "anthropic",
-            model_id: s.model_id || "claude-3-7-sonnet-latest",
+            provider: s.provider || "ollama",
+            model_id: s.model_id || "glm-5.3",
             role_brief: s.role_brief || "Autonomous Specialist",
           })),
         };
@@ -1676,8 +2121,9 @@
           method: "POST",
           body: JSON.stringify(payload),
         });
-        await loadSessions();
         if (res.session_id) {
+          await api(`/api/sessions/${res.session_id}/resume`, { method: "POST" }).catch(() => {});
+          await loadSessions();
           await selectSession(res.session_id);
           renderMutationBadge({
             type: "add",
@@ -1715,8 +2161,8 @@
       </div>
       <div class="petition-summary">${escapeHtml(petition.summary || petition.text || "")}</div>
       <div class="petition-actions">
-        <button class="btn btn-xs btn-outline btn-petition-dm">Direct DM</button>
-        <button class="btn btn-xs btn-ghost btn-petition-dismiss">Dismiss</button>
+        <button class="btn btn-xs btn-outline btn-petition-dm" type="button">Direct DM</button>
+        <button class="btn btn-xs btn-ghost btn-petition-dismiss" type="button">Dismiss</button>
       </div>
     `;
 
@@ -1766,8 +2212,8 @@
         <span>Status: ${escapeHtml(handoff.status || "AWAITING_REVIEW")}</span>
       </div>
       <div class="handoff-actions-row">
-        <button class="btn-accept-archive">✓ Accept & Archive</button>
-        <button class="btn-reopen-council">↩ Reopen with Note</button>
+        <button class="btn-accept-archive" type="button">✓ Accept &amp; Archive</button>
+        <button class="btn-reopen-council" type="button">↩ Reopen with Note</button>
       </div>
     `;
 
@@ -1862,12 +2308,23 @@
 
   function handleCoordinatorWsMessage(msg) {
     switch (msg.type) {
-      case "COORDINATOR_MESSAGE":
+      case "COORDINATOR_MESSAGE": {
+        const key = (msg.content || "").trim();
+        if (key && key === state.lastCoordResponseKey && Date.now() - state.lastCoordResponseAt < 4000) {
+          break;
+        }
         renderCoordMessage("coordinator", msg.content, msg.tool_calls || [], msg.timestamp);
         break;
-      case "LAUNCH_CARD":
-        renderLaunchCard(msg.card || msg);
+      }
+      case "LAUNCH_CARD": {
+        const card = msg.card || msg;
+        const cKey = JSON.stringify(card || {});
+        if (cKey && cKey === state.lastLaunchCardKey && Date.now() - state.lastLaunchCardAt < 4000) {
+          break;
+        }
+        renderLaunchCard(card);
         break;
+      }
       case "MUTATION_BADGE":
         renderMutationBadge(msg);
         loadSessions();
@@ -1880,7 +2337,7 @@
         loadSessions();
         break;
       case "CLOSING_WINDOW":
-      case "AWAITING_REVIEW":
+      case "AWAITING_REVIEW": {
         const sMatch = state.sessions.find((s) => s.id === msg.session_id);
         if (sMatch) sMatch.status = msg.status || msg.type;
         if (state.currentSession && state.currentSession.id === msg.session_id) {
@@ -1896,7 +2353,9 @@
           updateClosingBanner();
         }
         renderCouncilSwitcher();
+        renderStudioSessions();
         break;
+      }
       default:
         break;
     }
@@ -1905,8 +2364,8 @@
   async function executeHotAddSeat() {
     if (!state.currentSessionId) return;
     const name = el.hotAddName ? el.hotAddName.value.trim() : "Specialist";
-    const provider = el.hotAddProvider ? el.hotAddProvider.value : "anthropic";
-    const model = el.hotAddModel ? el.hotAddModel.value.trim() : "claude-3-7-sonnet-latest";
+    const provider = el.hotAddProvider ? el.hotAddProvider.value : "ollama";
+    const model = el.hotAddModel ? el.hotAddModel.value.trim() : "glm-5.3";
     const brief = el.hotAddBrief ? el.hotAddBrief.value.trim() : "Autonomous Specialist";
 
     try {
@@ -1956,6 +2415,32 @@
   // =========================================================================
 
   function setupEventListeners() {
+    // Brand & +New/Architect -> Starting Coordinator Studio
+    el.btnBrandStudio?.addEventListener("click", () => openStudioView(true));
+    el.btnNewSession.addEventListener("click", () => openStudioView(false));
+
+    // Studio Controls
+    el.btnStudioArchitect?.addEventListener("click", architectCouncilFromStudio);
+    el.studioPromptInput?.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        architectCouncilFromStudio();
+      }
+    });
+    el.btnStudioArenas?.addEventListener("click", () => openModal("arenas-modal"));
+    el.btnStudioManual?.addEventListener("click", () => openModal("new-session-modal"));
+    el.btnStudioDrawer?.addEventListener("click", openCoordinatorDrawer);
+    el.btnStudioRefreshSessions?.addEventListener("click", loadSessions);
+
+    document.querySelectorAll(".studio-example-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        if (el.studioPromptInput) {
+          el.studioPromptInput.value = chip.dataset.prompt || "";
+          el.studioPromptInput.focus();
+        }
+      });
+    });
+
     // Session Picker
     el.sessionSelect.addEventListener("change", (e) => selectSession(e.target.value));
 
@@ -1980,7 +2465,6 @@
       openModal("fork-modal");
     });
 
-    el.btnNewSession.addEventListener("click", () => openModal("new-session-modal"));
     el.btnArenasModal.addEventListener("click", () => openModal("arenas-modal"));
 
     // Firewall Pill

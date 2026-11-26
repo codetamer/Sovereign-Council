@@ -12,18 +12,18 @@
   <!-- ========================================================================= -->
   <header id="god-bar">
     <div class="god-brand">
-      <div class="logo-badge">
+      <button id="btn-brand-studio" class="logo-badge logo-btn" type="button" title="Return to Starting Coordinator Studio">
         <span class="logo-glyph">⬡</span>
         <div class="logo-text">
           <span class="brand-title">SOVEREIGN COUNCIL</span>
           <span class="brand-sub">OBSERVER GOD-VIEW // KERNEL v1.0</span>
         </div>
-      </div>
+      </button>
 
       <div class="session-picker-wrap">
         <div class="council-switcher-dropdown">
-          <button id="btn-council-switcher" class="btn btn-sm btn-outline switcher-btn" title="Switch Council">
-            <span class="switcher-dot status-dot running"></span>
+          <button id="btn-council-switcher" class="btn btn-sm btn-outline switcher-btn" type="button" title="Switch Council">
+            <span class="switcher-dot status-dot paused"></span>
             <span id="current-council-label" class="switcher-text">Select Council</span>
             <span class="switcher-arrow">▾</span>
           </button>
@@ -41,35 +41,39 @@
         <select id="session-select" aria-label="Select Session" style="display: none;">
           <option value="">Loading sessions...</option>
         </select>
-        <button id="btn-new-session" class="btn btn-sm btn-outline" title="Create a new council session">+ New</button>
-        <button id="btn-arenas-modal" class="btn btn-sm btn-primary" title="Browse and launch starter arenas">⚡ Arenas</button>
+        <button id="btn-new-session" class="btn btn-sm btn-outline" type="button" title="Open Council Architect Studio (+ New Council)">+ New / Architect</button>
+        <button id="btn-arenas-modal" class="btn btn-sm btn-primary" type="button" title="Browse and launch starter arenas">⚡ Arenas</button>
       </div>
     </div>
 
     <!-- Transport Controls -->
     <div class="transport-controls">
-      <button id="btn-resume" class="btn btn-icon btn-success" title="Play / Resume Council Autonomous Loop">▶</button>
-      <button id="btn-pause" class="btn btn-icon btn-secondary" title="Pause Council Execution">⏸</button>
-      <button id="btn-step" class="btn btn-icon btn-outline" title="Step 1 Wave / Micro-batch">⏭ Step</button>
-      <button id="btn-fork-modal" class="btn btn-sm btn-warning" title="Time-Travel Fork at Selected Event">🔱 Fork Timeline</button>
+      <div class="transport-btn-group">
+        <button id="btn-resume" class="btn btn-icon btn-success" type="button" title="Play / Resume Council Autonomous Loop">▶</button>
+        <button id="btn-pause" class="btn btn-icon btn-secondary" type="button" title="Pause Council Execution">⏸</button>
+        <button id="btn-step" class="btn btn-sm btn-outline" type="button" title="Step 1 Wave / Micro-batch">⏭ Step</button>
+        <button id="btn-fork-modal" class="btn btn-sm btn-warning" type="button" title="Time-Travel Fork at Selected Event">🔱 Fork</button>
+      </div>
       <div class="status-pill" id="session-status-pill">
         <span class="status-dot paused"></span>
-        <span id="session-status-text">PAUSED</span>
+        <span id="session-status-text">ARCHITECT</span>
       </div>
     </div>
 
     <!-- Live Telemetry & God Indicators -->
     <div class="god-telemetry">
-      <div class="telemetry-item" title="Live bwrap Linux namespace execution status">
+      <div class="telemetry-item telemetry-pill" title="Live bwrap Linux namespace execution status">
         <span class="indicator-dot" id="bwrap-indicator"></span>
         <span class="telemetry-label">SANDBOX</span>
       </div>
 
       <div class="telemetry-item spend-meter-wrap" title="Live USD spend vs hard budget cap">
         <div class="spend-header">
-          <span class="spend-title">SPEND:</span>
-          <span id="live-spend-val">$0.000</span>
-          <span class="spend-limit">/ <span id="budget-limit-val">$10.00</span></span>
+          <span class="spend-title">SPEND</span>
+          <span class="spend-values">
+            <span id="live-spend-val">$0.000</span>
+            <span class="spend-limit">/ <span id="budget-limit-val">$10.00</span></span>
+          </span>
         </div>
         <div class="spend-bar-bg">
           <div id="spend-bar-fill" class="spend-bar-fill" style="width: 0%;"></div>
@@ -83,26 +87,114 @@
       </div>
 
       <!-- Coordinator Command Drawer Toggle Button -->
-      <button id="btn-coordinator-toggle" class="btn btn-sm btn-accent coord-toggle-btn" title="Open Coordinator Command Plane (Ctrl+K)">
+      <button id="btn-coordinator-toggle" class="btn btn-sm btn-accent coord-toggle-btn" type="button" title="Coordinator: Idle (Dormant · 0 tokens) — Open Control-Plane (Ctrl+K)">
         <span class="coord-icon">⚡</span>
         <span class="coord-btn-text">COORDINATOR</span>
+        <span id="god-coord-dormancy" class="coord-dormant-pill">Idle · 0t</span>
         <span id="coord-badge" class="badge badge-purple" style="display: none;">0</span>
       </button>
+    </div>
 
-      <!-- View Navigation Tabs -->
-      <div class="nav-view-group">
-        <button class="nav-tab active" data-view="deck">God-Deck</button>
-        <button class="nav-tab" data-view="graph">Interaction Graph</button>
-        <button class="nav-tab" data-view="git">Git Diff Ledger</button>
-        <button class="nav-tab" data-view="firewall">Risk Firewall</button>
+    <!-- View Navigation Tabs -->
+    <nav class="nav-view-group" aria-label="Workspace Views">
+      <button class="nav-tab" data-view="deck" type="button">God-Deck</button>
+      <button class="nav-tab" data-view="graph" type="button">Interaction Graph</button>
+      <button class="nav-tab" data-view="git" type="button">Git Diff Ledger</button>
+      <button class="nav-tab" data-view="firewall" type="button">Risk Firewall</button>
+    </nav>
+  </header>
+
+  <!-- ========================================================================= -->
+  <!-- Entry View: Starting Coordinator & Council Architect Studio               -->
+  <!-- ========================================================================= -->
+  <section id="view-studio" class="view-panel active">
+    <div class="studio-scroll-container">
+      <div class="studio-shell">
+        <!-- Hero & Coordinator Status -->
+        <div class="studio-hero">
+          <div class="studio-hero-left">
+            <div class="studio-eyebrow">
+              <span class="studio-eyebrow-hex">⬡</span>
+              <span>STARTING COORDINATOR · COUNCIL ARCHITECT</span>
+            </div>
+            <h1 class="studio-title">Spin up an autonomous council from a single brief.</h1>
+            <p class="studio-subtitle">
+              Describe what your council should investigate, build, or verify. The Starting Coordinator casts diverse members, epistemic roles, model families, and an objective—then enters zero-token dormancy.
+            </p>
+          </div>
+          <div class="studio-hero-status">
+            <div id="studio-coord-status-pill" class="coord-dormancy-banner is-dormant">
+              <span class="dormancy-dot"></span>
+              <div class="dormancy-copy">
+                <span id="studio-coord-status-text" class="dormancy-title">Coordinator: Idle (Dormant · 0 tokens)</span>
+                <span id="studio-coord-model-text" class="dormancy-sub">Model: glm-5.3 · ollama</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Prompt Composer Card -->
+        <div class="studio-composer-card">
+          <div class="studio-card-topbar">
+            <span class="studio-card-label">COUNCIL BRIEF &amp; OBJECTIVE</span>
+            <div class="studio-budget-control">
+              <label for="studio-budget-input">Budget Cap ($ USD)</label>
+              <input id="studio-budget-input" type="number" class="form-input studio-budget-input" value="10.00" min="1" step="1" />
+            </div>
+          </div>
+
+          <textarea
+            id="studio-prompt-input"
+            class="studio-textarea"
+            rows="4"
+            placeholder="Tell the Starting Coordinator what this council is about (e.g., 'Build an interactive orbital physics sandbox in /shared/web/ with automated browser QA', or 'Audit our tokenomics model for edge-case exploits')... [Ctrl/Cmd + Enter]"
+          ></textarea>
+
+          <div class="studio-examples-row">
+            <span class="examples-label">Blueprints:</span>
+            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat council to design, build, and browser-verify an interactive cyberpunk synthwave visualizer web app in /shared/web/.">🎮 Interactive Web App Studio</button>
+            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat adversarial security council to design a zero-trust API gateway, write threat tests, and audit all edge cases in /shared/.">🛡️ Adversarial Security Audit</button>
+            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat quantitative research council to prototype and backtest a mean-reversion statistical arbitrage model with strict tail-risk invariants.">📊 Quant &amp; Risk Council</button>
+            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat formal engineering council to implement and benchmark a lock-free rate limiter with rigorous unit and stress tests in /shared/.">📐 Systems &amp; Benchmarks</button>
+          </div>
+
+          <div class="studio-composer-actions">
+            <div class="studio-secondary-actions">
+              <button id="btn-studio-arenas" class="btn btn-sm btn-outline" type="button">⚡ Starter Arenas</button>
+              <button id="btn-studio-manual" class="btn btn-sm btn-ghost" type="button">⚙ Manual Blank Council</button>
+              <button id="btn-studio-drawer" class="btn btn-sm btn-ghost" type="button">💬 Coordinator Chat</button>
+            </div>
+            <button id="btn-studio-architect" class="btn btn-primary studio-launch-btn" type="button">
+              <span>Ask Coordinator to Spin Up Council</span>
+              <span>⚡</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Live Architecting & Cast Preview Stage -->
+        <div id="studio-cast-stage" class="studio-cast-stage" style="display: none;"></div>
+
+        <!-- Existing Councils Directory -->
+        <div id="studio-sessions-section" class="studio-sessions-section">
+          <div class="studio-section-header">
+            <div class="studio-section-title-group">
+              <h2>EXISTING COUNCILS</h2>
+              <span id="studio-sessions-count" class="badge badge-dim">0 councils</span>
+            </div>
+            <button id="btn-studio-refresh-sessions" class="btn btn-xs btn-ghost" type="button">↻ Refresh</button>
+          </div>
+          <div id="studio-sessions-grid" class="studio-sessions-grid">
+            <div class="empty-state">Loading council sessions...</div>
+          </div>
+        </div>
       </div>
     </div>
-  </header>
+  </section>
 
   <!-- ========================================================================= -->
   <!-- Main View: God-Deck (3-Column Split View)                                 -->
   <!-- ========================================================================= -->
-  <main id="view-deck" class="view-panel active">
+  <main id="view-deck" class="view-panel">
     <!-- LEFT PANEL: Members Roster & Quick Controls -->
     <aside id="left-roster" class="column-panel">
       <div class="panel-header">
@@ -111,8 +203,8 @@
           <span id="roster-seat-count" class="badge badge-dim">0 seats</span>
         </div>
         <div class="panel-header-actions">
-          <button id="btn-hot-add-seat-trigger" class="btn btn-xs btn-outline" title="Hot-add a new seat to council">+ Seat</button>
-          <button id="btn-refresh-roster" class="btn btn-xs btn-ghost" title="Refresh seat states">↻</button>
+          <button id="btn-hot-add-seat-trigger" class="btn btn-xs btn-outline" type="button" title="Hot-add a new seat to council">+ Seat</button>
+          <button id="btn-refresh-roster" class="btn btn-xs btn-ghost" type="button" title="Refresh seat states">↻</button>
         </div>
       </div>
 
@@ -134,29 +226,31 @@
       <!-- Board Header & Filter Bar -->
       <div class="panel-header board-controls-bar">
         <div class="board-filters">
-          <button class="filter-chip active" data-filter="all">All Events</button>
-          <button class="filter-chip" data-filter="BOARD_POST">Board Posts</button>
-          <button class="filter-chip" data-filter="WHISPER">Whispers</button>
-          <button class="filter-chip" data-filter="TOOL_CALL">Tool Runs</button>
-          <button class="filter-chip" data-filter="SYSTEM_NOTE">System</button>
+          <button class="filter-chip active" data-filter="all" type="button">All Events</button>
+          <button class="filter-chip" data-filter="BOARD_POST" type="button">Board Posts</button>
+          <button class="filter-chip" data-filter="WHISPER" type="button">Whispers</button>
+          <button class="filter-chip" data-filter="TOOL_CALL" type="button">Tool Runs</button>
+          <button class="filter-chip" data-filter="SYSTEM_NOTE" type="button">System</button>
         </div>
 
-        <!-- Whisper Radar Toggle Switch -->
-        <div class="whisper-radar-toggle" title="Toggle Whisper Radar: view secret seat-to-seat negotiations with lock badges">
-          <label class="switch-wrap">
-            <input type="checkbox" id="toggle-whisper-radar" checked />
-            <span class="slider round"></span>
-          </label>
-          <span class="radar-label">
-            <span class="lock-icon">🔒</span> Whisper Radar
-          </span>
-        </div>
+        <div class="board-right-controls">
+          <!-- Whisper Radar Toggle Switch -->
+          <div class="whisper-radar-toggle" title="Toggle Whisper Radar: view secret seat-to-seat negotiations with lock badges">
+            <label class="switch-wrap">
+              <input type="checkbox" id="toggle-whisper-radar" checked />
+              <span class="slider round"></span>
+            </label>
+            <span class="radar-label">
+              <span class="lock-icon">🔒</span> Whisper Radar
+            </span>
+          </div>
 
-        <div class="board-actions">
-          <label class="autoscroll-label">
-            <input type="checkbox" id="chk-autoscroll" checked /> Auto-scroll
-          </label>
-          <button id="btn-clear-feed" class="btn btn-xs btn-ghost" title="Clear board view">Clear</button>
+          <div class="board-actions">
+            <label class="autoscroll-label">
+              <input type="checkbox" id="chk-autoscroll" checked /> Auto-scroll
+            </label>
+            <button id="btn-clear-feed" class="btn btn-xs btn-ghost" type="button" title="Clear board view">Clear</button>
+          </div>
         </div>
       </div>
 
@@ -173,9 +267,9 @@
           </div>
         </div>
         <div class="banner-actions" id="closing-banner-actions">
-          <button id="btn-banner-view-handoff" class="btn btn-xs btn-primary">Review Handoff</button>
-          <button id="btn-banner-accept" class="btn btn-xs btn-success">Accept & Archive</button>
-          <button id="btn-banner-reopen" class="btn btn-xs btn-warning">Reopen with Note</button>
+          <button id="btn-banner-view-handoff" class="btn btn-xs btn-primary" type="button">Review Handoff</button>
+          <button id="btn-banner-accept" class="btn btn-xs btn-success" type="button">Accept &amp; Archive</button>
+          <button id="btn-banner-reopen" class="btn btn-xs btn-warning" type="button">Reopen with Note</button>
         </div>
       </div>
 
@@ -195,7 +289,6 @@
             <span class="mention-label">Wake Target:</span>
             <select id="broadcast-mention-target" aria-label="Mention Target">
               <option value="ALL">@all (Wake Whole Council)</option>
-              <!-- Populated dynamically with @seat_1, @seat_2, etc. -->
             </select>
           </div>
         </div>
@@ -205,7 +298,7 @@
             rows="2"
             placeholder="Broadcast message to the council board (wakes council)... [Cmd/Ctrl + Enter to send]"
           ></textarea>
-          <button id="btn-send-broadcast" class="btn btn-primary btn-send">
+          <button id="btn-send-broadcast" class="btn btn-primary btn-send" type="button">
             <span>Broadcast</span>
             <span class="btn-kbd">↵</span>
           </button>
@@ -218,17 +311,17 @@
       <!-- Right Pane Tabs -->
       <div class="panel-header stage-header-tabs">
         <div class="tab-button-group">
-          <button class="stage-tab active" data-tab="stage">
+          <button class="stage-tab active" data-tab="stage" type="button">
             <span class="tab-dot"></span> Live Stage (/shared/web/)
           </button>
-          <button class="stage-tab" data-tab="files">
-            <span>📁 Shared Files & Tools</span>
+          <button class="stage-tab" data-tab="files" type="button">
+            <span>📁 Shared Files &amp; Tools</span>
           </button>
         </div>
 
         <div class="stage-quick-actions" id="stage-actions-bar">
-          <button id="btn-stage-reload" class="btn btn-xs btn-outline" title="Reload Stage Iframe">↻ Reload</button>
-          <button id="btn-stage-popout" class="btn btn-xs btn-ghost" title="Open Stage in New Browser Window">↗ Open</button>
+          <button id="btn-stage-reload" class="btn btn-xs btn-outline" type="button" title="Reload Stage Iframe">↻ Reload</button>
+          <button id="btn-stage-popout" class="btn btn-xs btn-ghost" type="button" title="Open Stage in New Browser Window">↗ Open</button>
         </div>
       </div>
 
@@ -245,7 +338,7 @@
           <div class="files-tree-panel">
             <div class="tree-header">
               <span>SHARED TREE</span>
-              <button id="btn-refresh-tree" class="btn btn-xs btn-ghost">↻</button>
+              <button id="btn-refresh-tree" class="btn btn-xs btn-ghost" type="button">↻</button>
             </div>
             <ul id="shared-tree-list" class="file-tree-list">
               <li class="file-item dim">Loading files...</li>
@@ -254,7 +347,7 @@
           <div class="files-preview-panel">
             <div class="preview-header">
               <span id="preview-filepath">No file selected</span>
-              <button id="btn-copy-file" class="btn btn-xs btn-ghost">Copy</button>
+              <button id="btn-copy-file" class="btn btn-xs btn-ghost" type="button">Copy</button>
             </div>
             <pre id="preview-content" class="code-preview"><code>Select a file from /shared/ to inspect content.</code></pre>
           </div>
@@ -270,11 +363,11 @@
     <div class="graph-view-container">
       <div class="graph-top-bar">
         <div class="graph-title-group">
-          <h2>COUNCIL INTERACTION NETWORK & CONVERGENCE REPLAY</h2>
+          <h2>COUNCIL INTERACTION NETWORK &amp; CONVERGENCE REPLAY</h2>
           <p>Directed communication vectors: Public mentions (cyan), Whispers (purple), Shared file edits (emerald).</p>
         </div>
         <div class="graph-controls">
-          <button id="btn-reset-graph" class="btn btn-sm btn-outline">Center Graph</button>
+          <button id="btn-reset-graph" class="btn btn-sm btn-outline" type="button">Center Graph</button>
         </div>
       </div>
 
@@ -285,7 +378,7 @@
       <!-- Timeline Replay Slider -->
       <div class="timeline-replay-bar">
         <div class="replay-controls">
-          <button id="btn-replay-play" class="btn btn-sm btn-outline">▶ Play Replay</button>
+          <button id="btn-replay-play" class="btn btn-sm btn-outline" type="button">▶ Play Replay</button>
           <span class="replay-seq-display">Event <strong id="replay-curr-seq">0</strong> of <strong id="replay-max-seq">0</strong></span>
         </div>
         <input type="range" id="replay-slider" min="0" max="0" value="0" class="replay-range" />
@@ -301,7 +394,7 @@
       <div class="git-sidebar">
         <div class="git-sidebar-header">
           <h3>GIT COMMITS (/shared/)</h3>
-          <button id="btn-refresh-git" class="btn btn-xs btn-ghost">↻</button>
+          <button id="btn-refresh-git" class="btn btn-xs btn-ghost" type="button">↻</button>
         </div>
         <div id="git-commits-list" class="git-commits-stream">
           <div class="empty-state">Loading commits...</div>
@@ -327,10 +420,10 @@
     <div class="firewall-view-container">
       <div class="fw-section-header">
         <div class="fw-title-group">
-          <h2>EXECUTION RISK FIREWALL & AUDIT LOG</h2>
+          <h2>EXECUTION RISK FIREWALL &amp; AUDIT LOG</h2>
           <p>Host-side gate for Tier 3 external bridges (market orders, real-world writes, MCP actions).</p>
         </div>
-        <button id="btn-refresh-fw" class="btn btn-sm btn-outline">↻ Refresh</button>
+        <button id="btn-refresh-fw" class="btn btn-sm btn-outline" type="button">↻ Refresh</button>
       </div>
 
       <!-- Pending Approval Cards -->
@@ -383,14 +476,14 @@
           <span class="drawer-sub" id="drawer-seat-details">seat_1 &bull; model</span>
         </div>
       </div>
-      <button id="btn-close-drawer" class="btn btn-icon btn-ghost">✕</button>
+      <button id="btn-close-drawer" class="btn btn-icon btn-ghost" type="button">✕</button>
     </div>
 
     <!-- Drawer Tabs -->
     <div class="drawer-tab-bar">
-      <button class="drawer-tab active" data-dtab="thoughts">Thoughts Stream</button>
-      <button class="drawer-tab" data-dtab="files">Private Files (/private/)</button>
-      <button class="drawer-tab" data-dtab="dm">Direct 1-on-1 DM</button>
+      <button class="drawer-tab active" data-dtab="thoughts" type="button">Thoughts Stream</button>
+      <button class="drawer-tab" data-dtab="files" type="button">Private Files (/private/)</button>
+      <button class="drawer-tab" data-dtab="dm" type="button">Direct 1-on-1 DM</button>
     </div>
 
     <!-- Drawer Content: Thoughts -->
@@ -405,7 +498,7 @@
       <div class="private-files-wrapper">
         <div class="private-tree-header">
           <span>PRIVATE WORKSPACE FILES</span>
-          <button id="btn-refresh-private-files" class="btn btn-xs btn-ghost">↻</button>
+          <button id="btn-refresh-private-files" class="btn btn-xs btn-ghost" type="button">↻</button>
         </div>
         <ul id="private-files-list" class="file-tree-list">
           <li class="file-item dim">Loading private files...</li>
@@ -431,7 +524,7 @@
         </div>
         <div class="dm-composer">
           <textarea id="dm-input-text" rows="3" placeholder="Type private instruction to this seat..."></textarea>
-          <button id="btn-send-dm" class="btn btn-primary">Send Private DM</button>
+          <button id="btn-send-dm" class="btn btn-primary" type="button">Send Private DM</button>
         </div>
       </div>
     </div>
@@ -446,22 +539,22 @@
       <div class="coordinator-meta">
         <span class="coord-avatar-badge">⚡</span>
         <div class="coord-title-wrap">
-          <h3 id="coord-drawer-title">COORDINATOR & ARCHITECT</h3>
-          <span class="drawer-sub">Constitutional Control-Plane // Zero-Token Dormant</span>
+          <h3 id="coord-drawer-title">COORDINATOR &amp; ARCHITECT</h3>
+          <span id="coord-drawer-sub" class="drawer-sub">Coordinator: Idle (Dormant · 0 tokens)</span>
         </div>
       </div>
       <div class="coord-header-actions">
-        <button id="btn-coord-history-refresh" class="btn btn-icon btn-ghost" title="Reload Conversation History">↻</button>
-        <button id="btn-close-coordinator" class="btn btn-icon btn-ghost" title="Close Drawer">✕</button>
+        <button id="btn-coord-history-refresh" class="btn btn-icon btn-ghost" type="button" title="Reload Conversation History">↻</button>
+        <button id="btn-close-coordinator" class="btn btn-icon btn-ghost" type="button" title="Close Drawer">✕</button>
       </div>
     </div>
 
     <div class="coordinator-status-strip">
       <div class="coord-status-indicator">
-        <span class="status-dot running"></span>
+        <span id="coord-drawer-dot" class="status-dot running"></span>
         <span id="coord-session-focus">Session: None (Global)</span>
       </div>
-      <span class="coord-status-mode badge badge-purple">Autonomous Architect</span>
+      <span id="coord-drawer-dormancy-badge" class="coord-status-mode badge badge-purple">Idle · Dormant · 0 tokens</span>
     </div>
 
     <!-- Coordinator Chat Stream & Cards -->
@@ -473,9 +566,9 @@
         </div>
         <p>I operate at the control-plane: designing councils, dynamically adding or retiring seats, dropping files into councils, and presenting executive handoff reviews.</p>
         <div class="quick-prompts">
-          <button class="quick-prompt-btn" data-prompt="Create a 3-seat council to optimize our database performance with a $10 budget.">"Create DB optimization council"</button>
-          <button class="quick-prompt-btn" data-prompt="Inspect the current active council status and seat activities.">"Inspect active council"</button>
-          <button class="quick-prompt-btn" data-prompt="Add an adversarial security auditor seat to the current council.">"Hot-add auditor seat"</button>
+          <button class="quick-prompt-btn" type="button" data-prompt="Create a 3-seat council to optimize our database performance with a $10 budget.">"Create DB optimization council"</button>
+          <button class="quick-prompt-btn" type="button" data-prompt="Inspect the current active council status and seat activities.">"Inspect active council"</button>
+          <button class="quick-prompt-btn" type="button" data-prompt="Add an adversarial security auditor seat to the current council.">"Hot-add auditor seat"</button>
         </div>
       </div>
     </div>
@@ -492,7 +585,7 @@
       ></textarea>
       <div class="composer-controls">
         <span class="composer-hint">Press Ctrl+Enter to send</span>
-        <button id="btn-send-coordinator" class="btn btn-primary btn-send">
+        <button id="btn-send-coordinator" class="btn btn-primary btn-send" type="button">
           <span>Send</span>
           <span class="btn-kbd">↵</span>
         </button>
@@ -507,11 +600,11 @@
     <div class="modal-box modal-lg">
       <div class="modal-header">
         <h3>⚡ Starter Arenas (Ready-To-Run Councils)</h3>
-        <button class="btn btn-xs btn-ghost modal-close-btn" data-modal="arenas-modal">✕</button>
+        <button class="btn btn-xs btn-ghost modal-close-btn" type="button" data-modal="arenas-modal">✕</button>
       </div>
       <div class="modal-body">
         <p class="dim">Launch a specialized sovereign council pre-configured for high-impact domains:</p>
-        <div id="provider-readiness-banner" class="dim" style="margin-bottom: 10px; font-size: 12px;"></div>
+        <div id="provider-readiness-banner" class="provider-readiness-pill"></div>
         <div id="arenas-cards-grid" class="arenas-grid">
           <div class="empty-state">Loading arena configurations...</div>
         </div>
@@ -526,25 +619,25 @@
     <div class="modal-box">
       <div class="modal-header">
         <h3>Create New Sovereign Council Session</h3>
-        <button class="btn btn-xs btn-ghost modal-close-btn" data-modal="new-session-modal">✕</button>
+        <button class="btn btn-xs btn-ghost modal-close-btn" type="button" data-modal="new-session-modal">✕</button>
       </div>
       <div class="modal-body">
         <div class="form-group">
-          <label>Council Title</label>
+          <label for="new-session-title">Council Title</label>
           <input type="text" id="new-session-title" class="form-input" value="Autonomous Synthesis Council" />
         </div>
         <div class="form-group">
-          <label>Objective</label>
+          <label for="new-session-objective">Objective</label>
           <textarea id="new-session-objective" class="form-input" rows="3">Collaborate autonomously to analyze inputs, produce verified solutions, co-code in /shared/, and verify results.</textarea>
         </div>
         <div class="form-group">
-          <label>Hard Budget Cap ($ USD)</label>
+          <label for="new-session-budget">Hard Budget Cap ($ USD)</label>
           <input type="number" id="new-session-budget" class="form-input" value="10.00" step="1.0" min="1.0" />
         </div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-secondary modal-close-btn" data-modal="new-session-modal">Cancel</button>
-        <button id="btn-confirm-create-session" class="btn btn-primary">Initialize Council</button>
+        <button class="btn btn-secondary modal-close-btn" type="button" data-modal="new-session-modal">Cancel</button>
+        <button id="btn-confirm-create-session" class="btn btn-primary" type="button">Initialize Council</button>
       </div>
     </div>
   </div>
@@ -556,22 +649,22 @@
     <div class="modal-box">
       <div class="modal-header">
         <h3>🔱 Time-Travel Fork Session</h3>
-        <button class="btn btn-xs btn-ghost modal-close-btn" data-modal="fork-modal">✕</button>
+        <button class="btn btn-xs btn-ghost modal-close-btn" type="button" data-modal="fork-modal">✕</button>
       </div>
       <div class="modal-body">
         <p class="dim">Clone session state, events up to target event seq_id, and checkout the exact git commit in /shared/.</p>
         <div class="form-group">
-          <label>Target Event Sequence ID (seq_id)</label>
+          <label for="fork-target-seq">Target Event Sequence ID (seq_id)</label>
           <input type="number" id="fork-target-seq" class="form-input" value="1" min="1" />
         </div>
         <div class="form-group">
-          <label>Forked Session Title</label>
+          <label for="fork-session-title">Forked Session Title</label>
           <input type="text" id="fork-session-title" class="form-input" placeholder="Forked Timeline Alpha" />
         </div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-secondary modal-close-btn" data-modal="fork-modal">Cancel</button>
-        <button id="btn-confirm-fork" class="btn btn-warning">Fork Timeline</button>
+        <button class="btn btn-secondary modal-close-btn" type="button" data-modal="fork-modal">Cancel</button>
+        <button id="btn-confirm-fork" class="btn btn-warning" type="button">Fork Timeline</button>
       </div>
     </div>
   </div>
@@ -583,16 +676,16 @@
     <div class="modal-box">
       <div class="modal-header">
         <h3>➕ Hot-Add Seat to Council</h3>
-        <button class="btn btn-xs btn-ghost modal-close-btn" data-modal="hot-add-seat-modal">✕</button>
+        <button class="btn btn-xs btn-ghost modal-close-btn" type="button" data-modal="hot-add-seat-modal">✕</button>
       </div>
       <div class="modal-body">
         <p class="dim">Provision an isolated bwrap Linux namespace and private workspace dynamically for this new seat.</p>
         <div class="form-group">
-          <label>Display Name</label>
+          <label for="hot-add-name">Display Name</label>
           <input type="text" id="hot-add-name" class="form-input" placeholder="e.g. Auditor" value="Specialist" />
         </div>
         <div class="form-group">
-          <label>Provider</label>
+          <label for="hot-add-provider">Provider</label>
           <select id="hot-add-provider" class="form-input">
             <option value="ollama">Ollama Cloud / Local</option>
             <option value="anthropic">Anthropic</option>
@@ -603,18 +696,18 @@
           </select>
         </div>
         <div class="form-group">
-          <label>Model ID</label>
+          <label for="hot-add-model">Model ID</label>
           <input type="text" id="hot-add-model" list="hot-add-models-list" class="form-input" value="glm-5.3" />
           <datalist id="hot-add-models-list"></datalist>
         </div>
         <div class="form-group">
-          <label>Role Brief (Epistemic Lens)</label>
+          <label for="hot-add-brief">Role Brief (Epistemic Lens)</label>
           <textarea id="hot-add-brief" class="form-input" rows="3" placeholder="Define domain expertise and epistemic perspective (e.g., Adversarial security verification)...">Adversarial Verification and Security Analysis</textarea>
         </div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-secondary modal-close-btn" data-modal="hot-add-seat-modal">Cancel</button>
-        <button id="btn-confirm-hot-add-seat" class="btn btn-primary">Hot-Add Seat</button>
+        <button class="btn btn-secondary modal-close-btn" type="button" data-modal="hot-add-seat-modal">Cancel</button>
+        <button id="btn-confirm-hot-add-seat" class="btn btn-primary" type="button">Hot-Add Seat</button>
       </div>
     </div>
   </div>
@@ -626,18 +719,18 @@
     <div class="modal-box">
       <div class="modal-header">
         <h3>↩ Reopen Council</h3>
-        <button class="btn btn-xs btn-ghost modal-close-btn" data-modal="reopen-council-modal">✕</button>
+        <button class="btn btn-xs btn-ghost modal-close-btn" type="button" data-modal="reopen-council-modal">✕</button>
       </div>
       <div class="modal-body">
         <p class="dim">Provide instructions or feedback to the council seats upon reopening:</p>
         <div class="form-group">
-          <label>Reopening Note / Feedback</label>
+          <label for="reopen-note-input">Reopening Note / Feedback</label>
           <textarea id="reopen-note-input" class="form-input" rows="3" placeholder="E.g., Invariant #3 failed verification. Please fix edge case in payment processing."></textarea>
         </div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-secondary modal-close-btn" data-modal="reopen-council-modal">Cancel</button>
-        <button id="btn-confirm-reopen" class="btn btn-warning">Reopen Council</button>
+        <button class="btn btn-secondary modal-close-btn" type="button" data-modal="reopen-council-modal">Cancel</button>
+        <button id="btn-confirm-reopen" class="btn btn-warning" type="button">Reopen Council</button>
       </div>
     </div>
   </div>

@@ -13,6 +13,7 @@ Implements:
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
@@ -156,6 +157,68 @@ def project_visible_events(events: Sequence[Event], seat_id: str) -> List[Event]
 # Pointer-First Workspace & Toolbox Manifest
 # ---------------------------------------------------------------------------
 
+_IGNORED_MANIFEST_DIRS = {
+    ".git",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    "dist",
+    "build",
+}
+_BINARY_MANIFEST_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".bmp",
+    ".pdf", ".db", ".sqlite", ".sqlite3", ".zip", ".tar", ".gz", ".whl", ".bin", ".pyc",
+}
+
+
+def _collect_manifest_entries(
+    root_dir: Path,
+    skip_prefixes: Tuple[str, ...] = (),
+) -> List[str]:
+    """Walk root_dir efficiently with directory pruning to build compact file pointers."""
+    items: List[Tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in _IGNORED_MANIFEST_DIRS
+            and not any(
+                (Path(dirpath, d).relative_to(root_dir).as_posix() + "/").startswith(p)
+                for p in skip_prefixes
+            )
+        )
+        for fname in sorted(filenames):
+            fpath = Path(dirpath) / fname
+            rel = fpath.relative_to(root_dir).as_posix()
+            if any(rel.startswith(p) for p in skip_prefixes):
+                continue
+            items.append((rel, fpath))
+
+    items.sort(key=lambda pair: pair[0])
+    entries: List[str] = []
+    for rel, item in items:
+        try:
+            size_bytes = item.stat().st_size
+        except OSError:
+            size_bytes = 0
+        sha = compute_file_sha256(item)
+        sha_short = sha[:8] if sha else "none"
+        if item.suffix.lower() in _BINARY_MANIFEST_EXTS or size_bytes > 2_000_000:
+            entries.append(f"  {rel} ({size_bytes} bytes, sha256:{sha_short})")
+        else:
+            line_count = 0
+            try:
+                with open(item, "r", encoding="utf-8", errors="ignore") as f:
+                    for _ in f:
+                        line_count += 1
+            except Exception:
+                pass
+            entries.append(f"  {rel} ({line_count} lines, sha256:{sha_short})")
+    return entries
+
+
 def generate_workspace_manifest(
     workspace_dir: Union[str, Path],
     seat_id: str,
@@ -172,29 +235,7 @@ def generate_workspace_manifest(
 
     shared_dir = workspace / "shared"
     if shared_dir.is_dir():
-        # List top files in /shared
-        shared_entries = []
-        for item in sorted(shared_dir.rglob("*")):
-            if item.is_file():
-                rel = item.relative_to(shared_dir).as_posix()
-                # Skip git internals
-                if ".git" in rel.split("/") or "__pycache__" in rel.split("/"):
-                    continue
-                # Skip tools folder which gets separate summary
-                if rel.startswith("tools/"):
-                    continue
-
-                line_count = 0
-                try:
-                    with open(item, "r", encoding="utf-8", errors="ignore") as f:
-                        for _ in f:
-                            line_count += 1
-                except Exception:
-                    pass
-
-                sha = compute_file_sha256(item)
-                sha_short = sha[:8] if sha else "none"
-                shared_entries.append(f"  {rel} ({line_count} lines, sha256:{sha_short})")
+        shared_entries = _collect_manifest_entries(shared_dir, skip_prefixes=("tools/",))
 
         if shared_entries:
             lines.extend(shared_entries[:30])
@@ -227,22 +268,7 @@ def generate_workspace_manifest(
     lines.append(f"/private/ (visible strictly to you, seat_id: {seat_id})")
     private_dir = workspace / "private" / seat_id
     if private_dir.is_dir():
-        private_entries = []
-        for item in sorted(private_dir.rglob("*")):
-            if item.is_file():
-                rel = item.relative_to(private_dir).as_posix()
-                if ".git" in rel.split("/") or "__pycache__" in rel.split("/") or rel.startswith(".logs/"):
-                    continue
-                line_count = 0
-                try:
-                    with open(item, "r", encoding="utf-8", errors="ignore") as f:
-                        for _ in f:
-                            line_count += 1
-                except Exception:
-                    pass
-                sha = compute_file_sha256(item)
-                sha_short = sha[:8] if sha else "none"
-                private_entries.append(f"  {rel} ({line_count} lines, sha256:{sha_short})")
+        private_entries = _collect_manifest_entries(private_dir, skip_prefixes=(".logs/",))
 
         if private_entries:
             lines.extend(private_entries[:20])
@@ -331,14 +357,14 @@ def format_event_for_context(event: Event, seat_id: str, seat_display_map: Dict[
         if event.seat_id == seat_id:
             t_name = payload.get("tool_name", "")
             t_args = payload.get("arguments", {})
-            return f"[Tool Call at {seq_tag}]: {t_name}({json.dumps(t_args)})"
+            return f"[Tool Call at {seq_tag}]: {t_name}({json.dumps(t_args, sort_keys=True, default=str)})"
         return None
 
     elif etype == "TOOL_RESULT":
         if event.seat_id == seat_id:
             t_name = payload.get("tool_name", "")
             t_res = payload.get("result", {})
-            return f"[Tool Result for {t_name} at {seq_tag}]:\n{json.dumps(t_res, indent=2)}"
+            return f"[Tool Result for {t_name} at {seq_tag}]:\n{json.dumps(t_res, indent=2, sort_keys=True, default=str)}"
         return None
 
     elif etype == "GIT_COMMIT":
@@ -425,6 +451,7 @@ class ContextBuilder:
         events: Sequence[Event],
         wave_id: int,
         git_head_sha: Optional[str] = None,
+        max_context_tokens: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Compile complete prompt package for an LLM dispatch.
         
@@ -480,10 +507,13 @@ You have complete freedom in how you think, organize, collaborate, compete, veri
             event_blocks.append(
                 f"[ROLLING MEMORY CHECKPOINT authored at seq_{checkpoint_seq}]:\n{checkpoint_text}"
             )
-            # Only append events occurring after checkpoint
-            active_events = [e for e in visible_events if e.seq_id >= checkpoint_seq]
+            # Only append events occurring after checkpoint (strictly chronological)
+            active_events = sorted(
+                (e for e in visible_events if e.seq_id >= checkpoint_seq),
+                key=lambda e: e.seq_id,
+            )
         else:
-            active_events = visible_events
+            active_events = sorted(visible_events, key=lambda e: e.seq_id)
 
         # Format events deterministically
         for ev in active_events:
@@ -507,11 +537,12 @@ You have complete freedom in how you think, organize, collaborate, compete, veri
 Current instructions: It is your turn to act. You may think privately, execute tools, whisper to peers, post to the board, or pass turn."""
 
         # Rough token estimation (4 chars ~= 1 token)
+        effective_max_tokens = max_context_tokens if max_context_tokens and max_context_tokens > 0 else self.max_context_tokens
         total_chars = len(system_prompt) + len(volatile_tail) + sum(len(b) for b in event_blocks)
         estimated_tokens = total_chars // 4
         needs_distill = check_context_ceiling(
             estimated_tokens=estimated_tokens,
-            max_context_tokens=self.max_context_tokens,
+            max_context_tokens=effective_max_tokens,
             ceiling_ratio=0.75,
         )
 

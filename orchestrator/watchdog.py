@@ -110,7 +110,7 @@ class Watchdog:
         current_cost = getattr(session, "total_cost_usd", 0.0)
         budget_limit = getattr(session, "budget_limit_usd", 10.0)
 
-        # Load seats
+        # Load active seats (exclude soft-removed seats)
         seats = []
         if hasattr(storage, "async_list_seats"):
             seats = await storage.async_list_seats(session_id)
@@ -119,9 +119,13 @@ class Watchdog:
             if inspect.isawaitable(seats):
                 seats = await seats
 
-        seat_states = [getattr(s, "state", "PARKED") for s in seats]
+        active_seats = [
+            s for s in seats
+            if str(getattr(s, "status", "ACTIVE")).upper() != "REMOVED"
+        ]
+        seat_states = [str(getattr(s, "state", "PARKED")) for s in active_seats]
         parked_count = sum(1 for s in seat_states if s.upper() == "PARKED")
-        total_seats = len(seats)
+        total_seats = len(active_seats)
 
         budget_exceeded = not self.check_budget_limit(current_cost, budget_limit)
         quiet_room = self.is_quiet_room(seat_states, status_str, pending_waves)
@@ -136,103 +140,43 @@ class Watchdog:
             msg = f"Budget limit reached (${current_cost:.4f} / ${budget_limit:.2f}). Session paused to protect wallet."
             if status_str not in ("BUDGET_PAUSED", "COMPLETED", "TERMINATED", "AWAITING_REVIEW"):
                 logger.warning(f"Watchdog: {msg} for session {session_id}")
-
-                # Transition session status
-                if hasattr(storage, "async_update_session"):
-                    await storage.async_update_session(session_id, status="BUDGET_PAUSED")
-                elif hasattr(storage, "update_session"):
-                    res = storage.update_session(session_id, status="BUDGET_PAUSED")
-                    if inspect.isawaitable(res):
-                        await res
-
-                # Log system event
-                system_payload = {
-                    "content": msg,
-                    "current_cost_usd": current_cost,
-                    "budget_limit_usd": budget_limit,
-                }
-                if hasattr(storage, "async_log_event"):
-                    await storage.async_log_event(
-                        session_id=session_id,
-                        wave_id=0,
-                        event_type="SYSTEM_NOTE",
-                        visibility="PUBLIC",
-                        payload=system_payload,
-                    )
-                elif hasattr(storage, "log_event"):
-                    res = storage.log_event(
-                        session_id=session_id,
-                        wave_id=0,
-                        event_type="SYSTEM_NOTE",
-                        visibility="PUBLIC",
-                        payload=system_payload,
-                    )
-                    if inspect.isawaitable(res):
-                        await res
-
-                if self.event_callback:
-                    try:
-                        res = self.event_callback({
-                            "event": "BUDGET_PAUSED",
-                            "session_id": session_id,
-                            "message": msg,
-                            "current_cost_usd": current_cost,
-                            "budget_limit_usd": budget_limit,
-                        })
-                        if asyncio.iscoroutine(res):
-                            await res
-                    except Exception as e:
-                        logger.error(f"Error in watchdog event_callback: {e}")
+                await self._transition_session(
+                    storage=storage,
+                    session_id=session_id,
+                    new_status="BUDGET_PAUSED",
+                    system_payload={
+                        "content": msg,
+                        "current_cost_usd": current_cost,
+                        "budget_limit_usd": budget_limit,
+                    },
+                    callback_payload={
+                        "event": "BUDGET_PAUSED",
+                        "session_id": session_id,
+                        "message": msg,
+                        "current_cost_usd": current_cost,
+                        "budget_limit_usd": budget_limit,
+                    },
+                )
 
         # 3. Check Quiet Room
         elif quiet_room and status_str == "RUNNING":
             action_taken = "QUIET_PARKED"
             msg = f"Deterministic quiet room detected: all {total_seats} seats have entered PARKED status. Pausing session to await input."
             logger.info(f"Watchdog: {msg} for session {session_id}")
-
-            # Transition session status
-            if hasattr(storage, "async_update_session"):
-                await storage.async_update_session(session_id, status="QUIET_PARKED")
-            elif hasattr(storage, "update_session"):
-                res = storage.update_session(session_id, status="QUIET_PARKED")
-                if inspect.isawaitable(res):
-                    await res
-
-            # Log system event
-            system_payload = {
-                "content": msg,
-                "parked_seats": total_seats,
-            }
-            if hasattr(storage, "async_log_event"):
-                await storage.async_log_event(
-                    session_id=session_id,
-                    wave_id=0,
-                    event_type="SYSTEM_NOTE",
-                    visibility="PUBLIC",
-                    payload=system_payload,
-                )
-            elif hasattr(storage, "log_event"):
-                res = storage.log_event(
-                    session_id=session_id,
-                    wave_id=0,
-                    event_type="SYSTEM_NOTE",
-                    visibility="PUBLIC",
-                    payload=system_payload,
-                )
-                if inspect.isawaitable(res):
-                    await res
-
-            if self.event_callback:
-                try:
-                    res = self.event_callback({
-                        "event": "QUIET_PARKED",
-                        "session_id": session_id,
-                        "message": msg,
-                    })
-                    if asyncio.iscoroutine(res):
-                        await res
-                except Exception as e:
-                    logger.error(f"Error in watchdog event_callback: {e}")
+            await self._transition_session(
+                storage=storage,
+                session_id=session_id,
+                new_status="QUIET_PARKED",
+                system_payload={
+                    "content": msg,
+                    "parked_seats": total_seats,
+                },
+                callback_payload={
+                    "event": "QUIET_PARKED",
+                    "session_id": session_id,
+                    "message": msg,
+                },
+            )
 
         return WatchdogStatus(
             session_id=session_id,
@@ -247,3 +191,46 @@ class Watchdog:
             action_taken=action_taken,
             message=msg,
         )
+
+    async def _transition_session(
+        self,
+        storage: Any,
+        session_id: str,
+        new_status: str,
+        system_payload: Dict[str, Any],
+        callback_payload: Dict[str, Any],
+    ) -> None:
+        """Persist session transition, append SYSTEM_NOTE, and notify event_callback."""
+        if hasattr(storage, "async_update_session"):
+            await storage.async_update_session(session_id, status=new_status)
+        elif hasattr(storage, "update_session"):
+            res = storage.update_session(session_id, status=new_status)
+            if inspect.isawaitable(res):
+                await res
+
+        if hasattr(storage, "async_log_event"):
+            await storage.async_log_event(
+                session_id=session_id,
+                wave_id=0,
+                event_type="SYSTEM_NOTE",
+                visibility="PUBLIC",
+                payload=system_payload,
+            )
+        elif hasattr(storage, "log_event"):
+            res = storage.log_event(
+                session_id=session_id,
+                wave_id=0,
+                event_type="SYSTEM_NOTE",
+                visibility="PUBLIC",
+                payload=system_payload,
+            )
+            if inspect.isawaitable(res):
+                await res
+
+        if self.event_callback:
+            try:
+                res = self.event_callback(callback_payload)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as e:
+                logger.error(f"Error in watchdog event_callback: {e}")

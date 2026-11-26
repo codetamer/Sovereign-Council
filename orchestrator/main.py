@@ -11,6 +11,7 @@ FastAPI Application providing:
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 import datetime
 import json
@@ -21,7 +22,7 @@ import sqlite3
 import subprocess
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import (
     FastAPI,
@@ -128,7 +129,18 @@ class HotRemoveSeatRequest(BaseModel):
 # Database Helper & WAL Schema Enforcement
 # ==============================================================================
 
-def get_session_dir(session_id: str) -> Path:
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+def get_session_dir(session_id: str, create: bool = False) -> Path:
     if not session_id or ".." in session_id or "/" in session_id or "\\" in session_id:
         raise HTTPException(status_code=400, detail="Invalid session ID")
     sdir = (WORKSPACES_DIR / session_id).resolve()
@@ -136,103 +148,49 @@ def get_session_dir(session_id: str) -> Path:
         sdir.relative_to(WORKSPACES_DIR.resolve())
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid session ID")
-    sdir.mkdir(parents=True, exist_ok=True)
+    if create:
+        sdir.mkdir(parents=True, exist_ok=True)
     return sdir
 
 
-def get_db_path(session_id: str) -> Path:
-    return get_session_dir(session_id) / "council.db"
+def get_db_path(session_id: str, create: bool = False) -> Path:
+    return get_session_dir(session_id, create=create) / "council.db"
 
 
-def init_session_db(session_id: str) -> Path:
-    """Initialize SQLite WAL database with Section 7 schema if not already initialized."""
-    db_path = get_db_path(session_id)
-    with sqlite3.connect(str(db_path)) as conn:
+def open_db_conn(db_path: Path) -> sqlite3.Connection:
+    """Open a WAL-configured ManagedConnection that auto-closes on context exit."""
+    from orchestrator.storage import ManagedConnection
+
+    conn = sqlite3.connect(
+        str(db_path),
+        timeout=10.0,
+        check_same_thread=False,
+        factory=ManagedConnection,
+    )
+    try:
+        conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
-        cursor = conn.cursor()
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
-        cursor.executescript("""
-        CREATE TABLE IF NOT EXISTS sessions (
-            id TEXT PRIMARY KEY,
-            parent_session_id TEXT,
-            forked_from_seq_id INTEGER,
-            title TEXT NOT NULL,
-            objective TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'PAUSED',
-            config_json TEXT NOT NULL,
-            budget_limit_usd REAL NOT NULL DEFAULT 10.0,
-            total_cost_usd REAL NOT NULL DEFAULT 0.0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now')),
-            auto_close_on_handoff INTEGER NOT NULL DEFAULT 0,
-            closing_initiator_seat_id TEXT
-        );
 
-        CREATE TABLE IF NOT EXISTS seats (
-            id TEXT NOT NULL,
-            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-            display_name TEXT NOT NULL,
-            provider TEXT NOT NULL,
-            model_id TEXT NOT NULL,
-            role_brief TEXT NOT NULL,
-            state TEXT NOT NULL DEFAULT 'PARKED',
-            last_seen_seq_id INTEGER NOT NULL DEFAULT 0,
-            context_checkpoint_seq_id INTEGER NOT NULL DEFAULT 0,
-            memory_checkpoint_text TEXT,
-            total_cost_usd REAL NOT NULL DEFAULT 0.0,
-            config_json TEXT NOT NULL DEFAULT '{}',
-            PRIMARY KEY (session_id, id)
-        );
+def init_session_db(session_id: str) -> Path:
+    """Initialize SQLite WAL database with Section 7 schema and v2.1 migrations."""
+    from orchestrator.storage import Storage
 
-        CREATE TABLE IF NOT EXISTS events (
-            seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-            wave_id INTEGER NOT NULL DEFAULT 1,
-            seat_id TEXT,
-            event_type TEXT NOT NULL,
-            visibility TEXT NOT NULL,
-            target_seats_json TEXT NOT NULL DEFAULT '[]',
-            payload_json TEXT NOT NULL,
-            git_commit_sha TEXT,
-            input_tokens INTEGER NOT NULL DEFAULT 0,
-            cached_tokens INTEGER NOT NULL DEFAULT 0,
-            output_tokens INTEGER NOT NULL DEFAULT 0,
-            cost_usd REAL NOT NULL DEFAULT 0.0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-
-        CREATE TABLE IF NOT EXISTS ipc_audit_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-            seq_id INTEGER REFERENCES events(seq_id),
-            seat_id TEXT NOT NULL,
-            bridge_module TEXT NOT NULL,
-            action TEXT NOT NULL,
-            request_summary_json TEXT NOT NULL,
-            firewall_decision TEXT NOT NULL,
-            latency_ms INTEGER DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq_id);
-        CREATE INDEX IF NOT EXISTS idx_events_visibility ON events(session_id, visibility, seq_id);
-        CREATE INDEX IF NOT EXISTS idx_ipc_session ON ipc_audit_log(session_id, id);
-        """)
-        # Ensure v2.1 session columns exist if database was created under previous schema
-        cur = conn.execute("PRAGMA table_info(sessions);")
-        existing_cols = {row[1] for row in cur.fetchall()}
-        if "auto_close_on_handoff" not in existing_cols:
-            conn.execute("ALTER TABLE sessions ADD COLUMN auto_close_on_handoff INTEGER NOT NULL DEFAULT 0;")
-        if "closing_initiator_seat_id" not in existing_cols:
-            conn.execute("ALTER TABLE sessions ADD COLUMN closing_initiator_seat_id TEXT;")
-        conn.commit()
+    db_path = get_db_path(session_id, create=True)
+    Storage(str(db_path), session_id=session_id)
     return db_path
 
 
 def init_workspace_dirs(session_id: str) -> None:
     """Create directory structure matching Section 2 topology."""
-    sdir = get_session_dir(session_id)
+    sdir = get_session_dir(session_id, create=True)
     (sdir / "run").mkdir(parents=True, exist_ok=True)
     (sdir / "bridge_stubs").mkdir(parents=True, exist_ok=True)
     (sdir / "shared" / "web").mkdir(parents=True, exist_ok=True)
@@ -368,22 +326,409 @@ council_manager = None
 control_coordinator = None
 
 
+_FEED_EVENT_TYPES = {
+    "BOARD_POST",
+    "THOUGHT",
+    "TOOL_CALL",
+    "TOOL_RESULT",
+    "WHISPER",
+    "USER_DM",
+    "OBSERVER_POST",
+    "COORDINATOR_PETITION",
+    "SEAT_JOINED",
+    "SEAT_REMOVED",
+    "SYSTEM_NOTE",
+    "GIT_COMMIT",
+    "PASS",
+    "HANDOFF",
+    "OBSERVER_FILE_DROP",
+}
+
+_recent_feed_keys: OrderedDict[Tuple[str, str, int], bool] = OrderedDict()
+
+
+def _mark_and_check_duplicate_event(session_id: Optional[str], event_type: str, seq_id: Any) -> bool:
+    """Return True if (session_id, event_type, seq_id) with seq_id > 0 was already bridged."""
+    if not session_id or not isinstance(seq_id, int) or seq_id <= 0:
+        return False
+    key = (session_id, event_type, seq_id)
+    if key in _recent_feed_keys:
+        return True
+    _recent_feed_keys[key] = True
+    while len(_recent_feed_keys) > 2048:
+        _recent_feed_keys.popitem(last=False)
+    return False
+
+
+def _should_trigger_stage_reload(ev: Dict[str, Any]) -> bool:
+    """Return True if a tool/commit event modified content under /shared/web/."""
+    etype = ev.get("event_type") or ev.get("type")
+    if etype not in ("TOOL_RESULT", "TOOL_CALL", "GIT_COMMIT", "OBSERVER_FILE_DROP"):
+        return False
+    payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    args = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
+
+    if etype == "TOOL_RESULT" and result.get("status") == "error":
+        return False
+
+    for scope_obj in (result, args, payload):
+        scope = scope_obj.get("scope")
+        path = str(scope_obj.get("path") or scope_obj.get("filename") or "")
+        if scope == "shared" and (path.startswith("web/") or path.startswith("/web/") or path == "web"):
+            return True
+        if "/shared/web/" in path or path.startswith("shared/web/"):
+            return True
+
+    serialized = json.dumps(payload, default=str)
+    return "/shared/web/" in serialized or "web/index.html" in serialized
+
+
+def _normalize_feed_event(event: Dict[str, Any], ev_type: str) -> Dict[str, Any]:
+    """Normalize a raw engine/manager event dict into the exact web_ui/app.js EVENT shape."""
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    raw_ev = event.get("event") if ev_type == "EVENT" and isinstance(event.get("event"), dict) else event
+    actual_type = raw_ev.get("event_type") or raw_ev.get("type") or ev_type
+    payload = dict(raw_ev.get("payload")) if isinstance(raw_ev.get("payload"), dict) else {}
+
+    seat_id = raw_ev.get("seat_id")
+    target_seats = list(raw_ev.get("target_seats") or [])
+    visibility = raw_ev.get("visibility")
+
+    if actual_type == "BOARD_POST":
+        msg = raw_ev.get("message") or payload.get("message") or payload.get("content") or ""
+        mentions = raw_ev.get("mentions") if raw_ev.get("mentions") is not None else payload.get("mentions", target_seats)
+        target_seats = list(mentions or [])
+        payload = {**payload, "message": msg, "content": msg, "mentions": target_seats}
+        visibility = visibility or "PUBLIC"
+    elif actual_type == "WHISPER":
+        seat_id = seat_id or raw_ev.get("from_seat")
+        to_seats = raw_ev.get("to_seats") if raw_ev.get("to_seats") is not None else payload.get("to_seats", target_seats)
+        target_seats = list(to_seats or [])
+        msg = raw_ev.get("message") or payload.get("message") or payload.get("content") or ""
+        payload = {**payload, "message": msg, "content": msg, "to_seats": target_seats}
+        visibility = visibility or "WHISPER"
+    elif actual_type == "USER_DM":
+        target = raw_ev.get("target_seat") or payload.get("seat_id") or (target_seats[0] if target_seats else "")
+        if target and not target_seats:
+            target_seats = [target]
+        msg = raw_ev.get("message") or raw_ev.get("content") or payload.get("content") or payload.get("message") or ""
+        payload = {**payload, "seat_id": target, "content": msg, "message": msg, "from": payload.get("from", "Observer")}
+        seat_id = None if seat_id == "Observer" else seat_id
+        visibility = visibility or "USER_DM"
+    elif actual_type == "OBSERVER_POST":
+        msg = raw_ev.get("message") or raw_ev.get("content") or payload.get("content") or payload.get("message") or ""
+        mentions = raw_ev.get("mentions") if raw_ev.get("mentions") is not None else payload.get("mentions", target_seats)
+        target_seats = list(mentions or [])
+        payload = {**payload, "content": msg, "message": msg, "mentions": target_seats}
+        seat_id = None
+        visibility = visibility or "PUBLIC"
+    elif actual_type == "THOUGHT":
+        text = raw_ev.get("thought") or raw_ev.get("content") or payload.get("thought") or payload.get("content") or ""
+        payload = {**payload, "content": text, "thought": text}
+        visibility = visibility or "PRIVATE"
+    elif actual_type == "TOOL_CALL":
+        tname = raw_ev.get("tool_name") or raw_ev.get("tool") or payload.get("tool_name") or payload.get("tool") or "tool"
+        targs = raw_ev.get("arguments") if raw_ev.get("arguments") is not None else payload.get("arguments", {})
+        payload = {**payload, "tool_name": tname, "arguments": targs}
+        visibility = visibility or "PRIVATE"
+    elif actual_type == "TOOL_RESULT":
+        tname = raw_ev.get("tool_name") or raw_ev.get("tool") or payload.get("tool_name") or payload.get("tool") or "tool"
+        tres = raw_ev.get("result") if raw_ev.get("result") is not None else payload.get("result", {})
+        payload = {**payload, "tool_name": tname, "result": tres}
+        visibility = visibility or "PRIVATE"
+    elif actual_type == "COORDINATOR_PETITION":
+        summary = raw_ev.get("summary") or payload.get("summary") or payload.get("message") or ""
+        artifacts = raw_ev.get("artifact_paths") if raw_ev.get("artifact_paths") is not None else payload.get("artifact_paths", [])
+        payload = {**payload, "summary": summary, "artifact_paths": artifacts}
+        visibility = visibility or "PUBLIC"
+    elif actual_type == "SEAT_JOINED":
+        sid_val = raw_ev.get("seat_id") or payload.get("seat_id") or ""
+        dname = raw_ev.get("display_name") or payload.get("display_name") or sid_val
+        msg = raw_ev.get("message") or payload.get("message") or f"[ROOM] Seat '{dname}' ({sid_val}) joined the council."
+        payload = {
+            **payload,
+            "seat_id": sid_val,
+            "display_name": dname,
+            "role_brief": raw_ev.get("role_brief") or payload.get("role_brief", ""),
+            "joined_at_seq_id": raw_ev.get("joined_at_seq_id", payload.get("joined_at_seq_id", 0)),
+            "message": msg,
+        }
+        seat_id = "ROOM"
+        visibility = visibility or "PUBLIC"
+    elif actual_type == "SEAT_REMOVED":
+        sid_val = raw_ev.get("seat_id") or payload.get("seat_id") or ""
+        reason = raw_ev.get("reason") or payload.get("reason", "")
+        msg = raw_ev.get("message") or payload.get("message") or f"[ROOM] Seat '{sid_val}' was removed from the council."
+        payload = {
+            **payload,
+            "seat_id": sid_val,
+            "reason": reason,
+            "removed_at_seq_id": raw_ev.get("removed_at_seq_id", payload.get("removed_at_seq_id", 0)),
+            "message": msg,
+        }
+        seat_id = "ROOM"
+        visibility = visibility or "PUBLIC"
+    elif actual_type == "OBSERVER_FILE_DROP":
+        fname = raw_ev.get("filename") or payload.get("filename", "")
+        msg = payload.get("message") or f"[OBSERVER] Data file dropped: {fname}"
+        payload = {**payload, "filename": fname, "message": msg}
+        seat_id = seat_id or "OBSERVER_DATA"
+        visibility = visibility or "PUBLIC"
+
+    return {
+        "seq_id": raw_ev.get("seq_id") or 0,
+        "session_id": raw_ev.get("session_id") or event.get("session_id"),
+        "wave_id": raw_ev.get("wave_id", 0),
+        "seat_id": seat_id,
+        "event_type": actual_type,
+        "visibility": visibility or "PUBLIC",
+        "target_seats": target_seats,
+        "payload": payload,
+        "git_commit_sha": raw_ev.get("git_commit_sha"),
+        "input_tokens": raw_ev.get("input_tokens", 0),
+        "cached_tokens": raw_ev.get("cached_tokens", 0),
+        "output_tokens": raw_ev.get("output_tokens", 0),
+        "cost_usd": raw_ev.get("cost_usd", 0.0),
+        "created_at": raw_ev.get("created_at") or now_iso,
+    }
+
+
+def _closing_counts_for_session(session_id: str, event: Dict[str, Any]) -> Tuple[Optional[str], int, Optional[int]]:
+    """Resolve closing_initiator_seat_id, agreed_count, and total_active from event or live runtime."""
+    initiator = event.get("closing_initiator_seat_id") or event.get("initiator_seat_id")
+    agreed = event.get("agreed_count")
+    total_active = event.get("total_active")
+    if council_manager is not None:
+        rt = council_manager.get_council(session_id)
+        if rt and hasattr(rt, "engine") and hasattr(rt.engine, "_closing_states"):
+            cs = rt.engine._closing_states.get(session_id)
+            if cs:
+                initiator = initiator or cs.initiator_seat_id
+                if agreed is None:
+                    agreed = len(cs.agreed_seat_ids)
+                if total_active is None:
+                    total_active = len(cs.agreed_seat_ids) + len(cs.pending_seat_ids)
+    return initiator, 1 if agreed is None else int(agreed), total_active
+
+
 async def handle_manager_event(event: Dict[str, Any]) -> None:
-    """Callback for CouncilManager events."""
+    """Bridge CouncilManager / CouncilEngine / Watchdog events to WebSocket shapes expected by web_ui/app.js."""
     session_id = event.get("session_id")
+    ev_type = event.get("type") or event.get("event_type") or event.get("event")
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    if not ev_type:
+        if session_id:
+            await hub.broadcast_to_session(session_id, event)
+        return
+
+    # 1. Pre-wrapped or raw feed events -> {"type": "EVENT", "session_id": sid, "event": {...}}
+    if ev_type == "EVENT" or ev_type in _FEED_EVENT_TYPES:
+        normalized_ev = _normalize_feed_event(event, ev_type)
+        actual_type = normalized_ev["event_type"]
+        if _mark_and_check_duplicate_event(session_id, actual_type, normalized_ev.get("seq_id")):
+            return
+
+        if session_id:
+            await hub.broadcast_to_session(session_id, {
+                "type": "EVENT",
+                "session_id": session_id,
+                "event": normalized_ev,
+            })
+            if _should_trigger_stage_reload(normalized_ev):
+                await hub.broadcast_stage_reload(session_id)
+
+        if actual_type == "COORDINATOR_PETITION":
+            await hub.broadcast_coordinator({
+                "type": "ASSISTANCE_PETITION",
+                "session_id": session_id,
+                "seat_id": normalized_ev.get("seat_id") or "",
+                "summary": normalized_ev["payload"].get("summary", ""),
+                "artifact_paths": normalized_ev["payload"].get("artifact_paths", []),
+                "seq_id": normalized_ev.get("seq_id", 0),
+                "timestamp": now_iso,
+            })
+        elif actual_type in ("SEAT_JOINED", "SEAT_REMOVED"):
+            await hub.broadcast_coordinator({
+                "type": actual_type,
+                "session_id": session_id,
+                "seat_id": normalized_ev["payload"].get("seat_id", normalized_ev.get("seat_id")),
+                "display_name": normalized_ev["payload"].get("display_name", ""),
+                "reason": normalized_ev["payload"].get("reason", ""),
+                "seq_id": normalized_ev.get("seq_id", 0),
+                "timestamp": now_iso,
+            })
+        return
+
+    # 2. Live Stage reload
+    if ev_type == "STAGE_RELOAD":
+        if session_id:
+            await hub.broadcast_stage_reload(session_id)
+        return
+
+    # 3. Seat status transitions
+    if ev_type == "SEAT_STATE":
+        if session_id:
+            msg_out: Dict[str, Any] = {
+                "type": "SEAT_STATE",
+                "session_id": session_id,
+                "seat_id": event.get("seat_id"),
+                "state": event.get("state"),
+            }
+            if "total_cost_usd" in event and event["total_cost_usd"] is not None:
+                msg_out["total_cost_usd"] = event["total_cost_usd"]
+            await hub.broadcast_to_session(session_id, msg_out)
+        return
+
+    # 4. Session status transitions (engine emits SESSION_STATUS; app.js expects SESSION_STATE / CLOSING_WINDOW / AWAITING_REVIEW)
+    if ev_type in ("SESSION_STATUS", "SESSION_STATE"):
+        status_val = str(event.get("status", ""))
+        if session_id:
+            await hub.broadcast_to_session(session_id, {
+                "type": "SESSION_STATE",
+                "session_id": session_id,
+                "status": status_val,
+                **{k: v for k, v in event.items() if k not in ("type", "event_type", "session_id", "status")},
+            })
+            if status_val == "CLOSING_WINDOW":
+                initiator, agreed, total_active = _closing_counts_for_session(session_id, event)
+                closing_msg: Dict[str, Any] = {
+                    "type": "CLOSING_WINDOW",
+                    "session_id": session_id,
+                    "status": "CLOSING_WINDOW",
+                    "closing_initiator_seat_id": initiator,
+                    "agreed_count": agreed,
+                }
+                if total_active is not None:
+                    closing_msg["total_active"] = total_active
+                await hub.broadcast_to_session(session_id, closing_msg)
+                await hub.broadcast_coordinator(closing_msg)
+            elif status_val == "AWAITING_REVIEW":
+                initiator, agreed, total_active = _closing_counts_for_session(session_id, event)
+                review_msg: Dict[str, Any] = {
+                    "type": "AWAITING_REVIEW",
+                    "session_id": session_id,
+                    "status": "AWAITING_REVIEW",
+                    "closing_initiator_seat_id": initiator,
+                }
+                if total_active is not None:
+                    review_msg["agreed_count"] = total_active
+                    review_msg["total_active"] = total_active
+                await hub.broadcast_to_session(session_id, review_msg)
+                await hub.broadcast_coordinator(review_msg)
+        return
+
+    # 5. Direct CLOSING_WINDOW / AWAITING_REVIEW events
+    if ev_type == "CLOSING_WINDOW":
+        if session_id:
+            initiator, agreed, total_active = _closing_counts_for_session(session_id, event)
+            closing_msg = {
+                "type": "CLOSING_WINDOW",
+                "session_id": session_id,
+                "status": "CLOSING_WINDOW",
+                "closing_initiator_seat_id": initiator,
+                "agreed_count": agreed,
+            }
+            if total_active is not None:
+                closing_msg["total_active"] = total_active
+            await hub.broadcast_to_session(session_id, closing_msg)
+            await hub.broadcast_coordinator(closing_msg)
+        return
+
+    if ev_type in ("AWAITING_REVIEW", "COUNCIL_AWAITING_REVIEW", "HANDOFF_AWAITING_REVIEW"):
+        if session_id:
+            payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+            initiator, agreed, total_active = _closing_counts_for_session(
+                session_id, {**payload, **event}
+            )
+            review_msg: Dict[str, Any] = {
+                "type": "AWAITING_REVIEW",
+                "session_id": session_id,
+                "status": "AWAITING_REVIEW",
+                "closing_initiator_seat_id": initiator,
+                "payload": payload,
+            }
+            if total_active is not None:
+                review_msg["agreed_count"] = total_active
+                review_msg["total_active"] = total_active
+            elif "agreed_count" in event:
+                review_msg["agreed_count"] = event["agreed_count"]
+            await hub.broadcast_to_session(session_id, review_msg)
+            await hub.broadcast_coordinator(review_msg)
+        return
+
+    # 6. Watchdog transitions (BUDGET_PAUSED / QUIET_PARKED)
+    if ev_type == "BUDGET_PAUSED":
+        if session_id:
+            await hub.broadcast_to_session(session_id, {
+                "type": "SESSION_STATE",
+                "session_id": session_id,
+                "status": "BUDGET_PAUSED",
+                "message": event.get("message", ""),
+                "current_cost_usd": event.get("current_cost_usd"),
+                "budget_limit_usd": event.get("budget_limit_usd"),
+            })
+        await hub.broadcast_coordinator({
+            "type": "MUTATION_BADGE",
+            "type_name": "control",
+            "text": event.get("message") or f"Budget limit reached for {session_id}; paused.",
+            "session_id": session_id,
+            "status": "BUDGET_PAUSED",
+            "timestamp": now_iso,
+        })
+        return
+
+    if ev_type == "QUIET_PARKED":
+        if session_id:
+            await hub.broadcast_to_session(session_id, {
+                "type": "SESSION_STATE",
+                "session_id": session_id,
+                "status": "QUIET_PARKED",
+                "message": event.get("message", ""),
+            })
+        return
+
+    # 7. Council lifecycle completions & room consensus counters
+    if ev_type in ("COUNCIL_COMPLETED", "COUNCIL_ENDED"):
+        final_status = str(event.get("status") or "COMPLETED")
+        if session_id:
+            await hub.broadcast_to_session(session_id, {
+                "type": "SESSION_STATE",
+                "session_id": session_id,
+                "status": final_status,
+            })
+        if ev_type == "COUNCIL_ENDED":
+            await hub.broadcast_coordinator({
+                "type": "MUTATION_BADGE",
+                "type_name": "control",
+                "text": f"Council {session_id} ended ({final_status}).",
+                "session_id": session_id,
+                "status": final_status,
+                "timestamp": now_iso,
+            })
+        return
+
+    if ev_type == "ROOM_EVENT":
+        if session_id:
+            await hub.broadcast_to_session(session_id, event)
+            if event.get("agreed_count") is not None and event.get("total_active") is not None:
+                await hub.broadcast_coordinator({
+                    "type": "CLOSING_WINDOW",
+                    "session_id": session_id,
+                    "status": "CLOSING_WINDOW",
+                    "agreed_count": event["agreed_count"],
+                    "total_active": event["total_active"],
+                })
+        return
+
+    # 8. Coordinator-only cards/badges + fallback forwarding
+    if ev_type in ("MUTATION_BADGE", "HANDOFF_CARD", "ASSISTANCE_PETITION", "LAUNCH_CARD", "COORDINATOR_MESSAGE"):
+        await hub.broadcast_coordinator(event)
+        return
+
     if session_id:
         await hub.broadcast_to_session(session_id, event)
-    ev_type = event.get("type") or event.get("event_type")
-    if ev_type in (
-        "CLOSING_WINDOW",
-        "AWAITING_REVIEW",
-        "COORDINATOR_PETITION",
-        "MUTATION_BADGE",
-        "HANDOFF_CARD",
-        "SEAT_JOINED",
-        "SEAT_REMOVED",
-    ):
-        await hub.broadcast_coordinator(event)
 
 
 def get_council_manager():
@@ -504,139 +849,152 @@ app.add_middleware(
 
 def execute_fork_session(parent_session_id: str, target_seq_id: int, new_session_id: Optional[str] = None, title: Optional[str] = None) -> str:
     """Exact Time-Travel Forking matching Section 7 of Master Architecture Plan."""
+    from orchestrator.storage import Storage
+
     parent_db_path = get_db_path(parent_session_id)
     if not parent_db_path.exists():
         raise HTTPException(status_code=404, detail=f"Parent session {parent_session_id} not found")
 
-    new_sid = new_session_id or f"{parent_session_id}_fork_{target_seq_id}_{uuid.uuid4().hex[:6]}"
-    new_sdir = get_session_dir(new_sid)
-    init_workspace_dirs(new_sid)
-    init_session_db(new_sid)
-    new_db_path = get_db_path(new_sid)
+    if new_session_id is not None:
+        get_session_dir(new_session_id, create=False)
 
-    # 1. Copy rows where seq_id <= target_seq_id
-    with sqlite3.connect(str(parent_db_path)) as p_conn:
-        p_conn.row_factory = sqlite3.Row
-        parent_row = p_conn.execute("SELECT * FROM sessions WHERE id = ?", (parent_session_id,)).fetchone()
-        if not parent_row:
-            raise HTTPException(status_code=404, detail="Parent session row missing in database")
-
-        seat_rows = p_conn.execute("SELECT * FROM seats WHERE session_id = ?", (parent_session_id,)).fetchall()
-        event_rows = p_conn.execute("SELECT * FROM events WHERE session_id = ? AND seq_id <= ? ORDER BY seq_id ASC", (parent_session_id, target_seq_id)).fetchall()
-        ipc_rows = p_conn.execute("SELECT * FROM ipc_audit_log WHERE session_id = ? AND (seq_id IS NULL OR seq_id <= ?) ORDER BY id ASC", (parent_session_id, target_seq_id)).fetchall()
-
-    with sqlite3.connect(str(new_db_path)) as n_conn:
-        n_cursor = n_conn.cursor()
-        new_title = title or f"{parent_row['title']} (Fork @ seq {target_seq_id})"
-        # Insert cloned session row in PAUSED state
-        n_cursor.execute("""
-            INSERT INTO sessions (id, parent_session_id, forked_from_seq_id, title, objective, status, config_json, budget_limit_usd, total_cost_usd)
-            VALUES (?, ?, ?, ?, ?, 'PAUSED', ?, ?, ?)
-        """, (
-            new_sid,
-            parent_session_id,
-            target_seq_id,
-            new_title,
-            parent_row["objective"],
-            parent_row["config_json"],
-            parent_row["budget_limit_usd"],
-            sum(r["cost_usd"] for r in event_rows),
-        ))
-
-        # Insert seats
-        for seat in seat_rows:
-            n_cursor.execute("""
-                INSERT INTO seats (id, session_id, display_name, provider, model_id, role_brief, state, last_seen_seq_id, context_checkpoint_seq_id, memory_checkpoint_text, total_cost_usd, config_json)
-                VALUES (?, ?, ?, ?, ?, ?, 'PARKED', ?, ?, ?, ?, ?)
-            """, (
-                seat["id"],
-                new_sid,
-                seat["display_name"],
-                seat["provider"],
-                seat["model_id"],
-                seat["role_brief"],
-                min(seat["last_seen_seq_id"], target_seq_id),
-                min(seat["context_checkpoint_seq_id"], target_seq_id),
-                seat["memory_checkpoint_text"],
-                seat["total_cost_usd"],
-                seat["config_json"],
-            ))
-
-        # Insert events
-        latest_git_sha = None
-        for ev in event_rows:
-            if ev["git_commit_sha"]:
-                latest_git_sha = ev["git_commit_sha"]
-            n_cursor.execute("""
-                INSERT INTO events (seq_id, session_id, wave_id, seat_id, event_type, visibility, target_seats_json, payload_json, git_commit_sha, input_tokens, cached_tokens, output_tokens, cost_usd, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                ev["seq_id"],
-                new_sid,
-                ev["wave_id"],
-                ev["seat_id"],
-                ev["event_type"],
-                ev["visibility"],
-                ev["target_seats_json"],
-                ev["payload_json"],
-                ev["git_commit_sha"],
-                ev["input_tokens"],
-                ev["cached_tokens"],
-                ev["output_tokens"],
-                ev["cost_usd"],
-                ev["created_at"],
-            ))
-
-        # Insert IPC audit logs
-        for ipc in ipc_rows:
-            n_cursor.execute("""
-                INSERT INTO ipc_audit_log (id, session_id, seq_id, seat_id, bridge_module, action, request_summary_json, firewall_decision, latency_ms, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                ipc["id"],
-                new_sid,
-                ipc["seq_id"],
-                ipc["seat_id"],
-                ipc["bridge_module"],
-                ipc["action"],
-                ipc["request_summary_json"],
-                ipc["firewall_decision"],
-                ipc["latency_ms"],
-                ipc["created_at"],
-            ))
-
-        n_conn.commit()
-
-    # 2. Clone /shared/ and checkout latest git commit at or before target_seq_id
-    parent_shared = get_session_dir(parent_session_id) / "shared"
-    new_shared = new_sdir / "shared"
-    if parent_shared.exists():
-        if new_shared.exists():
-            shutil.rmtree(new_shared)
-        shutil.copytree(parent_shared, new_shared, symlinks=True)
-
-        if latest_git_sha and (new_shared / ".git").exists():
-            try:
-                subprocess.run(["git", "checkout", latest_git_sha], cwd=new_shared, check=True, capture_output=True)
-            except Exception as e:
-                print(f"[Warning] Git checkout {latest_git_sha} during fork failed: {e}")
-
-    # 3. Snapshot private directories
-    parent_private = get_session_dir(parent_session_id) / "private"
-    new_private = new_sdir / "private"
-    if parent_private.exists():
-        for seat_dir in parent_private.iterdir():
-            if seat_dir.is_dir():
-                target_private_seat = new_private / seat_dir.name
-                if not target_private_seat.exists():
-                    shutil.copytree(seat_dir, target_private_seat, symlinks=True)
-
-    return new_sid
+    storage = Storage(str(parent_db_path), session_id=parent_session_id)
+    try:
+        return storage.fork_session(
+            session_id=parent_session_id,
+            target_seq_id=target_seq_id,
+            new_session_id=new_session_id,
+            new_title=title,
+            base_workspace_dir=WORKSPACES_DIR,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
 
 
 # ==============================================================================
 # REST API: Sessions Management
 # ==============================================================================
+
+def _build_session_summary(db_path: Path, session_id: str, include_extra: bool = False) -> Optional[Dict[str, Any]]:
+    """Build consistent session metadata, active seats, config, and closing consensus counts."""
+    with open_db_conn(db_path) as conn:
+        cur = conn.cursor()
+        s_row = cur.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if not s_row:
+            return None
+
+        seats_rows = cur.execute("SELECT * FROM seats WHERE session_id = ? ORDER BY id ASC", (session_id,)).fetchall()
+        event_count = cur.execute("SELECT COUNT(*) FROM events WHERE session_id = ?", (session_id,)).fetchone()[0]
+        pending_fw_count = cur.execute(
+            "SELECT COUNT(*) FROM ipc_audit_log WHERE session_id = ? AND firewall_decision = 'PENDING_OBSERVER'",
+            (session_id,),
+        ).fetchone()[0]
+
+        active_seats_rows = [
+            r for r in seats_rows
+            if ("status" not in r.keys() or r["status"] is None or r["status"] == "ACTIVE")
+        ]
+        s_keys = s_row.keys()
+        closing_initiator = s_row["closing_initiator_seat_id"] if "closing_initiator_seat_id" in s_keys else None
+        auto_close = bool(s_row["auto_close_on_handoff"]) if "auto_close_on_handoff" in s_keys and s_row["auto_close_on_handoff"] is not None else False
+        config_obj = _safe_json_loads(s_row["config_json"] if "config_json" in s_keys else "{}", {})
+        if not isinstance(config_obj, dict):
+            config_obj = {}
+
+        agreed_count: Optional[int] = None
+        total_active = len(active_seats_rows)
+        agreed_seats: List[str] = []
+        pending_seats: List[str] = []
+
+        mgr = get_council_manager()
+        runtime = mgr.get_council(session_id)
+        if runtime and hasattr(runtime, "engine") and hasattr(runtime.engine, "_closing_states"):
+            cs = runtime.engine._closing_states.get(session_id)
+            if cs:
+                closing_initiator = cs.initiator_seat_id
+                agreed_count = len(cs.agreed_seat_ids)
+                total_active = len(cs.agreed_seat_ids) + len(cs.pending_seat_ids)
+                agreed_seats = list(cs.agreed_seat_ids)
+                pending_seats = list(cs.pending_seat_ids)
+
+        status_str = s_row["status"]
+        if agreed_count is None:
+            if status_str == "AWAITING_REVIEW":
+                agreed_count = total_active
+                agreed_seats = [r["id"] for r in active_seats_rows]
+                pending_seats = []
+            elif status_str == "CLOSING_WINDOW":
+                agreed_set = {closing_initiator} if closing_initiator else set()
+                sig_rows = cur.execute(
+                    "SELECT seat_id, payload_json FROM events WHERE session_id = ? AND event_type = 'SIGNAL_COORDINATOR' ORDER BY seq_id DESC LIMIT 50",
+                    (session_id,),
+                ).fetchall()
+                for sr in sig_rows:
+                    p = _safe_json_loads(sr["payload_json"], {})
+                    st = p.get("signal_type") if isinstance(p, dict) else None
+                    if st == "OBJECT_TO_CLOSE":
+                        break
+                    if st in ("OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE") and sr["seat_id"]:
+                        agreed_set.add(sr["seat_id"])
+                agreed_seats = [r["id"] for r in active_seats_rows if r["id"] in agreed_set]
+                pending_seats = [r["id"] for r in active_seats_rows if r["id"] not in agreed_set]
+                agreed_count = len(agreed_seats)
+            elif status_str == "COMPLETED":
+                handoff_exists = cur.execute(
+                    "SELECT 1 FROM events WHERE session_id = ? AND event_type = 'HANDOFF' LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                if handoff_exists or closing_initiator:
+                    agreed_count = total_active
+                    agreed_seats = [r["id"] for r in active_seats_rows]
+                else:
+                    agreed_count = 0
+                    pending_seats = [r["id"] for r in active_seats_rows]
+            else:
+                agreed_count = 0
+                pending_seats = [r["id"] for r in active_seats_rows]
+
+        seat_dicts = [
+            {
+                "id": r["id"],
+                "display_name": r["display_name"],
+                "provider": r["provider"],
+                "model_id": r["model_id"],
+                "role_brief": r["role_brief"],
+                "state": r["state"],
+                "status": r["status"] if "status" in r.keys() and r["status"] else "ACTIVE",
+                "total_cost_usd": r["total_cost_usd"],
+                "last_seen_seq_id": r["last_seen_seq_id"],
+                "config": _safe_json_loads(r["config_json"], {}),
+            }
+            for r in active_seats_rows
+        ]
+
+        summary: Dict[str, Any] = {
+            "id": s_row["id"],
+            "parent_session_id": s_row["parent_session_id"],
+            "forked_from_seq_id": s_row["forked_from_seq_id"],
+            "title": s_row["title"],
+            "objective": s_row["objective"],
+            "status": status_str,
+            "config": config_obj,
+            "budget_limit_usd": s_row["budget_limit_usd"],
+            "total_cost_usd": s_row["total_cost_usd"],
+            "seat_count": len(active_seats_rows),
+            "total_active": total_active,
+            "agreed_count": agreed_count,
+            "event_count": event_count,
+            "created_at": s_row["created_at"],
+            "auto_close_on_handoff": auto_close,
+            "closing_initiator_seat_id": closing_initiator,
+            "seats": seat_dicts,
+        }
+        if include_extra:
+            summary["pending_firewall_count"] = pending_fw_count
+            summary["agreed_seats"] = agreed_seats
+            summary["pending_seats"] = pending_seats
+        return summary
+
 
 @app.get("/api/sessions")
 async def list_sessions() -> List[Dict[str, Any]]:
@@ -650,28 +1008,9 @@ async def list_sessions() -> List[Dict[str, Any]]:
             db_path = item / "council.db"
             if db_path.exists():
                 try:
-                    with sqlite3.connect(str(db_path)) as conn:
-                        conn.row_factory = sqlite3.Row
-                        cur = conn.cursor()
-                        s_row = cur.execute("SELECT * FROM sessions WHERE id = ?", (item.name,)).fetchone()
-                        if s_row:
-                            seat_count = cur.execute("SELECT COUNT(*) FROM seats WHERE session_id = ?", (item.name,)).fetchone()[0]
-                            event_count = cur.execute("SELECT COUNT(*) FROM events WHERE session_id = ?", (item.name,)).fetchone()[0]
-                            closing_initiator = s_row["closing_initiator_seat_id"] if "closing_initiator_seat_id" in s_row.keys() else None
-                            sessions.append({
-                                "id": s_row["id"],
-                                "parent_session_id": s_row["parent_session_id"],
-                                "forked_from_seq_id": s_row["forked_from_seq_id"],
-                                "title": s_row["title"],
-                                "objective": s_row["objective"],
-                                "status": s_row["status"],
-                                "budget_limit_usd": s_row["budget_limit_usd"],
-                                "total_cost_usd": s_row["total_cost_usd"],
-                                "seat_count": seat_count,
-                                "event_count": event_count,
-                                "created_at": s_row["created_at"],
-                                "closing_initiator_seat_id": closing_initiator,
-                            })
+                    summary = _build_session_summary(db_path, item.name, include_extra=False)
+                    if summary:
+                        sessions.append(summary)
                 except Exception as e:
                     print(f"Error reading session {item.name}: {e}")
 
@@ -785,13 +1124,13 @@ async def create_session(req: CreateSessionRequest) -> Dict[str, Any]:
         seats_to_insert = _default_seats_for_configured_providers()
 
     # Write initial files into workspace
-    sdir = get_session_dir(session_id)
+    sdir = get_session_dir(session_id, create=True)
     for rel_path, content in initial_files.items():
         fpath = sdir / rel_path
         fpath.parent.mkdir(parents=True, exist_ok=True)
         fpath.write_text(content)
 
-    with sqlite3.connect(str(db_path)) as conn:
+    with open_db_conn(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO sessions (id, title, objective, status, config_json, budget_limit_usd, total_cost_usd)
@@ -840,75 +1179,10 @@ async def get_session(session_id: str) -> Dict[str, Any]:
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        s_row = cur.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-        if not s_row:
-            raise HTTPException(status_code=404, detail="Session not found")
-
-        seats_rows = cur.execute("SELECT * FROM seats WHERE session_id = ?", (session_id,)).fetchall()
-        event_count = cur.execute("SELECT COUNT(*) FROM events WHERE session_id = ?", (session_id,)).fetchone()[0]
-        pending_fw_count = cur.execute("SELECT COUNT(*) FROM ipc_audit_log WHERE session_id = ? AND firewall_decision = 'PENDING_OBSERVER'", (session_id,)).fetchone()[0]
-
-        closing_initiator = s_row["closing_initiator_seat_id"] if "closing_initiator_seat_id" in s_row.keys() else None
-        agreed_count = None
-        total_active = len(seats_rows)
-        agreed_seats = []
-        pending_seats = []
-
-        mgr = get_council_manager()
-        runtime = mgr.get_council(session_id)
-        if runtime and hasattr(runtime, "engine") and hasattr(runtime.engine, "_closing_states"):
-            cs = runtime.engine._closing_states.get(session_id)
-            if cs:
-                closing_initiator = cs.initiator_seat_id
-                agreed_count = len(cs.agreed_seat_ids)
-                total_active = len(cs.agreed_seat_ids) + len(cs.pending_seat_ids)
-                agreed_seats = list(cs.agreed_seat_ids)
-                pending_seats = list(cs.pending_seat_ids)
-
-        if agreed_count is None:
-            if s_row["status"] == "AWAITING_REVIEW":
-                agreed_count = total_active
-                agreed_seats = [r["id"] for r in seats_rows]
-                pending_seats = []
-            elif s_row["status"] == "CLOSING_WINDOW":
-                agreed_count = 1
-                agreed_seats = [closing_initiator] if closing_initiator else []
-                pending_seats = [r["id"] for r in seats_rows if r["id"] != closing_initiator]
-
-        return {
-            "id": s_row["id"],
-            "parent_session_id": s_row["parent_session_id"],
-            "forked_from_seq_id": s_row["forked_from_seq_id"],
-            "title": s_row["title"],
-            "objective": s_row["objective"],
-            "status": s_row["status"],
-            "budget_limit_usd": s_row["budget_limit_usd"],
-            "total_cost_usd": s_row["total_cost_usd"],
-            "created_at": s_row["created_at"],
-            "event_count": event_count,
-            "pending_firewall_count": pending_fw_count,
-            "closing_initiator_seat_id": closing_initiator,
-            "agreed_count": agreed_count,
-            "total_active": total_active,
-            "agreed_seats": agreed_seats,
-            "pending_seats": pending_seats,
-            "seats": [
-                {
-                    "id": r["id"],
-                    "display_name": r["display_name"],
-                    "provider": r["provider"],
-                    "model_id": r["model_id"],
-                    "role_brief": r["role_brief"],
-                    "state": r["state"],
-                    "total_cost_usd": r["total_cost_usd"],
-                    "last_seen_seq_id": r["last_seen_seq_id"],
-                }
-                for r in seats_rows
-            ],
-        }
+    summary = _build_session_summary(db_path, session_id, include_extra=True)
+    if not summary:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return summary
 
 
 @app.post("/api/sessions/{session_id}/pause")
@@ -923,7 +1197,7 @@ async def pause_session(session_id: str) -> Dict[str, Any]:
     if runtime:
         await mgr.pause_council(session_id)
     else:
-        with sqlite3.connect(str(db_path)) as conn:
+        with open_db_conn(db_path) as conn:
             conn.execute("UPDATE sessions SET status = 'PAUSED' WHERE id = ?", (session_id,))
             conn.commit()
 
@@ -944,19 +1218,21 @@ async def resume_session(session_id: str) -> Dict[str, Any]:
 
     mgr = get_council_manager()
     runtime = await mgr.ensure_runtime(session_id)
+    actual_status = "RUNNING"
     if runtime:
-        await mgr.resume_council(session_id)
+        resumed = await mgr.resume_council(session_id)
+        actual_status = runtime.status if not resumed else "RUNNING"
     else:
-        with sqlite3.connect(str(db_path)) as conn:
+        with open_db_conn(db_path) as conn:
             conn.execute("UPDATE sessions SET status = 'RUNNING' WHERE id = ?", (session_id,))
             conn.commit()
 
     await hub.broadcast_to_session(session_id, {
         "type": "SESSION_STATE",
         "session_id": session_id,
-        "status": "RUNNING",
+        "status": actual_status,
     })
-    return {"status": "ok", "session_status": "RUNNING"}
+    return {"status": "ok", "session_status": actual_status}
 
 
 @app.post("/api/sessions/{session_id}/step")
@@ -968,14 +1244,21 @@ async def step_session(session_id: str) -> Dict[str, Any]:
 
     mgr = get_council_manager()
     runtime = await mgr.ensure_runtime(session_id)
+    post_status = "PAUSED"
     if runtime:
         await mgr.step_council(session_id)
+        post_status = runtime.status
 
     await hub.broadcast_to_session(session_id, {
         "type": "SESSION_STEP",
         "session_id": session_id,
     })
-    return {"status": "ok", "message": "Step triggered"}
+    await hub.broadcast_to_session(session_id, {
+        "type": "SESSION_STATE",
+        "session_id": session_id,
+        "status": post_status,
+    })
+    return {"status": "ok", "message": "Step triggered", "session_status": post_status}
 
 
 @app.post("/api/sessions/{session_id}/fork")
@@ -1003,6 +1286,9 @@ async def fork_session(session_id: str, req: ForkSessionRequest) -> Dict[str, An
 async def resolve_handoff(session_id: str, req: HandoffResolveRequest) -> Dict[str, Any]:
     """Resolve executive handoff: accept & archive or reopen with note."""
     mgr = get_council_manager()
+    runtime = await mgr.ensure_runtime(session_id)
+    if not runtime:
+        raise HTTPException(status_code=404, detail="Session not found")
     if req.action == "accept":
         res = await mgr.end_council(session_id, mode="graceful", generate_debrief=True)
         await hub.broadcast_to_session(session_id, {
@@ -1090,43 +1376,157 @@ async def hot_remove_seat(session_id: str, seat_id: str, req: HotRemoveSeatReque
 # REST API: Coordinator Command Plane Endpoints
 # ==============================================================================
 
-@app.post("/api/coordinator/message")
-async def post_coordinator_message(req: CoordinatorMessageRequest) -> Dict[str, Any]:
-    """Process message through ControlPlaneCoordinator."""
-    coord = get_coordinator()
-    result = await coord.process_user_message(req.message, req.active_session_id)
+async def _build_launch_card_from_tool_call(
+    tc: Dict[str, Any],
+    mgr: Any,
+    fallback_new_sids: List[str],
+) -> Dict[str, Any]:
+    """Build a rich LAUNCH_CARD payload including session_id, name, objective, seats, and budget_usd."""
+    targs = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+    tc_res = tc.get("result") if isinstance(tc.get("result"), dict) else {}
 
-    # Broadcast coordinator message to WebSocket
+    sid = tc_res.get("session_id")
+    if not sid and fallback_new_sids:
+        target_name = targs.get("name") or targs.get("title")
+        matched_idx = None
+        if target_name:
+            for idx, cand_sid in enumerate(fallback_new_sids):
+                rt = mgr.get_council(cand_sid)
+                if rt and rt.name == target_name:
+                    matched_idx = idx
+                    break
+        sid = fallback_new_sids.pop(matched_idx if matched_idx is not None else 0)
+
+    runtime = mgr.get_council(sid) if sid else None
+
+    seats_data = tc_res.get("seats")
+    if not seats_data and runtime is not None:
+        try:
+            seat_recs = await runtime.storage.list_seats(session_id=sid)
+            seats_data = [
+                {
+                    "id": s.id,
+                    "display_name": s.display_name,
+                    "provider": s.provider,
+                    "model_id": s.model_id,
+                    "role_brief": s.role_brief,
+                    "state": s.state,
+                    "status": getattr(s, "status", "ACTIVE"),
+                }
+                for s in seat_recs
+                if getattr(s, "status", "ACTIVE") == "ACTIVE"
+            ]
+        except Exception:
+            seats_data = []
+    if not seats_data:
+        seats_data = list(targs.get("seats") or [])
+
+    name_val = (
+        tc_res.get("name")
+        or targs.get("name")
+        or targs.get("title")
+        or (runtime.name if runtime else None)
+        or "New Council"
+    )
+    objective_val = (
+        tc_res.get("objective")
+        or targs.get("objective")
+        or (runtime.objective if runtime else "")
+    )
+    budget_raw = tc_res.get("budget_usd")
+    if budget_raw is None:
+        budget_raw = targs.get("budget_usd", targs.get("budget_limit_usd"))
+    if budget_raw is None and runtime is not None:
+        budget_raw = runtime.budget_usd
+    budget_val = float(budget_raw if budget_raw is not None else 10.0)
+
+    rich_card: Dict[str, Any] = {
+        "status": tc_res.get("status") or (runtime.status if runtime else "RUNNING"),
+        "session_id": sid,
+        "name": name_val,
+        "title": name_val,
+        "objective": objective_val,
+        "budget_usd": budget_val,
+        "budget_limit_usd": budget_val,
+        "seats": seats_data,
+        "seat_count": len(seats_data),
+        "auto_close_on_handoff": bool(
+            tc_res.get("auto_close_on_handoff", targs.get("auto_close_on_handoff", False))
+        ),
+    }
+    tc["result"] = rich_card
+    return rich_card
+
+
+async def _run_coordinator_turn(message: str, active_session_id: Optional[str]) -> Dict[str, Any]:
+    """Execute a ControlPlaneCoordinator turn and broadcast rich messages, launch cards, and mutation badges."""
+    coord = get_coordinator()
+    mgr = get_council_manager()
+    pre_sids = set(mgr.councils.keys())
+
+    result = await coord.process_user_message(message, active_session_id)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    new_sids = [sid for sid in mgr.councils.keys() if sid not in pre_sids]
+    launch_cards: List[Dict[str, Any]] = []
+    created_session_ids: List[str] = []
+    mutation_badges: List[Dict[str, Any]] = []
+
+    for tc in result.get("tool_calls", []):
+        tname = tc.get("name")
+        targs = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+        if tname == "create_council":
+            rich_card = await _build_launch_card_from_tool_call(tc, mgr, new_sids)
+            launch_cards.append(rich_card)
+            if rich_card.get("session_id"):
+                created_session_ids.append(rich_card["session_id"])
+        elif tname in ("add_seat", "remove_seat", "control_council", "end_council"):
+            mutation_badges.append({
+                "type": "MUTATION_BADGE",
+                "type_name": "add" if tname == "add_seat" else ("remove" if tname == "remove_seat" else "control"),
+                "text": f"Executed tool: {tname}",
+                "session_id": targs.get("session_id") or active_session_id,
+                "details": targs,
+                "result": tc.get("result"),
+                "timestamp": now_iso,
+            })
+
+    created_sid = created_session_ids[-1] if created_session_ids else None
+    result["created_session_id"] = created_sid
+    result["launch_cards"] = launch_cards
+
+    # Broadcast coordinator message to WebSocket listeners
     await hub.broadcast_coordinator({
         "type": "COORDINATOR_MESSAGE",
         "role": "coordinator",
         "content": result.get("response", ""),
         "tool_calls": result.get("tool_calls", []),
         "cost_usd": result.get("cost_usd", 0.0),
-        "active_session_id": req.active_session_id,
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "active_session_id": active_session_id,
+        "created_session_id": created_sid,
+        "launch_cards": launch_cards,
+        "timestamp": now_iso,
     })
 
-    # Broadcast launch card or mutation badges if tools were invoked
-    for tc in result.get("tool_calls", []):
-        tname = tc.get("name")
-        targs = tc.get("arguments", {})
-        if tname == "create_council":
-            await hub.broadcast_coordinator({
-                "type": "LAUNCH_CARD",
-                "card": targs,
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            })
-        elif tname in ("add_seat", "remove_seat", "control_council", "end_council"):
-            await hub.broadcast_coordinator({
-                "type": "MUTATION_BADGE",
-                "type_name": "add" if tname == "add_seat" else ("remove" if tname == "remove_seat" else "control"),
-                "text": f"Executed tool: {tname}",
-                "details": targs,
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            })
+    for card in launch_cards:
+        await hub.broadcast_coordinator({
+            "type": "LAUNCH_CARD",
+            "card": card,
+            "result": card,
+            "session_id": card.get("session_id"),
+            "timestamp": now_iso,
+        })
+
+    for badge in mutation_badges:
+        await hub.broadcast_coordinator(badge)
 
     return result
+
+
+@app.post("/api/coordinator/message")
+async def post_coordinator_message(req: CoordinatorMessageRequest) -> Dict[str, Any]:
+    """Process message through ControlPlaneCoordinator."""
+    return await _run_coordinator_turn(req.message, req.active_session_id)
 
 
 @app.get("/api/coordinator/history")
@@ -1232,8 +1632,7 @@ async def get_events(
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
+    with open_db_conn(db_path) as conn:
         cur = conn.cursor()
         query = "SELECT * FROM events WHERE session_id = ? AND seq_id > ?"
         params: List[Any] = [session_id, since_seq]
@@ -1249,12 +1648,13 @@ async def get_events(
         for r in rows:
             events.append({
                 "seq_id": r["seq_id"],
+                "session_id": r["session_id"],
                 "wave_id": r["wave_id"],
                 "seat_id": r["seat_id"],
                 "event_type": r["event_type"],
                 "visibility": r["visibility"],
-                "target_seats": json.loads(r["target_seats_json"] or "[]"),
-                "payload": json.loads(r["payload_json"] or "{}"),
+                "target_seats": _safe_json_loads(r["target_seats_json"], []),
+                "payload": _safe_json_loads(r["payload_json"], {}),
                 "git_commit_sha": r["git_commit_sha"],
                 "input_tokens": r["input_tokens"],
                 "cached_tokens": r["cached_tokens"],
@@ -1273,7 +1673,7 @@ async def post_observer_broadcast(session_id: str, req: ObserverBroadcastRequest
         raise HTTPException(status_code=404, detail="Session not found")
 
     payload = {"content": req.content, "message": req.content, "mentions": req.mentions}
-    with sqlite3.connect(str(db_path)) as conn:
+    with open_db_conn(db_path) as conn:
         cur = conn.cursor()
         # Find current wave_id
         last_wave = cur.execute("SELECT MAX(wave_id) FROM events WHERE session_id = ?", (session_id,)).fetchone()[0] or 1
@@ -1321,7 +1721,7 @@ async def post_user_dm(session_id: str, req: UserDMRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=404, detail="Session not found")
 
     clean_seat_id = req.seat_id.lstrip("@")
-    with sqlite3.connect(str(db_path)) as conn:
+    with open_db_conn(db_path) as conn:
         cur = conn.cursor()
         # Verify seat exists
         seat = cur.execute("SELECT id FROM seats WHERE session_id = ? AND id = ?", (session_id, clean_seat_id)).fetchone()
@@ -1371,29 +1771,32 @@ async def post_user_dm(session_id: str, req: UserDMRequest) -> Dict[str, Any]:
 # ==============================================================================
 
 @app.get("/api/sessions/{session_id}/seats")
-async def list_seats(session_id: str) -> List[Dict[str, Any]]:
-    """List all council seats with status and USD spend."""
+async def list_seats(session_id: str, include_removed: bool = Query(False)) -> List[Dict[str, Any]]:
+    """List council seats with status and USD spend."""
     db_path = get_db_path(session_id)
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute("SELECT * FROM seats WHERE session_id = ?", (session_id,)).fetchall()
-        return [
-            {
+    with open_db_conn(db_path) as conn:
+        rows = conn.execute("SELECT * FROM seats WHERE session_id = ? ORDER BY id ASC", (session_id,)).fetchall()
+        result: List[Dict[str, Any]] = []
+        for r in rows:
+            seat_status = r["status"] if "status" in r.keys() and r["status"] else "ACTIVE"
+            if not include_removed and seat_status == "REMOVED":
+                continue
+            result.append({
                 "id": r["id"],
                 "display_name": r["display_name"],
                 "provider": r["provider"],
                 "model_id": r["model_id"],
                 "role_brief": r["role_brief"],
                 "state": r["state"],
+                "status": seat_status,
                 "total_cost_usd": r["total_cost_usd"],
                 "last_seen_seq_id": r["last_seen_seq_id"],
-                "config": json.loads(r["config_json"] or "{}"),
-            }
-            for r in rows
-        ]
+                "config": _safe_json_loads(r["config_json"], {}),
+            })
+        return result
 
 
 @app.get("/api/sessions/{session_id}/seats/{seat_id}/mind")
@@ -1403,8 +1806,7 @@ async def get_seat_mind(session_id: str, seat_id: str) -> Dict[str, Any]:
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
+    with open_db_conn(db_path) as conn:
         cur = conn.cursor()
         seat = cur.execute("SELECT * FROM seats WHERE session_id = ? AND id = ?", (session_id, seat_id)).fetchone()
         if not seat:
@@ -1650,8 +2052,7 @@ async def get_pending_firewall_actions(session_id: str) -> List[Dict[str, Any]]:
     if not db_path.exists():
         return []
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
+    with open_db_conn(db_path) as conn:
         rows = conn.execute("""
             SELECT * FROM ipc_audit_log
             WHERE session_id = ? AND firewall_decision = 'PENDING_OBSERVER'
@@ -1666,7 +2067,7 @@ async def get_pending_firewall_actions(session_id: str) -> List[Dict[str, Any]]:
                 "seat_id": r["seat_id"],
                 "bridge_module": r["bridge_module"],
                 "action": r["action"],
-                "request_summary": json.loads(r["request_summary_json"] or "{}"),
+                "request_summary": _safe_json_loads(r["request_summary_json"], {}),
                 "created_at": r["created_at"],
             })
         return pending
@@ -1682,8 +2083,7 @@ async def resolve_firewall_decision(session_id: str, call_id: int, req: Firewall
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
+    with open_db_conn(db_path) as conn:
         cur = conn.cursor()
         row = cur.execute("SELECT * FROM ipc_audit_log WHERE session_id = ? AND id = ?", (session_id, call_id)).fetchone()
         if not row:
@@ -1734,8 +2134,7 @@ async def get_firewall_audit_log(session_id: str, limit: int = Query(100, ge=1, 
     if not db_path.exists():
         return []
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
+    with open_db_conn(db_path) as conn:
         rows = conn.execute("""
             SELECT * FROM ipc_audit_log
             WHERE session_id = ?
@@ -1750,7 +2149,7 @@ async def get_firewall_audit_log(session_id: str, limit: int = Query(100, ge=1, 
                 "seat_id": r["seat_id"],
                 "bridge_module": r["bridge_module"],
                 "action": r["action"],
-                "request_summary": json.loads(r["request_summary_json"] or "{}"),
+                "request_summary": _safe_json_loads(r["request_summary_json"], {}),
                 "firewall_decision": r["firewall_decision"],
                 "latency_ms": r["latency_ms"],
                 "created_at": r["created_at"],
@@ -1769,8 +2168,7 @@ async def get_session_stats(session_id: str) -> Dict[str, Any]:
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
+    with open_db_conn(db_path) as conn:
         cur = conn.cursor()
         s_row = cur.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
         if not s_row:
@@ -1917,15 +2315,7 @@ async def coordinator_websocket_endpoint(websocket: WebSocket) -> None:
                 elif action == "message":
                     user_msg = msg.get("message", "")
                     active_sid = msg.get("active_session_id")
-                    coord = get_coordinator()
-                    res = await coord.process_user_message(user_msg, active_sid)
-                    await websocket.send_text(json.dumps({
-                        "type": "COORDINATOR_MESSAGE",
-                        "role": "coordinator",
-                        "content": res.get("response", ""),
-                        "tool_calls": res.get("tool_calls", []),
-                        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                    }))
+                    await _run_coordinator_turn(user_msg, active_sid)
             except Exception as e:
                 await websocket.send_text(json.dumps({"type": "ERROR", "message": str(e)}))
     except WebSocketDisconnect:

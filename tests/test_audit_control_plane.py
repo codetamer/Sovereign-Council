@@ -388,3 +388,159 @@ async def test_council_manager_control_actions_extended(audit_env):
     fork_res = await coordinator.control_council(sid, "fork", value={"new_session_id": "sess_ctrl_forked"})
     assert fork_res["status"] == "success"
     assert "sess_ctrl_forked" in manager.councils
+
+
+@pytest.mark.anyio
+async def test_create_council_enriched_seat_metadata_audit(audit_env):
+    """Audit enriched create_council return payload and active_configured_models discovery."""
+    _, _, _, manager, coordinator = audit_env
+
+    catalog = coordinator.list_models_and_arenas("all")
+    assert "configured_providers" in catalog
+    assert "active_configured_models" in catalog
+    assert "models" in catalog
+    assert "arenas" in catalog
+
+    created = await coordinator.create_council(
+        name="Audit Enriched Council",
+        objective="Design and verify a deterministic order matching engine in /workspace/shared/matcher.py.",
+        budget_usd=10.0,
+        seats=[
+            {
+                "seat_id": "arch_1",
+                "display_name": "Matching Architect",
+                "provider": "mock",
+                "model_id": "glm-5.3",
+                "role_brief": "Owns price-time priority matching engine design and /workspace/shared/matcher.py implementation.",
+            },
+            {
+                "display_name": "Stress Adversary",
+                "provider": "mock",
+                "model_id": "deepseek-v4.1-flash",
+                "role_brief": "Tests race conditions, partial fills, and order cancellation invariants via automated fuzzing.",
+            },
+        ],
+    )
+
+    assert created["status"] == "created"
+    assert created["council_status"] == "RUNNING"
+    assert created["seat_count"] == 2
+    assert len(created["seats"]) == 2
+    for seat in created["seats"]:
+        assert set(seat.keys()) == {"id", "display_name", "provider", "model_id", "role_brief"}
+    assert created["seats"][0]["id"] == "arch_1"
+    assert created["seats"][1]["id"] == "stress_adversary"
+
+    rt = manager.get_council(created["session_id"])
+    persisted_seats = await rt.storage.list_seats(created["session_id"])
+    assert {s.id for s in persisted_seats} == {"arch_1", "stress_adversary"}
+
+
+@pytest.mark.anyio
+async def test_starting_coordinator_casting_and_ironclad_dormancy_audit(audit_env):
+    """Audit single-mission Starting Coordinator casting, provider message compatibility, and dormancy."""
+    from orchestrator.coordinator import CONSTITUTIONAL_SYSTEM_PROMPT
+    from orchestrator.providers import LLMResponse, MockAdapter, ToolCall
+
+    _, _, _, manager, coordinator = audit_env
+
+    assert "Starting Coordinator" in CONSTITUTIONAL_SYSTEM_PROMPT
+    assert "zero-token idle dormancy" in CONSTITUTIONAL_SYSTEM_PROMPT
+
+    turns = 0
+
+    def hook(model_id, system_prompt, messages, tools, config):
+        nonlocal turns
+        turns += 1
+        # Every message passed to adapter must use standard user/assistant roles only
+        for m in messages:
+            assert m["role"] in ("user", "assistant"), f"Invalid adapter message role: {m['role']}"
+
+        if turns == 1:
+            return LLMResponse(
+                content="",
+                tool_calls=[ToolCall(id="c1", name="list_models_and_arenas", arguments={"category": "all"})],
+            )
+        if turns == 2:
+            # First try a major violation to verify actionable error loop recovery
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="c2_bad",
+                        name="create_council",
+                        arguments={
+                            "name": "Faulty Council",
+                            "objective": "Step 1: design. Step 2: implement.",
+                            "seats": [
+                                {
+                                    "id": "s1",
+                                    "display_name": "Seat 1",
+                                    "provider": "mock",
+                                    "model_id": "mock-v1",
+                                    "role_brief": "Core architect.",
+                                }
+                            ],
+                        },
+                    )
+                ],
+            )
+        if turns == 3:
+            assert any("actionable_feedback" in str(m.get("content", "")) for m in messages)
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="c3_good",
+                        name="create_council",
+                        arguments={
+                            "name": "Sovereign Audit Council",
+                            "objective": "Build and verify a deterministic ledger reconciliation module in /workspace/shared/ledger.py.",
+                            "seats": [
+                                {
+                                    "id": "architect",
+                                    "display_name": "Systems Architect",
+                                    "provider": "mock",
+                                    "model_id": "glm-5.3",
+                                    "role_brief": "Designs the double-entry reconciliation core and invariant assertions in /workspace/shared/ledger.py. Focuses on integer-cent exactness and auditability.",
+                                },
+                                {
+                                    "id": "red_team",
+                                    "display_name": "Adversarial Auditor",
+                                    "provider": "mock",
+                                    "model_id": "kimi-k3.1-pro",
+                                    "role_brief": "Probes idempotency, duplicate transaction injection, and rounding drift failure modes. Challenges unverified balance assertions.",
+                                },
+                                {
+                                    "id": "validator",
+                                    "display_name": "Empirical Validator",
+                                    "provider": "mock",
+                                    "model_id": "mistral-large-4",
+                                    "role_brief": "Authors automated pytest property tests and verifies deterministic replay across /workspace/shared/test_ledger.py.",
+                                },
+                            ],
+                        },
+                    )
+                ],
+            )
+        return LLMResponse(
+            content=(
+                "Council launched (`"
+                + next(iter(manager.councils.keys()))
+                + "`). All 3 epistemic seats are active. Stepping aside into zero-token idle dormancy."
+            ),
+            tool_calls=[],
+        )
+
+    coordinator.provider_adapter = MockAdapter(response_hook=hook)
+    res = await coordinator.process_user_message(
+        "Create a council to build a deterministic ledger reconciliation module."
+    )
+
+    assert turns == 4
+    sid = res["created_session_id"]
+    assert sid in manager.councils
+    assert manager.councils[sid].status == "RUNNING"
+    assert "zero-token idle dormancy" in res["response"]
+    # Coordinator must hold zero background loops/tasks
+    assert not hasattr(coordinator, "_background_task")

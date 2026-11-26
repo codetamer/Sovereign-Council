@@ -283,6 +283,11 @@ class ManagedConnection(sqlite3.Connection):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
+            if exc_type is not None and self.in_transaction:
+                try:
+                    self.rollback()
+                except Exception:
+                    pass
             super().__exit__(exc_type, exc_val, exc_tb)
         finally:
             self.close()
@@ -319,12 +324,16 @@ class Storage:
             isolation_level=None,  # Explicit transaction management
             factory=ManagedConnection,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     def init_db(self) -> None:
         """Initialize SQLite database with complete WAL schema, indices, and v2.1 automatic migrations."""
@@ -1915,8 +1924,18 @@ class Storage:
 class AsyncStorage:
     """Asynchronous facade over Storage for clean `await storage.log_event(...)` ergonomics."""
 
-    def __init__(self, db_path: Union[str, Path], session_id: Optional[str] = None):
+    def __init__(
+        self,
+        db_path: Union[str, Path],
+        session_id: Optional[str] = None,
+        on_event_logged: Optional[Any] = None,
+    ):
         self._sync_storage = Storage(db_path, session_id=session_id)
+        self._on_event_logged = on_event_logged
+
+    def set_on_event_logged(self, callback: Optional[Any]) -> None:
+        """Attach or clear an async/sync callback invoked after log_event commits."""
+        self._on_event_logged = callback
 
     @property
     def sync(self) -> Storage:
@@ -1962,7 +1981,15 @@ class AsyncStorage:
         await self._sync_storage.async_update_seat_checkpoint(*args, **kwargs)
 
     async def log_event(self, *args, **kwargs) -> EventRecord:
-        return await self._sync_storage.async_log_event(*args, **kwargs)
+        event = await self._sync_storage.async_log_event(*args, **kwargs)
+        if self._on_event_logged is not None:
+            try:
+                res = self._on_event_logged(event)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:
+                logger.debug(f"on_event_logged callback error: {exc}")
+        return event
 
     async def get_event(self, *args, **kwargs) -> Optional[EventRecord]:
         return await self._sync_storage.async_get_event(*args, **kwargs)

@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import inspect
 import json
 import os
+import shlex
+import signal
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,8 +63,37 @@ def resolve_scope_path(
     # Ensure base directory exists
     base_dir.mkdir(parents=True, exist_ok=True)
 
+    # Normalize virtual container prefixes emitted by LLMs (e.g. /workspace/shared/...)
+    clean_rel = (rel_path or ".").strip() or "."
+    if scope == "shared":
+        for prefix in ("/workspace/shared/", "/shared/"):
+            if clean_rel.startswith(prefix):
+                clean_rel = clean_rel[len(prefix):] or "."
+                break
+        if clean_rel in ("/workspace/shared", "/shared"):
+            clean_rel = "."
+    elif scope == "private":
+        for prefix in (f"/workspace/private/{seat_id}/", f"/private/{seat_id}/"):
+            if clean_rel.startswith(prefix):
+                clean_rel = clean_rel[len(prefix):] or "."
+                break
+        else:
+            for generic_prefix in ("/workspace/private/", "/private/"):
+                if clean_rel.startswith(generic_prefix):
+                    remainder = clean_rel[len(generic_prefix):]
+                    first_seg = remainder.split("/", 1)[0]
+                    other_seat_dir = workspace_dir / "private" / first_seg
+                    if first_seg and first_seg != seat_id and other_seat_dir.exists():
+                        raise SecurityError(
+                            f"Access denied: path '{rel_path}' escapes {scope} boundary for seat '{seat_id}'."
+                        )
+                    clean_rel = remainder or "."
+                    break
+        if clean_rel in (f"/workspace/private/{seat_id}", f"/private/{seat_id}", "/workspace/private", "/private"):
+            clean_rel = "."
+
     # Clean and resolve target path
-    target = (base_dir / rel_path).resolve()
+    target = (base_dir / clean_rel).resolve()
     try:
         target.relative_to(base_dir)
     except ValueError:
@@ -740,16 +772,20 @@ def execute_list_files(
         return make_error_payload("NOT_A_DIRECTORY", f"Path '{rel_path}' is a file, not a directory.", scope=scope, path=rel_path)
 
     entries = []
-    for item in sorted(target_dir.rglob("*")):
-        if item.is_file():
-            # Skip hidden git or venv junk if inside workspace
-            rel_to_target = item.relative_to(target_dir).as_posix()
-            if ".git" in rel_to_target.split("/") or "__pycache__" in rel_to_target.split("/"):
-                continue
+    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache"}
+    walk_items: List[Tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(target_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+        for fname in sorted(filenames):
+            fpath = Path(dirpath) / fname
+            walk_items.append((fpath.relative_to(target_dir).as_posix(), fpath))
 
-            size_bytes = item.stat().st_size
-            line_count = 0
-            is_text = False
+    walk_items.sort(key=lambda pair: pair[0])
+    for rel_to_target, item in walk_items:
+        size_bytes = item.stat().st_size
+        line_count = 0
+        is_text = False
+        if size_bytes <= 2_000_000:
             try:
                 with open(item, "r", encoding="utf-8", errors="ignore") as f:
                     for _ in f:
@@ -758,16 +794,16 @@ def execute_list_files(
             except Exception:
                 pass
 
-            sha = compute_file_sha256(item)
-            entry = {
-                "path": rel_to_target,
-                "size_bytes": size_bytes,
-                "sha256": sha[:12] + "..." if sha else "",
-                "full_sha256": sha,
-            }
-            if is_text:
-                entry["lines"] = line_count
-            entries.append(entry)
+        sha = compute_file_sha256(item)
+        entry = {
+            "path": rel_to_target,
+            "size_bytes": size_bytes,
+            "sha256": sha[:12] + "..." if sha else "",
+            "full_sha256": sha,
+        }
+        if is_text:
+            entry["lines"] = line_count
+        entries.append(entry)
 
     return {
         "status": "success",
@@ -796,7 +832,7 @@ def execute_read_file(
         return make_error_payload(
             "NOT_FOUND",
             f"File '{rel_path}' does not exist in {scope} workspace.",
-            hint="Call list_files(scope='{scope}') to check directory contents.",
+            hint=f"Call list_files(scope='{scope}') to check directory contents.",
             scope=scope,
             path=rel_path,
         )
@@ -816,9 +852,18 @@ def execute_read_file(
     except Exception as e:
         return make_error_payload("READ_ERROR", f"Failed to read file: {e}", scope=scope, path=rel_path)
 
+    try:
+        s_line = int(start_line) if start_line is not None else 1
+    except (TypeError, ValueError):
+        s_line = 1
+    try:
+        e_line = int(end_line) if end_line is not None else 200
+    except (TypeError, ValueError):
+        e_line = 200
+
     total_lines = len(all_lines)
-    start_idx = max(0, start_line - 1)
-    end_idx = min(total_lines, max(start_idx, end_line))
+    start_idx = max(0, s_line - 1)
+    end_idx = min(total_lines, max(start_idx, e_line))
     slice_lines = all_lines[start_idx:end_idx]
 
     formatted_lines = [
@@ -838,6 +883,43 @@ def execute_read_file(
     }
 
 
+def _auto_commit_shared(
+    git_ledger: Optional[Any],
+    workspace_dir: Path,
+    target_file: Path,
+    seat_id: str,
+    op_name: str,
+    rel_path: str,
+    seq_id: int = 0,
+) -> Optional[str]:
+    """Perform silent Git auto-commit on /shared/ edits when git_ledger is configured."""
+    if git_ledger is None:
+        return None
+    shared_dir = (workspace_dir / "shared").resolve()
+    try:
+        git_rel = target_file.resolve().relative_to(shared_dir).as_posix()
+    except ValueError:
+        git_rel = rel_path
+
+    try:
+        if hasattr(git_ledger, "auto_commit"):
+            return git_ledger.auto_commit(
+                seat_id=seat_id,
+                message=f"{op_name}({git_rel}) by {seat_id}",
+                files=[git_rel],
+            )
+        if hasattr(git_ledger, "commit_shared_edit"):
+            return git_ledger.commit_shared_edit(
+                seat_id=seat_id,
+                file_path=git_rel,
+                commit_msg=f"{op_name}({git_rel}) by {seat_id}",
+                seq_id=seq_id,
+            )
+    except Exception:
+        pass
+    return None
+
+
 def execute_write_file(
     workspace_dir: Path,
     seat_id: str,
@@ -853,6 +935,14 @@ def execute_write_file(
         target_file = resolve_scope_path(workspace_dir, seat_id, scope, rel_path)
     except SecurityError as e:
         return make_error_payload("ACCESS_DENIED", str(e), scope=scope, path=rel_path)
+
+    if target_file.is_dir():
+        return make_error_payload(
+            "IS_A_DIRECTORY",
+            f"Path '{rel_path}' is a directory, not a file.",
+            scope=scope,
+            path=rel_path,
+        )
 
     existing_sha = compute_file_sha256(target_file) if target_file.exists() else ""
 
@@ -883,26 +973,11 @@ def execute_write_file(
         f.write(content)
 
     new_sha256 = compute_file_sha256(target_file)
-    git_commit_sha = None
-
-    # Silent Git auto-commit if in shared scope and git_ledger is provided
-    if scope == "shared" and git_ledger is not None:
-        try:
-            if hasattr(git_ledger, "auto_commit"):
-                git_commit_sha = git_ledger.auto_commit(
-                    seat_id=seat_id,
-                    message=f"write_file({rel_path}) by {seat_id}",
-                    files=[rel_path],
-                )
-            elif hasattr(git_ledger, "commit_shared_edit"):
-                git_commit_sha = git_ledger.commit_shared_edit(
-                    seat_id=seat_id,
-                    file_path=rel_path,
-                    commit_msg=f"write_file({rel_path}) by {seat_id}",
-                    seq_id=seq_id,
-                )
-        except Exception:
-            pass
+    git_commit_sha = (
+        _auto_commit_shared(git_ledger, workspace_dir, target_file, seat_id, "write_file", rel_path, seq_id)
+        if scope == "shared"
+        else None
+    )
 
     return {
         "status": "success",
@@ -933,6 +1008,8 @@ def execute_patch_file(
 
     if not target_file.exists():
         return make_error_payload("NOT_FOUND", f"File '{rel_path}' does not exist in {scope}.", scope=scope, path=rel_path)
+    if target_file.is_dir():
+        return make_error_payload("IS_A_DIRECTORY", f"Path '{rel_path}' is a directory, not a file.", scope=scope, path=rel_path)
 
     current_content = target_file.read_text(encoding="utf-8", errors="replace")
     current_sha256 = compute_text_sha256(current_content)
@@ -974,25 +1051,11 @@ def execute_patch_file(
         f.write(new_content)
 
     new_sha256 = compute_file_sha256(target_file)
-    git_commit_sha = None
-
-    if scope == "shared" and git_ledger is not None:
-        try:
-            if hasattr(git_ledger, "auto_commit"):
-                git_commit_sha = git_ledger.auto_commit(
-                    seat_id=seat_id,
-                    message=f"patch_file({rel_path}) by {seat_id}",
-                    files=[rel_path],
-                )
-            elif hasattr(git_ledger, "commit_shared_edit"):
-                git_commit_sha = git_ledger.commit_shared_edit(
-                    seat_id=seat_id,
-                    file_path=rel_path,
-                    commit_msg=f"patch_file({rel_path}) by {seat_id}",
-                    seq_id=seq_id,
-                )
-        except Exception:
-            pass
+    git_commit_sha = (
+        _auto_commit_shared(git_ledger, workspace_dir, target_file, seat_id, "patch_file", rel_path, seq_id)
+        if scope == "shared"
+        else None
+    )
 
     return {
         "status": "success",
@@ -1031,31 +1094,36 @@ def execute_git_inspect(
 
     # Direct fallback via subprocess
     git_cwd = shared_dir if (shared_dir / ".git").exists() else workspace_dir
+    try:
+        target_args = shlex.split(target) if target else []
+    except ValueError:
+        target_args = target.split() if target else []
+
     cmd = ["git"]
     if action == "log":
         cmd.extend(["log"])
-        if target:
-            cmd.extend(target.split())
+        if target_args:
+            cmd.extend(target_args)
         else:
             cmd.extend(["-n", "10", "--oneline", "--stat"])
     elif action == "diff":
         cmd.extend(["diff"])
-        if target:
-            cmd.extend(target.split())
+        if target_args:
+            cmd.extend(target_args)
     elif action == "blame":
         cmd.extend(["blame"])
-        if target:
-            cmd.extend(target.split())
+        if target_args:
+            cmd.extend(target_args)
         else:
             return make_error_payload("INVALID_ARGUMENT", "git blame requires a target file.")
     elif action == "show":
         cmd.extend(["show"])
-        if target:
-            cmd.extend(target.split())
+        if target_args:
+            cmd.extend(target_args)
     elif action == "worktree":
         cmd.extend(["worktree"])
-        if target:
-            cmd.extend(target.split())
+        if target_args:
+            cmd.extend(target_args)
         else:
             cmd.append("list")
     else:
@@ -1070,13 +1138,15 @@ def execute_git_inspect(
             timeout=10,
         )
         return {
-            "status": "success",
+            "status": "success" if proc.returncode == 0 else "error",
             "action": action,
             "target": target,
             "stdout": proc.stdout,
             "stderr": proc.stderr,
             "exit_code": proc.returncode,
         }
+    except subprocess.TimeoutExpired:
+        return make_error_payload("TIMEOUT", "Git command timed out after 10 seconds.", action=action, target=target)
     except Exception as e:
         return make_error_payload("GIT_EXEC_ERROR", str(e))
 
@@ -1089,20 +1159,52 @@ def execute_run_command(
     timeout_sec: int = 15,
     sandbox_runner: Optional[Any] = None,
     seq_id: int = 0,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute command inside ephemeral sandbox runner with 140-line spillover."""
-    timeout_sec = min(60, max(1, timeout_sec))
+    if not cmd or not str(cmd).strip():
+        return make_error_payload("INVALID_ARGUMENT", "Command 'cmd' must be a non-empty string.")
+
+    try:
+        timeout_sec = min(60, max(1, int(timeout_sec)))
+    except (TypeError, ValueError):
+        timeout_sec = 15
 
     if sandbox_runner is not None and hasattr(sandbox_runner, "run"):
         # Sandbox runner handles bwrap execution and output capture
         try:
-            return sandbox_runner.run(
-                seat_id=seat_id,
-                cmd=cmd,
-                cwd_scope=cwd_scope,
-                timeout_sec=timeout_sec,
-                seq_id=seq_id,
-            )
+            run_kwargs: Dict[str, Any] = {
+                "seat_id": seat_id,
+                "cmd": cmd,
+                "cwd_scope": cwd_scope,
+                "timeout_sec": timeout_sec,
+                "seq_id": seq_id,
+            }
+            try:
+                sig = inspect.signature(sandbox_runner.run)
+                accepts_kwargs = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if accepts_kwargs or "workspace_dir" in sig.parameters:
+                    run_kwargs["workspace_dir"] = workspace_dir
+                if session_id is not None and (accepts_kwargs or "session_id" in sig.parameters):
+                    run_kwargs["session_id"] = session_id
+            except (TypeError, ValueError):
+                pass
+
+            res = sandbox_runner.run(**run_kwargs)
+            if hasattr(res, "to_dict"):
+                return res.to_dict()
+            if isinstance(res, dict):
+                return res
+            return {
+                "status": getattr(res, "status", "success"),
+                "exit_code": getattr(res, "exit_code", 0),
+                "output": str(res),
+                "spill_file": getattr(res, "spill_file", getattr(res, "spillover_path", None)),
+                "line_count": getattr(res, "line_count", getattr(res, "total_lines", 0)),
+                "timed_out": getattr(res, "timed_out", False),
+            }
         except Exception as e:
             return make_error_payload("SANDBOX_ERROR", f"Sandbox execution failed: {e}")
 
@@ -1127,18 +1229,19 @@ def execute_run_command(
         "PYTHONUNBUFFERED": "1",
     }
 
+    proc: Optional[subprocess.Popen[str]] = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             shell=True,
             cwd=str(cwd),
             env=clean_env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_sec,
+            start_new_session=True,
         )
-        full_stdout = proc.stdout
-        full_stderr = proc.stderr
+        full_stdout, full_stderr = proc.communicate(timeout=timeout_sec)
         combined_output = full_stdout + (("\nSTDERR:\n" + full_stderr) if full_stderr else "")
         output_lines = combined_output.splitlines()
 
@@ -1166,13 +1269,28 @@ def execute_run_command(
             "output": displayed_output,
             "spill_file": spill_file,
             "line_count": len(output_lines),
+            "timed_out": False,
         }
     except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
         return make_error_payload(
             "TIMEOUT",
             f"Command timed out after {timeout_sec} seconds.",
             cmd=cmd,
             timeout_sec=timeout_sec,
+            exit_code=124,
+            timed_out=True,
         )
     except Exception as e:
         return make_error_payload("EXECUTION_ERROR", str(e), cmd=cmd)
@@ -1322,16 +1440,27 @@ def dispatch_tool(
     workspace_dir: Union[str, Path],
     seat_id: str,
     tool_name: str,
-    arguments: Dict[str, Any],
+    arguments: Optional[Dict[str, Any]],
     sandbox_runner: Optional[Any] = None,
     git_ledger: Optional[Any] = None,
     seq_id: int = 0,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Dispatch a tool call to its respective execution handler.
     
     Returns structured result payload or actionable error payload.
     """
     workspace = Path(workspace_dir)
+    if arguments is None:
+        arguments = {}
+    elif isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+            arguments = parsed if isinstance(parsed, dict) else {"raw": arguments}
+        except Exception:
+            arguments = {"raw": arguments}
+    elif not isinstance(arguments, dict):
+        arguments = {"raw": arguments}
 
     try:
         if tool_name == "think":
@@ -1420,6 +1549,7 @@ def dispatch_tool(
                 timeout_sec=arguments.get("timeout_sec", 15),
                 sandbox_runner=sandbox_runner,
                 seq_id=seq_id,
+                session_id=session_id,
             )
 
         elif tool_name == "inspect_image":

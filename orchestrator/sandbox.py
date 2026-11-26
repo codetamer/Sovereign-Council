@@ -163,8 +163,27 @@ class HybridSemaphore:
 
     async def acquire(self) -> bool:
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._thread_sem.acquire)
-        return True
+        state_lock = threading.Lock()
+        state = {"cancelled": False, "acquired": False}
+
+        def _acquire() -> bool:
+            self._thread_sem.acquire()
+            with state_lock:
+                if state["cancelled"]:
+                    self._thread_sem.release()
+                    return False
+                state["acquired"] = True
+                return True
+
+        try:
+            return await loop.run_in_executor(None, _acquire)
+        except BaseException:
+            with state_lock:
+                state["cancelled"] = True
+                if state["acquired"]:
+                    self._thread_sem.release()
+                    state["acquired"] = False
+            raise
 
     def release(self) -> None:
         self._thread_sem.release()
@@ -565,6 +584,35 @@ class SandboxRunner:
             result.duration_sec = round(time.perf_counter() - start_time, 3)
             return result
 
+    async def _await_process_with_timeout(
+        self,
+        proc: asyncio.subprocess.Process,
+        timeout_sec: float,
+    ) -> Tuple[bytes, bytes, int, bool]:
+        """Await subprocess output with timeout and cancellation cleanup."""
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=timeout_sec + self.config.kill_after_sec + 2.0,
+            )
+            exit_code = proc.returncode if proc.returncode is not None else 0
+            return stdout_bytes, stderr_bytes, exit_code, False
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except ProcessLookupError:
+                pass
+            return b"", b"Command execution timed out.", 124, True
+        except BaseException:
+            try:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            except ProcessLookupError:
+                pass
+            raise
+
     async def _execute_bwrap(
         self,
         cmd: str,
@@ -589,33 +637,17 @@ class SandboxRunner:
             session_id=session_id, seat_id=seat_id, workspace_dir=workspace_dir
         )
 
-        proc = None
-        timed_out = False
         try:
             proc = await asyncio.create_subprocess_exec(
                 *full_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-
-            # Wait with failsafe python timeout (+4s margin over OS timeout)
-            try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=timeout_sec + self.config.kill_after_sec + 2.0,
-                )
-                exit_code = proc.returncode if proc.returncode is not None else 0
-            except asyncio.TimeoutError:
-                timed_out = True
-                exit_code = 124
-                if proc:
-                    try:
-                        proc.kill()
-                        await proc.wait()
-                    except ProcessLookupError:
-                        pass
-                stdout_bytes, stderr_bytes = b"", b"Command execution timed out."
-
+            stdout_bytes, stderr_bytes, exit_code, timed_out = await self._await_process_with_timeout(
+                proc, timeout_sec
+            )
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f"Failed to launch bwrap process: {e}")
             raise
@@ -688,7 +720,6 @@ class SandboxRunner:
         bash_bin = shutil.which("bash") or "/bin/sh"
         exec_args.extend([bash_bin, "-c", cmd])
 
-        timed_out = False
         try:
             proc = await asyncio.create_subprocess_exec(
                 *exec_args,
@@ -697,24 +728,11 @@ class SandboxRunner:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-
-            try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=timeout_sec + self.config.kill_after_sec + 2.0,
-                )
-                exit_code = proc.returncode if proc.returncode is not None else 0
-            except asyncio.TimeoutError:
-                timed_out = True
-                exit_code = 124
-                if proc:
-                    try:
-                        proc.kill()
-                        await proc.wait()
-                    except ProcessLookupError:
-                        pass
-                stdout_bytes, stderr_bytes = b"", b"Command execution timed out."
-
+            stdout_bytes, stderr_bytes, exit_code, timed_out = await self._await_process_with_timeout(
+                proc, timeout_sec
+            )
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             return ExecutionResult(
                 exit_code=1,

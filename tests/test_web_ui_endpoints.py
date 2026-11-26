@@ -604,3 +604,301 @@ async def test_models_endpoint_and_ui_session_runtime_hydration(temp_workspace, 
         assert runtime.session_id == sid
         await mgr.end_council(sid, mode="immediate", generate_debrief=False)
 
+
+@pytest.mark.anyio
+async def test_coordinator_create_council_rich_launch_card_and_ws(temp_workspace, monkeypatch):
+    """Verify POST /api/coordinator/message and /ws/coordinator emit rich LAUNCH_CARD and created_session_id."""
+    test_workspaces = temp_workspace / "workspaces"
+    test_workspaces.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_workspaces)
+
+    from fastapi.testclient import TestClient
+    from orchestrator.main import get_coordinator, get_council_manager
+
+    mgr = get_council_manager()
+    coord = get_coordinator()
+
+    async def fake_process_user_message(message: str, active_session_id=None):
+        seats_spec = [
+            {
+                "id": "seat_arch",
+                "display_name": "Systems Architect",
+                "provider": "mock",
+                "model_id": "glm-5.3",
+                "role_brief": "Design resilient distributed architecture.",
+            },
+            {
+                "id": "seat_auditor",
+                "display_name": "Security Auditor",
+                "provider": "mock",
+                "model_id": "kimi-k3.1-pro",
+                "role_brief": "Audit invariants and attack surfaces.",
+            },
+        ]
+        create_res = await coord.create_council(
+            name="Distributed Systems Council",
+            objective="Design a fault-tolerant Raft consensus engine.",
+            budget_usd=12.5,
+            seats=seats_spec,
+        )
+        return {
+            "response": "Council launched and running.",
+            "tool_calls": [
+                {
+                    "id": "tc_1",
+                    "name": "create_council",
+                    "arguments": {
+                        "name": "Distributed Systems Council",
+                        "objective": "Design a fault-tolerant Raft consensus engine.",
+                        "budget_usd": 12.5,
+                        "seats": seats_spec,
+                    },
+                    "result": create_res,
+                }
+            ],
+            "cost_usd": 0.01,
+            "active_session_id": active_session_id,
+        }
+
+    monkeypatch.setattr(coord, "process_user_message", fake_process_user_message)
+
+    # 1. Verify REST endpoint + live /ws/coordinator broadcast
+    client = TestClient(app)
+    with client.websocket_connect("/ws/coordinator") as ws_coord:
+        init_msg = ws_coord.receive_json()
+        assert init_msg["type"] == "CONNECTED_COORDINATOR"
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as async_client:
+            res = await async_client.post(
+                "/api/coordinator/message",
+                json={"message": "Spin up a Raft consensus council", "active_session_id": None},
+            )
+            assert res.status_code == 200
+            data = res.json()
+            sid = data["created_session_id"]
+            assert sid is not None
+            assert len(data["launch_cards"]) == 1
+            card = data["launch_cards"][0]
+            assert card["session_id"] == sid
+            assert card["name"] == "Distributed Systems Council"
+            assert card["objective"] == "Design a fault-tolerant Raft consensus engine."
+            assert card["budget_usd"] == 12.5
+            assert len(card["seats"]) == 2
+            assert {s["id"] for s in card["seats"]} == {"seat_arch", "seat_auditor"}
+
+        coord_msg = ws_coord.receive_json()
+        assert coord_msg["type"] == "COORDINATOR_MESSAGE"
+        assert coord_msg["created_session_id"] == sid
+        assert len(coord_msg["launch_cards"]) == 1
+
+        launch_msg = ws_coord.receive_json()
+        assert launch_msg["type"] == "LAUNCH_CARD"
+        assert launch_msg["session_id"] == sid
+        assert launch_msg["card"]["session_id"] == sid
+        assert launch_msg["card"]["name"] == "Distributed Systems Council"
+        assert launch_msg["card"]["budget_usd"] == 12.5
+        assert len(launch_msg["card"]["seats"]) == 2
+
+    await mgr.end_council(sid, mode="immediate", generate_debrief=False)
+
+    # 2. Verify /ws/coordinator bidirectional message action emits rich LAUNCH_CARD too
+    with client.websocket_connect("/ws/coordinator") as ws_coord:
+        assert ws_coord.receive_json()["type"] == "CONNECTED_COORDINATOR"
+        ws_coord.send_json({"action": "message", "message": "Spin up via WS", "active_session_id": None})
+        ws_coord_msg = ws_coord.receive_json()
+        assert ws_coord_msg["type"] == "COORDINATOR_MESSAGE"
+        ws_sid = ws_coord_msg["created_session_id"]
+        assert ws_sid is not None
+        ws_launch = ws_coord.receive_json()
+        assert ws_launch["type"] == "LAUNCH_CARD"
+        assert ws_launch["card"]["session_id"] == ws_sid
+        assert len(ws_launch["card"]["seats"]) == 2
+
+    await mgr.end_council(ws_sid, mode="immediate", generate_debrief=False)
+
+
+def test_handle_manager_event_bridges_all_events_to_ws(temp_workspace, monkeypatch):
+    """Verify handle_manager_event bridges all CouncilManager/Engine/Watchdog events to /ws/sessions/{sid}, /ws, and /ws/coordinator."""
+    import asyncio
+    from fastapi.testclient import TestClient
+    from orchestrator.main import handle_manager_event
+
+    test_workspaces = temp_workspace / "workspaces"
+    test_workspaces.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_workspaces)
+
+    sid = "sess_ws_bridge_all"
+    client = TestClient(app)
+
+    with client.websocket_connect(f"/ws/sessions/{sid}") as ws_sess, \
+         client.websocket_connect("/ws") as ws_global, \
+         client.websocket_connect("/ws/coordinator") as ws_coord:
+
+        assert ws_sess.receive_json()["type"] == "CONNECTED"
+        assert ws_global.receive_json()["type"] == "CONNECTED_GLOBAL"
+        assert ws_coord.receive_json()["type"] == "CONNECTED_COORDINATOR"
+
+        def emit(ev):
+            asyncio.run(handle_manager_event(ev))
+
+        # 1. BOARD_POST -> EVENT
+        emit({"type": "BOARD_POST", "session_id": sid, "seat_id": "seat_1", "message": "Hello @seat_2", "mentions": ["seat_2"], "seq_id": 10})
+        m_sess = ws_sess.receive_json()
+        m_glob = ws_global.receive_json()
+        assert m_sess == m_glob
+        assert m_sess["type"] == "EVENT"
+        assert m_sess["event"]["event_type"] == "BOARD_POST"
+        assert m_sess["event"]["payload"]["message"] == "Hello @seat_2"
+        assert m_sess["event"]["target_seats"] == ["seat_2"]
+
+        # 2. THOUGHT -> EVENT
+        emit({"type": "THOUGHT", "session_id": sid, "seat_id": "seat_1", "content": "Deep analysis", "seq_id": 11})
+        m_thought = ws_sess.receive_json()
+        assert ws_global.receive_json()["event"]["event_type"] == "THOUGHT"
+        assert m_thought["type"] == "EVENT"
+        assert m_thought["event"]["event_type"] == "THOUGHT"
+        assert m_thought["event"]["payload"]["content"] == "Deep analysis"
+
+        # 3. TOOL_CALL -> EVENT
+        emit({"type": "TOOL_CALL", "session_id": sid, "seat_id": "seat_1", "tool_name": "write_file", "arguments": {"scope": "shared", "path": "web/index.html"}, "seq_id": 12})
+        m_tc = ws_sess.receive_json()
+        assert ws_global.receive_json()["event"]["event_type"] == "TOOL_CALL"
+        assert m_tc["type"] == "EVENT"
+        assert m_tc["event"]["event_type"] == "TOOL_CALL"
+        assert m_tc["event"]["payload"]["tool_name"] == "write_file"
+        # write_file targeting web/index.html also triggers STAGE_RELOAD
+        assert ws_sess.receive_json()["type"] == "STAGE_RELOAD"
+        assert ws_global.receive_json()["type"] == "STAGE_RELOAD"
+
+        # 4. TOOL_RESULT -> EVENT + STAGE_RELOAD
+        emit({"type": "TOOL_RESULT", "session_id": sid, "seat_id": "seat_1", "tool_name": "write_file", "result": {"status": "success", "scope": "shared", "path": "web/app.js"}, "seq_id": 13})
+        m_tr = ws_sess.receive_json()
+        assert ws_global.receive_json()["event"]["event_type"] == "TOOL_RESULT"
+        assert m_tr["type"] == "EVENT"
+        assert m_tr["event"]["event_type"] == "TOOL_RESULT"
+        assert ws_sess.receive_json()["type"] == "STAGE_RELOAD"
+        assert ws_global.receive_json()["type"] == "STAGE_RELOAD"
+
+        # 5. SEAT_STATE -> SEAT_STATE
+        emit({"type": "SEAT_STATE", "session_id": sid, "seat_id": "seat_1", "state": "THINKING", "total_cost_usd": 0.02})
+        m_ss = ws_sess.receive_json()
+        assert ws_global.receive_json()["type"] == "SEAT_STATE"
+        assert m_ss["type"] == "SEAT_STATE"
+        assert m_ss["seat_id"] == "seat_1"
+        assert m_ss["state"] == "THINKING"
+        assert m_ss["total_cost_usd"] == 0.02
+
+        # 6. STAGE_RELOAD -> STAGE_RELOAD
+        emit({"type": "STAGE_RELOAD", "session_id": sid})
+        assert ws_sess.receive_json()["type"] == "STAGE_RELOAD"
+        assert ws_global.receive_json()["type"] == "STAGE_RELOAD"
+
+        # 7. CLOSING_WINDOW (both direct and via engine SESSION_STATUS)
+        emit({"type": "SESSION_STATUS", "session_id": sid, "status": "CLOSING_WINDOW", "closing_initiator_seat_id": "seat_1", "agreed_count": 1, "total_active": 3})
+        assert ws_sess.receive_json()["type"] == "SESSION_STATE"
+        assert ws_global.receive_json()["type"] == "SESSION_STATE"
+        m_cw = ws_sess.receive_json()
+        assert ws_global.receive_json()["type"] == "CLOSING_WINDOW"
+        assert m_cw["type"] == "CLOSING_WINDOW"
+        assert m_cw["closing_initiator_seat_id"] == "seat_1"
+        assert m_cw["agreed_count"] == 1
+        assert ws_coord.receive_json()["type"] == "CLOSING_WINDOW"
+
+        # 8. AWAITING_REVIEW (via engine HANDOFF_AWAITING_REVIEW)
+        emit({"type": "HANDOFF_AWAITING_REVIEW", "session_id": sid, "payload": {"initiator_seat_id": "seat_1", "status": "AWAITING_REVIEW"}})
+        m_ar = ws_sess.receive_json()
+        assert ws_global.receive_json()["type"] == "AWAITING_REVIEW"
+        assert m_ar["type"] == "AWAITING_REVIEW"
+        assert m_ar["status"] == "AWAITING_REVIEW"
+        assert ws_coord.receive_json()["type"] == "AWAITING_REVIEW"
+
+        # 9. BUDGET_PAUSED (watchdog uses "event": "BUDGET_PAUSED")
+        emit({"event": "BUDGET_PAUSED", "session_id": sid, "message": "Budget cap reached", "current_cost_usd": 5.0, "budget_limit_usd": 5.0})
+        m_bp = ws_sess.receive_json()
+        assert ws_global.receive_json()["status"] == "BUDGET_PAUSED"
+        assert m_bp["type"] == "SESSION_STATE"
+        assert m_bp["status"] == "BUDGET_PAUSED"
+        m_bp_coord = ws_coord.receive_json()
+        assert m_bp_coord["type"] == "MUTATION_BADGE"
+        assert m_bp_coord["status"] == "BUDGET_PAUSED"
+
+        # 10. SEAT_JOINED & SEAT_REMOVED
+        emit({"type": "SEAT_JOINED", "session_id": sid, "seat_id": "seat_3", "display_name": "Critic", "seq_id": 14})
+        m_sj = ws_sess.receive_json()
+        assert ws_global.receive_json()["event"]["event_type"] == "SEAT_JOINED"
+        assert m_sj["type"] == "EVENT"
+        assert m_sj["event"]["event_type"] == "SEAT_JOINED"
+        assert ws_coord.receive_json()["type"] == "SEAT_JOINED"
+
+        emit({"type": "SEAT_REMOVED", "session_id": sid, "seat_id": "seat_3", "reason": "Done", "seq_id": 15})
+        m_sr = ws_sess.receive_json()
+        assert ws_global.receive_json()["event"]["event_type"] == "SEAT_REMOVED"
+        assert m_sr["type"] == "EVENT"
+        assert m_sr["event"]["event_type"] == "SEAT_REMOVED"
+        assert ws_coord.receive_json()["type"] == "SEAT_REMOVED"
+
+
+@pytest.mark.anyio
+async def test_sessions_and_events_hydration_across_lifecycle(temp_workspace, monkeypatch):
+    """Verify GET /api/sessions, GET /api/sessions/{sid}, and /events across fresh, paused, and completed states."""
+    test_workspaces = temp_workspace / "workspaces"
+    test_workspaces.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_workspaces)
+
+    from orchestrator.main import get_council_manager
+    mgr = get_council_manager()
+
+    runtime = await mgr.create_council(
+        name="Lifecycle Hydration Council",
+        objective="Verify session summary fields",
+        budget_usd=20.0,
+        config={"mode": "autonomous", "theme": "obsidian"},
+        seats=[
+            {"id": "seat_1", "display_name": "Alpha", "provider": "mock", "model_id": "m1", "role_brief": "Lead"},
+            {"id": "seat_2", "display_name": "Beta", "provider": "mock", "model_id": "m2", "role_brief": "Audit"},
+        ],
+        start_immediately=False,
+    )
+    sid = runtime.session_id
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Freshly spun-up (PAUSED)
+        r_list = await client.get("/api/sessions")
+        assert r_list.status_code == 200
+        entry = next(s for s in r_list.json() if s["id"] == sid)
+        assert entry["status"] == "PAUSED"
+        assert entry["config"] == {"mode": "autonomous", "theme": "obsidian"}
+        assert entry["total_active"] == 2
+        assert entry["agreed_count"] == 0
+        assert len(entry["seats"]) == 2
+
+        r_detail = await client.get(f"/api/sessions/{sid}")
+        assert r_detail.status_code == 200
+        detail = r_detail.json()
+        assert detail["config"] == {"mode": "autonomous", "theme": "obsidian"}
+        assert detail["total_active"] == 2
+        assert detail["agreed_count"] == 0
+
+        r_events = await client.get(f"/api/sessions/{sid}/events")
+        assert r_events.status_code == 200
+        assert isinstance(r_events.json(), list)
+
+        # 2. Hot-remove seat_2 and verify active counts update
+        await mgr.remove_seat(sid, "seat_2", reason="Retired")
+        r_detail_rem = await client.get(f"/api/sessions/{sid}")
+        assert r_detail_rem.status_code == 200
+        assert r_detail_rem.json()["total_active"] == 1
+        assert [s["id"] for s in r_detail_rem.json()["seats"]] == ["seat_1"]
+
+        r_seats_active = await client.get(f"/api/sessions/{sid}/seats")
+        assert [s["id"] for s in r_seats_active.json()] == ["seat_1"]
+
+        # 3. Completed council
+        await mgr.end_council(sid, mode="graceful", generate_debrief=True)
+        r_list_done = await client.get("/api/sessions")
+        done_entry = next(s for s in r_list_done.json() if s["id"] == sid)
+        assert done_entry["status"] == "COMPLETED"
+        assert done_entry["total_active"] == 1
+        assert len(done_entry["seats"]) == 1
+
+

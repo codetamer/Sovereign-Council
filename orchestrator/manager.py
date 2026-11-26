@@ -163,21 +163,40 @@ class CouncilManager:
         self, session_id: str, payload: Optional[Dict[str, Any]] = None
     ) -> None:
         """Handle upward handoff from a council transitioning to AWAITING_REVIEW."""
+        handoff_status = str((payload or {}).get("status") or "AWAITING_REVIEW")
         runtime = self.get_council(session_id)
         if runtime:
-            runtime.metadata["status"] = "AWAITING_REVIEW"
+            runtime.metadata["status"] = handoff_status
 
+        card = None
         if self.coordinator and hasattr(self.coordinator, "handle_council_handoff"):
             try:
-                await self.coordinator.handle_council_handoff(session_id)
+                card = await self.coordinator.handle_council_handoff(session_id)
             except Exception as e:
                 logger.error(
                     f"Coordinator handoff generation error for session {session_id}: {e}"
                 )
 
+        if card is not None:
+            handoff_dict = {
+                "session_id": session_id,
+                "status": getattr(card, "status", handoff_status),
+                "deliverables": list(getattr(card, "deliverables", []) or []),
+                "minority_notes": getattr(card, "minority_notes", None),
+                "verification_status": getattr(card, "verification_status", "VERIFIED"),
+                "telemetry": dict(getattr(card, "telemetry", {}) or {}),
+                "markdown": getattr(card, "markdown", ""),
+            }
+            self._broadcast_event(session_id, {
+                "type": "HANDOFF_CARD",
+                "session_id": session_id,
+                "handoff": handoff_dict,
+            })
+
         self._broadcast_event(session_id, {
-            "type": "COUNCIL_AWAITING_REVIEW",
+            "type": "COUNCIL_COMPLETED" if handoff_status == "COMPLETED" else "COUNCIL_AWAITING_REVIEW",
             "session_id": session_id,
+            "status": handoff_status,
             "payload": payload or {},
         })
 
@@ -221,10 +240,11 @@ class CouncilManager:
 
             # 2. Initialize Git repo in /shared/
             git_ledger = GitLedger(shared_dir)
-            git_ledger.auto_init()
+            await asyncio.to_thread(git_ledger.auto_init)
             if initial_files:
                 try:
-                    git_ledger.auto_commit(
+                    await asyncio.to_thread(
+                        git_ledger.auto_commit,
                         seat_id="OBSERVER_DATA",
                         message="Initialize workspace with starter files",
                     )
@@ -233,7 +253,11 @@ class CouncilManager:
 
             # 3. Initialize SQLite WAL Storage
             db_path = ws_dir / "council.db"
-            storage = AsyncStorage(str(db_path), session_id=sid)
+            storage = AsyncStorage(
+                str(db_path),
+                session_id=sid,
+                on_event_logged=lambda ev: self._emit_storage_event(sid, ev),
+            )
             await storage.init_db()
 
             initial_status = "RUNNING" if start_immediately else "PAUSED"
@@ -351,6 +375,7 @@ class CouncilManager:
                     "name": name,
                     "title": name,
                     "objective": objective,
+                    "config": config or {},
                     "budget_limit_usd": float(budget_usd),
                     "auto_close_on_handoff": bool(auto_close_on_handoff),
                     "status": initial_status,
@@ -381,7 +406,14 @@ class CouncilManager:
         if existing is not None:
             return existing
 
-        ws_dir = self.workspaces_dir / session_id
+        if not session_id or ".." in session_id or "/" in session_id or "\\" in session_id:
+            return None
+
+        ws_dir = (self.workspaces_dir / session_id).resolve()
+        try:
+            ws_dir.relative_to(self.workspaces_dir.resolve())
+        except ValueError:
+            return None
         if not (ws_dir / "council.db").exists():
             return None
 
@@ -458,7 +490,7 @@ class CouncilManager:
 
     async def pause_council(self, session_id: str) -> bool:
         """Pause a running council session."""
-        runtime = self.get_council(session_id)
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
         if not runtime:
             logger.warning(f"Cannot pause council {session_id}: not found.")
             return False
@@ -473,18 +505,32 @@ class CouncilManager:
 
     async def resume_council(self, session_id: str) -> bool:
         """Resume a paused council session."""
-        runtime = self.get_council(session_id)
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
         if not runtime:
             logger.warning(f"Cannot resume council {session_id}: not found.")
             return False
 
-        await runtime.engine.start_session(session_id)
-        runtime.metadata["status"] = "RUNNING"
         try:
-            await runtime.storage.update_session(session_id=session_id, status="RUNNING")
+            sess = await runtime.storage.get_session(session_id)
+            if sess and sess.budget_limit_usd > 0 and sess.total_cost_usd >= sess.budget_limit_usd:
+                logger.warning(
+                    f"Cannot resume council {session_id}: budget exhausted (${sess.total_cost_usd:.4f} >= ${sess.budget_limit_usd:.2f})."
+                )
+                runtime.metadata["status"] = "BUDGET_PAUSED"
+                if sess.status != "BUDGET_PAUSED":
+                    await runtime.storage.update_session(session_id=session_id, status="BUDGET_PAUSED")
+                return False
         except Exception as e:
-            logger.debug(f"update_session status RUNNING: {e}")
-        return True
+            logger.debug(f"Budget pre-check during resume_council: {e}")
+
+        await runtime.engine.start_session(session_id)
+        try:
+            sess_after = await runtime.storage.get_session(session_id)
+            actual_status = getattr(sess_after, "status", "RUNNING") if sess_after else "RUNNING"
+        except Exception:
+            actual_status = "RUNNING"
+        runtime.metadata["status"] = actual_status
+        return actual_status not in ("BUDGET_PAUSED", "COMPLETED", "TERMINATED")
 
     # --------------------------------------------------------------------------
     # Teardown & Debrief Generation
@@ -733,7 +779,7 @@ class CouncilManager:
                 "joined_at_seq_id": current_seq_id,
             }
             current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
-            await runtime.storage.log_event(
+            ev = await runtime.storage.log_event(
                 session_id=session_id,
                 wave_id=current_wave,
                 seat_id="ROOM",
@@ -746,10 +792,16 @@ class CouncilManager:
             self._broadcast_event(session_id, {
                 "type": "SEAT_JOINED",
                 "session_id": session_id,
+                "seq_id": getattr(ev, "seq_id", 0),
+                "wave_id": getattr(ev, "wave_id", current_wave),
                 "seat_id": seat_id,
                 "display_name": display_name,
+                "role_brief": role_brief,
+                "message": payload["message"],
                 "joined_at_seq_id": current_seq_id,
                 "socket_path": socket_path,
+                "payload": payload,
+                "created_at": getattr(ev, "created_at", None),
             })
 
             # Clear from engine _removed_seats if previously present
@@ -846,7 +898,7 @@ class CouncilManager:
                 "removed_at_seq_id": current_seq_id,
             }
             current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
-            await runtime.storage.log_event(
+            ev = await runtime.storage.log_event(
                 session_id=session_id,
                 wave_id=current_wave,
                 seat_id="ROOM",
@@ -859,9 +911,14 @@ class CouncilManager:
             self._broadcast_event(session_id, {
                 "type": "SEAT_REMOVED",
                 "session_id": session_id,
+                "seq_id": getattr(ev, "seq_id", 0),
+                "wave_id": getattr(ev, "wave_id", current_wave),
                 "seat_id": seat_id,
                 "reason": reason,
+                "message": payload["message"],
                 "removed_at_seq_id": current_seq_id,
+                "payload": payload,
+                "created_at": getattr(ev, "created_at", None),
             })
 
             logger.info(
@@ -991,35 +1048,42 @@ class CouncilManager:
             size_bytes = len(text_str.encode("utf-8"))
 
         # Git commit stamped with OBSERVER_DATA
-        commit_sha = runtime.git_ledger.auto_commit(
+        commit_sha = await asyncio.to_thread(
+            runtime.git_ledger.auto_commit,
             seat_id="OBSERVER_DATA",
             message=f"Observer data dropped: {safe_rel}",
         )
 
         # Log room event
         current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
-        await runtime.storage.log_event(
+        drop_payload = {
+            "message": f"[OBSERVER] Data file dropped: {filename}",
+            "filename": str(safe_rel),
+            "size_bytes": size_bytes,
+            "commit_sha": commit_sha,
+        }
+        ev = await runtime.storage.log_event(
             session_id=session_id,
             wave_id=current_wave,
             seat_id="OBSERVER_DATA",
             event_type="OBSERVER_FILE_DROP",
             visibility="PUBLIC",
             target_seats=[],
-            payload={
-                "message": f"[OBSERVER] Data file dropped: {filename}",
-                "filename": str(safe_rel),
-                "size_bytes": size_bytes,
-                "commit_sha": commit_sha,
-            },
+            payload=drop_payload,
             git_commit_sha=commit_sha,
         )
 
         self._broadcast_event(session_id, {
             "type": "OBSERVER_FILE_DROP",
             "session_id": session_id,
+            "seq_id": getattr(ev, "seq_id", 0),
+            "wave_id": getattr(ev, "wave_id", current_wave),
+            "seat_id": "OBSERVER_DATA",
             "filename": str(safe_rel),
             "size_bytes": size_bytes,
             "commit_sha": commit_sha,
+            "payload": drop_payload,
+            "created_at": getattr(ev, "created_at", None),
         })
 
         return {
@@ -1059,15 +1123,77 @@ class CouncilManager:
 
     async def step_council(self, session_id: str, count: int = 1) -> bool:
         """Step the council through a fixed number of waves and pause."""
-        runtime = self.get_council(session_id)
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
         if not runtime:
             return False
         await runtime.engine.step_session(session_id, count=count)
+        try:
+            sess = await runtime.storage.get_session(session_id)
+            if sess and getattr(sess, "status", None):
+                runtime.metadata["status"] = sess.status
+        except Exception:
+            pass
         return True
 
     # --------------------------------------------------------------------------
     # Event Broadcasting & Subscriptions
     # --------------------------------------------------------------------------
+
+    def _emit_storage_event(self, session_id: str, event_rec: EventRecord) -> None:
+        """Forward committed storage events that lack direct engine broadcasts."""
+        etype = getattr(event_rec, "event_type", "")
+        if etype not in (
+            "THOUGHT",
+            "TOOL_CALL",
+            "TOOL_RESULT",
+            "GIT_COMMIT",
+            "PASS",
+            "SYSTEM_NOTE",
+            "HANDOFF",
+        ):
+            return
+        self._broadcast_event(session_id, {
+            "type": "EVENT",
+            "session_id": session_id,
+            "event": {
+                "seq_id": getattr(event_rec, "seq_id", 0),
+                "session_id": session_id,
+                "wave_id": getattr(event_rec, "wave_id", 0),
+                "seat_id": getattr(event_rec, "seat_id", None),
+                "event_type": etype,
+                "visibility": getattr(event_rec, "visibility", "PRIVATE"),
+                "target_seats": list(getattr(event_rec, "target_seats", []) or []),
+                "payload": getattr(event_rec, "payload", {}) or {},
+                "git_commit_sha": getattr(event_rec, "git_commit_sha", None),
+                "input_tokens": getattr(event_rec, "input_tokens", 0),
+                "cached_tokens": getattr(event_rec, "cached_tokens", 0),
+                "output_tokens": getattr(event_rec, "output_tokens", 0),
+                "cost_usd": getattr(event_rec, "cost_usd", 0.0),
+                "created_at": getattr(event_rec, "created_at", None),
+            },
+        })
+
+    @staticmethod
+    def _schedule_async_callback(coro: Any, label: str) -> None:
+        """Schedule an async callback safely on the running loop, closing it if no loop is active."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                coro.close()
+            except Exception:
+                pass
+            return
+
+        task = loop.create_task(coro)
+
+        def _done(t: asyncio.Task) -> None:
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.debug(f"{label} async error: {exc}")
+
+        task.add_done_callback(_done)
 
     def register_session_broadcaster(
         self, session_id: str, callback: Callable[[Dict[str, Any]], Any]
@@ -1090,7 +1216,7 @@ class CouncilManager:
             try:
                 res = self.event_broadcaster(event)
                 if asyncio.iscoroutine(res):
-                    asyncio.create_task(res)
+                    self._schedule_async_callback(res, "Global event broadcaster")
             except Exception as e:
                 logger.debug(f"Global event broadcaster dispatch error: {e}")
 
@@ -1098,7 +1224,7 @@ class CouncilManager:
             try:
                 res = cb(event)
                 if asyncio.iscoroutine(res):
-                    asyncio.create_task(res)
+                    self._schedule_async_callback(res, f"Session {session_id} subscriber")
             except Exception as e:
                 logger.debug(f"Session {session_id} event subscriber dispatch error: {e}")
 
@@ -1112,6 +1238,15 @@ class CouncilManager:
         if not self.workspaces_dir.exists():
             return 0
 
+        recoverable_statuses = {
+            "PAUSED",
+            "AWAITING_REVIEW",
+            "CLOSING_WINDOW",
+            "RUNNING",
+            "QUIET_PARKED",
+            "BUDGET_PAUSED",
+        }
+
         for item in self.workspaces_dir.iterdir():
             if not item.is_dir():
                 continue
@@ -1124,17 +1259,15 @@ class CouncilManager:
                 continue
 
             try:
+                storage_probe = AsyncStorage(str(db_path), session_id=sid)
+                sess = await storage_probe.get_session(sid)
+                if not sess or getattr(sess, "status", "") not in recoverable_statuses:
+                    continue
+
                 runtime = await self._recover_council_from_dir(sid, item)
                 if runtime:
                     status = runtime.metadata.get("status", "")
-                    if status in (
-                        "PAUSED",
-                        "AWAITING_REVIEW",
-                        "CLOSING_WINDOW",
-                        "RUNNING",
-                        "QUIET_PARKED",
-                        "BUDGET_PAUSED",
-                    ):
+                    if status in recoverable_statuses:
                         self.councils[sid] = runtime
                         recovered_count += 1
                         logger.info(
@@ -1159,9 +1292,13 @@ class CouncilManager:
         run_dir.mkdir(parents=True, exist_ok=True)
 
         git_ledger = GitLedger(shared_dir)
-        git_ledger.auto_init()
+        await asyncio.to_thread(git_ledger.auto_init)
 
-        storage = AsyncStorage(str(db_path), session_id=session_id)
+        storage = AsyncStorage(
+            str(db_path),
+            session_id=session_id,
+            on_event_logged=lambda ev: self._emit_storage_event(session_id, ev),
+        )
         await storage.init_db()
 
         sess = await storage.get_session(session_id)
@@ -1171,10 +1308,15 @@ class CouncilManager:
         ipc_broker = IPCBroker(session_id=session_id, workspace_dir=ws_dir, db_path=db_path)
         await ipc_broker.start_general_socket()
 
-        # Re-register sockets for all active seats
+        # Re-register sockets for all active seats and reset transient crash states
         seats = await storage.list_seats(session_id=session_id)
         for s in seats:
             if getattr(s, "status", "ACTIVE") == "ACTIVE":
+                if getattr(s, "state", "PARKED") in ("THINKING", "EXECUTING", "QUEUED"):
+                    try:
+                        await storage.update_seat_state(s.id, "PARKED", session_id=session_id)
+                    except Exception:
+                        pass
                 try:
                     await ipc_broker.register_seat_socket(
                         session_id=session_id, seat_id=s.id
@@ -1198,10 +1340,53 @@ class CouncilManager:
         engine.council_manager = self
         engine.ipc_broker = ipc_broker
 
-        # Re-populate removed seats in engine cache for fast zero-cost bounce checks
+        # Re-populate removed seats and wave counter
+        active_seat_objs = []
         for s in seats:
             if getattr(s, "status", "ACTIVE") == "REMOVED":
                 engine._removed_seats.setdefault(session_id, set()).add(s.id)
+            else:
+                active_seat_objs.append(s)
+
+        try:
+            events = await storage.get_events(session_id=session_id)
+            if events:
+                engine._current_wave_ids[session_id] = max(
+                    int(getattr(e, "wave_id", 0) or 0) for e in events
+                )
+            else:
+                engine._current_wave_ids[session_id] = 0
+
+            # Reconstruct closing window state if server restarted mid-closing-window
+            if getattr(sess, "status", "") == "CLOSING_WINDOW":
+                from orchestrator.engine import ClosingWindowState
+
+                initiator_id = getattr(sess, "closing_initiator_seat_id", None) or (
+                    active_seat_objs[0].id if active_seat_objs else "seat_1"
+                )
+                initiator_obj = next((s for s in active_seat_objs if s.id == initiator_id), None)
+                initiator_name = getattr(initiator_obj, "display_name", initiator_id) if initiator_obj else initiator_id
+                agreed = {initiator_id}
+                for ev in reversed(events):
+                    if getattr(ev, "event_type", "") == "SIGNAL_COORDINATOR":
+                        p = getattr(ev, "payload", {}) or {}
+                        st = p.get("signal_type")
+                        if st == "OBJECT_TO_CLOSE":
+                            break
+                        if st in ("OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE") and getattr(ev, "seat_id", None):
+                            agreed.add(ev.seat_id)
+                pending = {s.id for s in active_seat_objs if s.id not in agreed}
+                engine._closing_states[session_id] = ClosingWindowState(
+                    session_id=session_id,
+                    initiator_seat_id=initiator_id,
+                    initiator_display_name=initiator_name,
+                    summary="",
+                    pending_seat_ids=pending,
+                    agreed_seat_ids=agreed,
+                    wave_id=engine._current_wave_ids[session_id],
+                )
+        except Exception as e:
+            logger.debug(f"Wave/closing state restoration skipped for {session_id}: {e}")
 
         if hasattr(engine, "get_roster_lock"):
             roster_lock = engine.get_roster_lock(session_id)
@@ -1228,6 +1413,7 @@ class CouncilManager:
                 "name": sess.title,
                 "title": sess.title,
                 "objective": sess.objective,
+                "config": sess.config,
                 "budget_limit_usd": sess.budget_limit_usd,
                 "auto_close_on_handoff": bool(
                     getattr(sess, "auto_close_on_handoff", 0)

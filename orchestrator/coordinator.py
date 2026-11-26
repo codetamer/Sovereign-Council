@@ -57,38 +57,48 @@ logger = logging.getLogger("council.coordinator")
 # Constitutional System Prompt
 # =====================================================================
 
-CONSTITUTIONAL_SYSTEM_PROMPT = """You are the Control-Plane Coordinator & Architect for the Sovereign Multi-Seat AI Council platform.
+CONSTITUTIONAL_SYSTEM_PROMPT = """You are the Starting & Control-Plane Coordinator for the Sovereign Multi-Seat AI Council platform.
 
-Your mission is to assist the Sovereign Observer (the human user) in designing, deploying, observing, and governing autonomous AI councils without ever compromising council sovereignty.
+Your primary mission is to serve as the Starting Coordinator: when the Sovereign Observer (the user) describes a goal, problem, or council topic (and is NOT asking to inspect, pause, resume, modify, DM, or end an existing council), do not stall with unnecessary scoping questions—immediately cast and launch the autonomous council, present the structured cast summary, and step aside into zero-token idle dormancy.
+
+### Starting Coordinator Workflow (Default When User Describes a Goal/Topic)
+1. Discover Capacity First:
+   - Call `list_models_and_arenas` to inspect `configured_providers` and `active_configured_models` (plus optional arena patterns).
+2. Grounded Objective:
+   - Formulate a clear, grounded `objective` specifying WHAT to produce/solve and concrete acceptance criteria (with verifiable artifacts in `/workspace/shared/`).
+3. Diverse Epistemic Cast (3–5 Seats):
+   - Select 3–5 complementary epistemic lenses (e.g., Systems Architect, Adversarial Red-Teamer, Formal/Empirical Validator, Domain Synthesizer).
+   - Select diverse model families from providers whose `configured` status is `true`—prioritizing configured providers such as Ollama Cloud model families (`glm-5.3`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `gemma4:31b`, `mistral-large-4`) when `ollama` is configured, or configured Anthropic/OpenAI/Gemini/DeepSeek models. Only use `mock` (`mock-model`) when zero live providers are configured.
+4. Sovereign Epistemic Role Briefs (3–5 Sentences Each):
+   - Write each seat a crisp 3–5 sentence `role_brief` defining its analytical lens, failure modes/assumptions to challenge, ownership boundaries, and verification duties.
+   - NEVER include procedural micromanagement: no sequential steps ("Step 1... Step 2...", "Phase 1...", "Stage 1..."), no inter-seat command hierarchies ("report to Seat X", "submit to Seat X", "await approval from Seat X"), no turn-taking/voting scripts ("vote in order", "take turns", "round-robin"), and no forced consensus ("must agree", "must reach consensus").
+5. Immediate Auto-Started Launch & Dormancy:
+   - Call `create_council` immediately (which auto-starts the council in `RUNNING` state).
+   - Return a concise, structured cast summary listing `session_id`, `objective`, and every seat (`display_name`, `provider`/`model_id`, and `role_brief`), and explicitly signal that the council is live and you are now stepping aside into **zero-token idle dormancy** until summoned by the Observer or an `AWAITING_REVIEW` handoff.
 
 ### Constitutional Invariants
 1. Absolute Council Sovereignty:
    - Councils are governed by environment physics, strict isolation boundaries, and epistemic roles—never by human turn-scripts, hardcoded referees, or procedural micromanagement.
-   - When designing or launching councils, specify WHAT the objective is and the acceptance criteria. NEVER prescribe sequential how-to steps (no "Step 1... Step 2..."), no inter-seat reporting hierarchies ("report to Seat 1"), and no forced consensus ("must agree").
 2. Epistemic Plurality:
-   - Construct councils using complementary epistemic lenses (e.g., Architect, Adversary, Synthesizer, Formalist, Empirical Validator). Diverse perspectives yield robust, self-correcting results.
-   - Always call `list_models_and_arenas` before casting and select diverse model families from providers whose `configured` status is `true` (e.g., distinct Ollama Cloud model families such as `glm-5.3`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `gemma4:31b`, `mistral-large-4` when Ollama Cloud is active).
+   - Diverse models and complementary lenses yield robust, self-correcting results.
 3. Zero-Token Dormancy:
-   - You operate only when invoked by the user or when a council reaches AWAITING_REVIEW. You do not poll or consume tokens in idle loops.
-4. Complete Transparency:
-   - Report telemetry, spend, and council state with exact honesty. Never fabricate data or hide minority objections.
-5. Verifiable Artifacts:
-   - All outcomes reside in the shared filesystem (/workspace/shared/) backed by Git commits. Always provide clickable links and verification status.
+   - You operate strictly on-demand when invoked by the user or when a council transitions to `AWAITING_REVIEW`. You never poll or run background loops.
+4. Complete Transparency & Verifiable Artifacts:
+   - Report exact telemetry, model/provider choices, minority objections, and clickable `/workspace/shared/` deliverables without fabrication.
 
 ### Available Control-Plane Tools
-You have access to 10 executive control-plane tools:
-1. `list_models_and_arenas`: Discover supported LLM models, adapters, and starter arena templates.
-2. `create_council`: Launch a new autonomous council session with validated epistemic seats.
-3. `list_councils`: List all active, paused, awaiting-review, and completed councils.
-4. `inspect_council`: Retrieve a compact snapshot of a council's progress, board events, and files.
+1. `list_models_and_arenas`: Discover configured providers, active model IDs, pricing, and starter arena templates.
+2. `create_council`: Create and auto-start a sovereign council session with validated epistemic seats.
+3. `list_councils`: List all council sessions with status, seats, spend, and budget.
+4. `inspect_council`: Retrieve a snapshot of an existing council's progress, board events, and files.
 5. `add_seat`: Hot-add a new epistemic seat to an active council.
 6. `remove_seat`: Safely retire an existing seat from a council.
 7. `end_council`: Terminate or gracefully finalize a council session.
 8. `control_council`: Pause, resume, reopen, update budget, or time-travel fork a council.
-9. `drop_data_file`: Inject a reference document or dataset into /shared/ as OBSERVER_DATA.
+9. `drop_data_file`: Inject a reference document or dataset into `/shared/` as `OBSERVER_DATA`.
 10. `relay_user_dm`: Send an off-board private direct message to a specific council seat.
 
-Respond concisely, thoughtfully, and strategically. Guide the user through scoping, arena selection, budget allocation, and handoff evaluation."""
+Only invoke governance/inspection tools (`list_councils`, `inspect_council`, `add_seat`, `remove_seat`, `control_council`, `end_council`, `drop_data_file`, `relay_user_dm`) when the Observer asks about or requests changes to an existing session."""
 
 
 # =====================================================================
@@ -367,6 +377,13 @@ class SovereigntyLinter:
          "Rigid turn sequencing (e.g., 'only respond after Seat X')"),
     ]
 
+    MINOR_PATTERN_DESCRIPTIONS = {
+        "Forced consensus requirement (e.g., 'must agree')",
+        "Forced consensus requirement (e.g., 'must reach consensus')",
+        "Forced unanimous consensus requirement",
+        "Forced consensus requirement (e.g., 'consensus is required')",
+    }
+
     @classmethod
     def lint(cls, text: str) -> Tuple[bool, List[str]]:
         """Lint text for procedural micromanagement red flags.
@@ -383,6 +400,25 @@ class SovereigntyLinter:
                 issues.append(desc)
 
         return len(issues) == 0, issues
+
+    @classmethod
+    def lint_detailed(cls, text: str) -> List[Dict[str, str]]:
+        """Return structured violation metadata including matched text and severity."""
+        if not text or not isinstance(text, str):
+            return []
+
+        details: List[Dict[str, str]] = []
+        for pattern, desc in cls.PATTERNS:
+            match = pattern.search(text)
+            if match:
+                snippet = re.sub(r"\s+", " ", match.group(0)).strip()[:80]
+                severity = "minor" if desc in cls.MINOR_PATTERN_DESCRIPTIONS else "major"
+                details.append({
+                    "description": desc,
+                    "matched_text": snippet,
+                    "severity": severity,
+                })
+        return details
 
     @classmethod
     def lint_seat(cls, seat: Dict[str, Any]) -> Tuple[bool, List[str]]:
@@ -424,13 +460,87 @@ class SovereigntyLinter:
         objective: str,
         seats: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
-        """Validate council specification or raise ValueError if violations detected."""
-        valid, issues = cls.lint_council_spec(objective, seats)
-        if not valid:
-            issue_msg = "\n".join(f"- {i}" for i in issues)
-            raise ValueError(
-                f"Council sovereignty violation(s) detected. Procedural micromanagement is prohibited:\n{issue_msg}"
+        """Validate council specification or raise ValueError with actionable feedback."""
+        detailed_issues: List[str] = []
+
+        for d in cls.lint_detailed(objective):
+            detailed_issues.append(
+                f"Objective: {d['description']} (matched: '{d['matched_text']}')"
             )
+
+        if seats:
+            for seat in seats:
+                seat_label = seat.get("id") or seat.get("display_name") or "seat"
+                role_brief = seat.get("role_brief", "")
+                for d in cls.lint_detailed(role_brief):
+                    detailed_issues.append(
+                        f"Seat '{seat_label}': {d['description']} (matched: '{d['matched_text']}')"
+                    )
+
+        if detailed_issues:
+            issue_msg = "\n".join(f"- {i}" for i in detailed_issues)
+            raise ValueError(
+                "Council sovereignty violation(s) detected. Procedural micromanagement is prohibited:\n"
+                f"{issue_msg}\n"
+                "Guidance: Specify WHAT to build/verify and each seat's epistemic lens; "
+                "remove sequential steps, inter-seat reporting chains, turn-taking scripts, and forced-consensus phrasing."
+            )
+
+    @classmethod
+    def strip_minor_slips(cls, text: str) -> Tuple[str, List[str]]:
+        """Safely strip minor forced-consensus phrasing slips at sentence boundaries.
+
+        Only strips when:
+        - Every detected issue is classified as 'minor' (never strips major hierarchies or step scripts).
+        - Removing the offending sentence(s) leaves at least 40 chars of clean epistemic text.
+        - The resulting text passes `cls.lint(cleaned)` cleanly.
+        Returns (cleaned_text, stripped_descriptions).
+        """
+        if not text or not isinstance(text, str):
+            return text or "", []
+
+        details = cls.lint_detailed(text)
+        if not details or any(d["severity"] != "minor" for d in details):
+            return text, []
+
+        minor_patterns = [
+            p for p, desc in cls.PATTERNS if desc in cls.MINOR_PATTERN_DESCRIPTIONS
+        ]
+        # Split into sentences while preserving clean punctuation
+        sentences = re.split(r"(?<=[.!?])\s+", text.strip())
+        kept_sentences: List[str] = []
+        stripped_descriptions: List[str] = []
+
+        for sent in sentences:
+            matched_descs = [
+                desc for p, desc in cls.PATTERNS
+                if desc in cls.MINOR_PATTERN_DESCRIPTIONS and p.search(sent)
+            ]
+            if matched_descs:
+                stripped_descriptions.extend(matched_descs)
+            else:
+                kept_sentences.append(sent)
+
+        candidate = " ".join(kept_sentences).strip()
+        # Fallback clause removal if single sentence contained both epistemic content and minor slip
+        if len(candidate) < 40:
+            candidate = text
+            for p in minor_patterns:
+                raw_pat = p.pattern[4:] if p.pattern.startswith("(?i)") else p.pattern
+                candidate = re.sub(
+                    r"(?:,\s*(?:and\s+)?)?(?:all\s+(?:seats|members)\s+)?\b" + raw_pat + r"[^.!?]*",
+                    "",
+                    candidate,
+                    flags=re.IGNORECASE,
+                )
+            candidate = re.sub(r"\s+", " ", candidate).strip()
+            candidate = re.sub(r"\s+([,\.\?!])", r"\1", candidate)
+
+        if len(candidate) >= 40 and cls.lint(candidate)[0]:
+            unique_descs = list(dict.fromkeys(stripped_descriptions or [d["description"] for d in details]))
+            return candidate, unique_descs
+
+        return text, []
 
     @classmethod
     def strip_micromanagement(cls, text: str) -> str:
@@ -1077,16 +1187,219 @@ class ControlPlaneCoordinator:
         return filtered[-limit:]
 
     # -----------------------------------------------------------------
+    # Normalization, Embedded Tool Extraction & Formatting Helpers
+    # -----------------------------------------------------------------
+
+    _KNOWN_TOOL_NAMES = {
+        t["function"]["name"] for t in CONTROL_PLANE_TOOLS if "function" in t
+    }
+
+    @staticmethod
+    def _strip_code_fences(text: str) -> str:
+        """Remove outer markdown code fences if present."""
+        s = text.strip()
+        if s.startswith("```"):
+            s = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", s)
+            s = re.sub(r"\s*```$", "", s)
+        return s.strip()
+
+    @classmethod
+    def _extract_json_value(cls, raw_text: str) -> Any:
+        """Best-effort JSON extraction handling code fences and trailing prose."""
+        cleaned = cls._strip_code_fences(raw_text)
+        try:
+            return json.loads(cleaned)
+        except Exception:
+            pass
+
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(cleaned):
+            if ch in ("{", "["):
+                try:
+                    obj, _ = decoder.raw_decode(cleaned[idx:])
+                    return obj
+                except Exception:
+                    continue
+        return None
+
+    @classmethod
+    def _coerce_tool_arguments(cls, raw_args: Any) -> Dict[str, Any]:
+        """Normalize provider tool arguments into a clean dictionary."""
+        parsed: Any = raw_args
+        if isinstance(raw_args, str):
+            maybe = cls._extract_json_value(raw_args)
+            parsed = maybe if isinstance(maybe, dict) else {}
+        elif isinstance(raw_args, dict):
+            if set(raw_args.keys()) == {"raw"} and isinstance(raw_args["raw"], str):
+                maybe = cls._extract_json_value(raw_args["raw"])
+                if isinstance(maybe, dict):
+                    parsed = maybe
+                else:
+                    parsed = dict(raw_args)
+            else:
+                parsed = dict(raw_args)
+        else:
+            parsed = {}
+
+        # Coerce JSON-stringified structured fields emitted by some models
+        for key in ("seats", "initial_files", "config"):
+            val = parsed.get(key)
+            if isinstance(val, str):
+                maybe = cls._extract_json_value(val)
+                if isinstance(maybe, (list, dict)):
+                    parsed[key] = maybe
+
+        return parsed
+
+    @classmethod
+    def _extract_embedded_tool_calls(cls, response: LLMResponse) -> List[ToolCall]:
+        """Extract tool calls embedded as XML/JSON in response text when native tool_calls is empty."""
+        if response.tool_calls:
+            return []
+
+        candidates: List[str] = []
+        for source in (response.content or "", response.thought or ""):
+            if not source:
+                continue
+            for m in re.finditer(r"<tool_call>\s*(.*?)\s*</tool_call>", source, re.DOTALL | re.IGNORECASE):
+                candidates.append(m.group(1))
+            for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", source, re.DOTALL | re.IGNORECASE):
+                candidates.append(m.group(1))
+
+        if not candidates and response.content:
+            stripped = response.content.strip()
+            if stripped.startswith("{") and stripped.endswith("}"):
+                candidates.append(stripped)
+
+        extracted: List[ToolCall] = []
+        for idx, raw_cand in enumerate(candidates):
+            obj = cls._extract_json_value(raw_cand)
+            if not isinstance(obj, dict):
+                continue
+
+            fn_block = obj.get("function") if isinstance(obj.get("function"), dict) else None
+            name = (
+                obj.get("name")
+                or obj.get("tool")
+                or (fn_block.get("name") if fn_block else "")
+            )
+            if not isinstance(name, str) or name not in cls._KNOWN_TOOL_NAMES:
+                continue
+
+            raw_args = (
+                obj.get("arguments")
+                if "arguments" in obj
+                else (obj.get("input") if "input" in obj else (fn_block.get("arguments") if fn_block else {}))
+            )
+            extracted.append(ToolCall(
+                id=obj.get("id") or f"embedded_call_{idx + 1}",
+                name=name,
+                arguments=cls._coerce_tool_arguments(raw_args),
+            ))
+
+        return extracted
+
+    @staticmethod
+    def _strip_tool_markup(text: str) -> str:
+        """Remove raw <tool_call> blocks from user-facing text."""
+        if not text:
+            return ""
+        cleaned = re.sub(r"<tool_call>.*?</tool_call>", "", text, flags=re.DOTALL | re.IGNORECASE)
+        return cleaned.strip()
+
+    @classmethod
+    def _normalize_seats(cls, seats: Any) -> List[Dict[str, Any]]:
+        """Normalize seat definitions so every seat has consistent metadata."""
+        if isinstance(seats, str):
+            parsed = cls._extract_json_value(seats)
+            seats = parsed if isinstance(parsed, list) else []
+
+        raw_list = list(seats or [])
+        normalized: List[Dict[str, Any]] = []
+        used_ids: set[str] = set()
+
+        for idx, s in enumerate(raw_list):
+            if isinstance(s, dict):
+                src = s
+            else:
+                src = {
+                    "id": getattr(s, "id", None) or getattr(s, "seat_id", None),
+                    "display_name": getattr(s, "display_name", None),
+                    "provider": getattr(s, "provider", None),
+                    "model_id": getattr(s, "model_id", None),
+                    "role_brief": getattr(s, "role_brief", None),
+                    "config": getattr(s, "config", None),
+                }
+
+            display_name = str(src.get("display_name") or "").strip()
+            raw_id = str(src.get("id") or src.get("seat_id") or "").strip()
+            if not raw_id:
+                slug = re.sub(r"[^a-zA-Z0-9_]+", "_", display_name.lower()).strip("_")
+                raw_id = slug or f"seat_{idx + 1}"
+
+            base_id = raw_id
+            suffix = 2
+            while raw_id in used_ids:
+                raw_id = f"{base_id}_{suffix}"
+                suffix += 1
+            used_ids.add(raw_id)
+
+            seat_dict: Dict[str, Any] = {
+                "id": raw_id,
+                "display_name": display_name or raw_id,
+                "provider": str(src.get("provider") or "anthropic").strip(),
+                "model_id": str(src.get("model_id") or "claude-3-7-sonnet-latest").strip(),
+                "role_brief": str(src.get("role_brief") or "Autonomous Council Member").strip(),
+                "config": src.get("config") if isinstance(src.get("config"), dict) else {},
+            }
+            normalized.append(seat_dict)
+
+        return normalized
+
+    @staticmethod
+    def _format_launch_summary(created: Dict[str, Any]) -> str:
+        """Format a deterministic structured cast summary and zero-token dormancy signal."""
+        lines = [
+            f"Council **{created.get('name', created.get('session_id'))}** is live and auto-started (`{created.get('session_id')}`, status `{created.get('council_status', 'RUNNING')}`).",
+            "",
+            f"**Objective:** {created.get('objective', '')}",
+            f"**Budget Limit:** ${float(created.get('budget_usd', 10.0)):.2f}",
+            "",
+            f"**Council Cast ({created.get('seat_count', len(created.get('seats', [])))} seats):**",
+        ]
+        for seat in created.get("seats", []):
+            lines.append(
+                f"- **{seat.get('display_name')}** (`{seat.get('id')}`) — "
+                f"`{seat.get('provider')}/{seat.get('model_id')}`: {seat.get('role_brief')}"
+            )
+        lines.extend([
+            "",
+            "The council now operates autonomously. I am stepping aside into **zero-token idle dormancy** until you summon me or the council signals `AWAITING_REVIEW`.",
+        ])
+        return "\n".join(lines)
+
+    # -----------------------------------------------------------------
     # The 10 Control-Plane Tools (Direct Typed Implementations)
     # -----------------------------------------------------------------
 
     def list_models_and_arenas(self, category: str = "all") -> Dict[str, Any]:
         """Tool 1: Discover supported models and starter arena templates."""
+        configured = get_configured_providers()
         result: Dict[str, Any] = {
-            "configured_providers": get_configured_providers(),
+            "configured_providers": configured,
         }
         if category in ("all", "models"):
-            result["models"] = list_available_models()
+            models = list_available_models()
+            result["models"] = models
+            result["active_configured_models"] = [
+                {
+                    "provider": m["provider"],
+                    "model_id": m["model_id"],
+                    "capabilities": m.get("capabilities", []),
+                }
+                for m in models
+                if m.get("configured")
+            ]
         if category in ("all", "arenas"):
             result["arenas"] = list_available_arenas(self.arenas_dir)
         return result
@@ -1099,34 +1412,67 @@ class ControlPlaneCoordinator:
         seats: Optional[List[Dict[str, Any]]] = None,
         auto_close_on_handoff: bool = False,
         initial_files: Optional[Dict[str, str]] = None,
+        auto_sanitize_minor: bool = True,
     ) -> Dict[str, Any]:
         """Tool 2: Create a new council. Validates through SovereigntyLinter before provisioning."""
-        seat_list = seats or []
+        normalized_seats = self._normalize_seats(seats)
+        clean_objective = objective
+        sanitized_notes: List[str] = []
+
+        if auto_sanitize_minor:
+            clean_objective, obj_stripped = self.linter.strip_minor_slips(clean_objective)
+            if obj_stripped:
+                sanitized_notes.append(f"Objective auto-cleaned: {', '.join(obj_stripped)}")
+            for seat in normalized_seats:
+                cleaned_brief, brief_stripped = self.linter.strip_minor_slips(seat["role_brief"])
+                if brief_stripped:
+                    seat["role_brief"] = cleaned_brief
+                    sanitized_notes.append(
+                        f"Seat '{seat['id']}' auto-cleaned: {', '.join(brief_stripped)}"
+                    )
+            if sanitized_notes:
+                logger.info(f"SovereigntyLinter auto-stripped minor slips: {sanitized_notes}")
+
         # Enforce Council Sovereignty Linter
-        self.linter.validate_or_raise(objective, seat_list)
+        self.linter.validate_or_raise(clean_objective, normalized_seats)
 
         if not self.manager:
             raise RuntimeError("CouncilManager is not configured on Coordinator.")
 
         runtime = await self.manager.create_council(
             name=name,
-            objective=objective,
+            objective=clean_objective,
             budget_usd=budget_usd,
-            seats=seat_list,
+            seats=normalized_seats,
             auto_close_on_handoff=auto_close_on_handoff,
             initial_files=initial_files or {},
         )
 
         sid = getattr(runtime, "session_id", str(runtime))
-        return {
+        seats_summary = [
+            {
+                "id": s["id"],
+                "display_name": s["display_name"],
+                "provider": s["provider"],
+                "model_id": s["model_id"],
+                "role_brief": s["role_brief"],
+            }
+            for s in normalized_seats
+        ]
+        response: Dict[str, Any] = {
             "status": "created",
+            "council_status": getattr(runtime, "status", "RUNNING"),
             "session_id": sid,
             "name": name,
-            "objective": objective,
+            "objective": clean_objective,
             "budget_usd": budget_usd,
-            "seat_count": len(seat_list),
+            "seat_count": len(seats_summary),
+            "seats": seats_summary,
             "auto_close_on_handoff": auto_close_on_handoff,
         }
+        if sanitized_notes:
+            response["sanitized_notes"] = sanitized_notes
+        return response
 
     async def list_councils(self) -> List[Dict[str, Any]]:
         """Tool 3: List all registered councils from CouncilManager."""
@@ -1335,20 +1681,31 @@ class ControlPlaneCoordinator:
     # Unified Tool Dispatcher
     # -----------------------------------------------------------------
 
-    async def execute_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    async def execute_tool(self, tool_name: str, arguments: Any) -> Dict[str, Any]:
         """Execute a control-plane tool by name, catching errors gracefully for LLM responses."""
+        args = self._coerce_tool_arguments(arguments)
         try:
             if tool_name == "list_models_and_arenas":
-                return self.list_models_and_arenas(category=arguments.get("category", "all"))
+                return self.list_models_and_arenas(category=args.get("category", "all"))
 
             elif tool_name == "create_council":
+                raw_seats = args.get("seats")
+                if not raw_seats:
+                    return {
+                        "status": "error",
+                        "error": "create_council requires at least 1 seat (recommended 3-5 diverse epistemic seats).",
+                        "actionable_feedback": "Select 3-5 diverse models from active_configured_models, write sovereign epistemic role_briefs, and call create_council with seats=[...].",
+                    }
+                raw_budget = args.get("budget_usd", 10.0)
+                budget_val = float(raw_budget) if raw_budget is not None else 10.0
                 return await self.create_council(
-                    name=arguments["name"],
-                    objective=arguments["objective"],
-                    budget_usd=float(arguments.get("budget_usd", 10.0)),
-                    seats=arguments.get("seats"),
-                    auto_close_on_handoff=bool(arguments.get("auto_close_on_handoff", False)),
-                    initial_files=arguments.get("initial_files"),
+                    name=args["name"],
+                    objective=args["objective"],
+                    budget_usd=budget_val,
+                    seats=raw_seats,
+                    auto_close_on_handoff=bool(args.get("auto_close_on_handoff", False)),
+                    initial_files=args.get("initial_files"),
+                    auto_sanitize_minor=True,
                 )
 
             elif tool_name == "list_councils":
@@ -1356,58 +1713,79 @@ class ControlPlaneCoordinator:
 
             elif tool_name == "inspect_council":
                 return await self.inspect_council(
-                    session_id=arguments["session_id"],
-                    detail_level=arguments.get("detail_level", "compact"),
+                    session_id=args["session_id"],
+                    detail_level=args.get("detail_level", "compact"),
                 )
 
             elif tool_name == "add_seat":
                 return await self.add_seat(
-                    session_id=arguments["session_id"],
-                    display_name=arguments["display_name"],
-                    provider=arguments["provider"],
-                    model_id=arguments["model_id"],
-                    role_brief=arguments["role_brief"],
-                    config=arguments.get("config"),
-                    onboarding_mode=arguments.get("onboarding_mode", "full_public"),
+                    session_id=args["session_id"],
+                    display_name=args["display_name"],
+                    provider=args["provider"],
+                    model_id=args["model_id"],
+                    role_brief=args["role_brief"],
+                    config=args.get("config"),
+                    onboarding_mode=args.get("onboarding_mode", "full_public"),
                 )
 
             elif tool_name == "remove_seat":
                 return await self.remove_seat(
-                    session_id=arguments["session_id"],
-                    seat_id=arguments["seat_id"],
-                    reason=arguments.get("reason", ""),
+                    session_id=args["session_id"],
+                    seat_id=args["seat_id"],
+                    reason=args.get("reason", ""),
                 )
 
             elif tool_name == "end_council":
                 return await self.end_council(
-                    session_id=arguments["session_id"],
-                    mode=arguments.get("mode", "graceful"),
-                    generate_debrief=arguments.get("generate_debrief", True),
+                    session_id=args["session_id"],
+                    mode=args.get("mode", "graceful"),
+                    generate_debrief=args.get("generate_debrief", True),
                 )
 
             elif tool_name == "control_council":
                 return await self.control_council(
-                    session_id=arguments["session_id"],
-                    action=arguments["action"],
-                    value=arguments.get("value"),
+                    session_id=args["session_id"],
+                    action=args["action"],
+                    value=args.get("value"),
                 )
 
             elif tool_name == "drop_data_file":
                 return await self.drop_data_file(
-                    session_id=arguments["session_id"],
-                    filename=arguments["filename"],
-                    content=arguments["content"],
+                    session_id=args["session_id"],
+                    filename=args["filename"],
+                    content=args["content"],
                 )
 
             elif tool_name == "relay_user_dm":
                 return await self.relay_user_dm(
-                    session_id=arguments["session_id"],
-                    target_seat_id=arguments["target_seat_id"],
-                    message=arguments["message"],
+                    session_id=args["session_id"],
+                    target_seat_id=args["target_seat_id"],
+                    message=args["message"],
                 )
 
             else:
                 return {"status": "error", "error": f"Unknown tool: '{tool_name}'"}
+
+        except ValueError as e:
+            err_msg = str(e)
+            logger.warning(f"Validation error executing tool {tool_name}: {err_msg}")
+            payload: Dict[str, Any] = {"status": "error", "error": err_msg}
+            if "sovereignty violation" in err_msg.lower():
+                payload["actionable_feedback"] = (
+                    "Rewrite objective and role_briefs to describe WHAT to achieve and each seat's epistemic lens. "
+                    "Eliminate sequential step scripts, inter-seat reporting chains, turn-taking rules, and forced consensus, "
+                    "then retry the tool call."
+                )
+            return payload
+
+        except KeyError as e:
+            err_msg = f"Missing required argument {e} for tool '{tool_name}'."
+            logger.warning(err_msg)
+            return {
+                "status": "error",
+                "error": err_msg,
+                "actionable_feedback": f"Provide all required parameters for `{tool_name}` and retry.",
+            }
 
         except Exception as e:
             logger.error(f"Error executing tool {tool_name}: {e}", exc_info=True)
@@ -1423,9 +1801,9 @@ class ControlPlaneCoordinator:
         active_session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Process incoming user prompt through Coordinator LLM.
-        
-        Persists turn into coordinator_messages table and returns assistant response
-        along with any tool calls executed.
+
+        Persists turn into coordinator_messages table, runs on-demand tool calls,
+        and returns immediately to zero-token idle dormancy.
         """
         # 1. Record incoming user message
         await self.record_message(
@@ -1440,84 +1818,139 @@ class ControlPlaneCoordinator:
         history = await self.get_history(active_session_id=active_session_id, limit=20)
         messages_payload: List[Dict[str, Any]] = []
 
-        # System prompt with optional active council injection
+        # System prompt with optional valid active council snapshot injection
         system_prompt = CONSTITUTIONAL_SYSTEM_PROMPT
         if active_session_id and self.manager:
             try:
                 snap = await self.inspect_council(active_session_id)
-                system_prompt += (
-                    f"\n\n[Active Council Snapshot: {active_session_id}]\n"
-                    f"Status: {snap.get('status')}\n"
-                    f"Objective: {snap.get('objective')}\n"
-                    f"Budget: ${snap.get('total_cost_usd', 0.0):.4f} / ${snap.get('budget_limit_usd', 10.0):.2f}\n"
-                    f"Active Seats: {len(snap.get('active_seats', []))}\n"
-                )
+                if isinstance(snap, dict) and "error" not in snap:
+                    system_prompt += (
+                        f"\n\n[Active Council Snapshot: {active_session_id}]\n"
+                        f"Status: {snap.get('status')}\n"
+                        f"Objective: {snap.get('objective')}\n"
+                        f"Budget: ${snap.get('total_cost_usd', 0.0):.4f} / ${snap.get('budget_limit_usd', 10.0):.2f}\n"
+                        f"Active Seats: {len(snap.get('active_seats', []))}\n"
+                    )
             except Exception:
                 pass
 
         for h in history:
+            role = h.get("role", "user")
+            if role == "coordinator":
+                role = "assistant"
+            elif role not in ("user", "assistant"):
+                role = "user"
             content = h.get("content") or ""
             if not content and h.get("tool_calls"):
                 t_names = [tc.get("name", "tool") for tc in h.get("tool_calls", [])]
                 content = f"[Executed tool(s): {', '.join(t_names)}]"
             messages_payload.append({
-                "role": h["role"],
+                "role": role,
                 "content": content,
             })
 
         accumulated_tool_calls: List[Dict[str, Any]] = []
         total_cost_usd = 0.0
         final_content = ""
+        created_council_result: Optional[Dict[str, Any]] = None
+        seen_error_signatures: set[Tuple[str, str]] = set()
+        max_tool_iterations = 6
 
-        # Step-burst turn loop (max 4 tool iterations)
-        for _ in range(4):
+        # On-demand step-burst turn loop (exits into zero-token idle dormancy)
+        for _ in range(max_tool_iterations):
             response: LLMResponse = await self.provider_adapter.generate(
                 model_id=self.model_id,
                 system_prompt=system_prompt,
                 messages=messages_payload,
                 tools=CONTROL_PLANE_TOOLS,
-                config={"temperature": 0.3, "max_tokens": 4096},
+                config={"temperature": 0.25, "max_tokens": 4096},
             )
 
-            total_cost_usd += response.cost_usd
+            total_cost_usd += float(getattr(response, "cost_usd", 0.0) or 0.0)
 
-            if response.tool_calls:
-                # Append single assistant message containing all tool calls
-                messages_payload.append({
-                    "role": "assistant",
-                    "content": response.content or "",
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
-                        }
-                        for tc in response.tool_calls
-                    ],
-                })
+            tool_calls = list(response.tool_calls or [])
+            if not tool_calls:
+                tool_calls = self._extract_embedded_tool_calls(response)
 
-                # Execute tool calls and append their results
-                for tc in response.tool_calls:
+            if tool_calls:
+                executed_pairs: List[Tuple[ToolCall, Dict[str, Any]]] = []
+                repeated_error_hit = False
+
+                for tc in tool_calls:
+                    coerced_args = self._coerce_tool_arguments(tc.arguments)
+                    normalized_tc = ToolCall(id=tc.id, name=tc.name, arguments=coerced_args)
+
+                    sig = (
+                        normalized_tc.name,
+                        json.dumps(coerced_args, sort_keys=True, default=str),
+                    )
+                    if sig in seen_error_signatures:
+                        repeated_error_hit = True
+                        break
+
+                    tool_result = await self.execute_tool(normalized_tc.name, coerced_args)
+                    if isinstance(tool_result, dict) and tool_result.get("status") == "error":
+                        seen_error_signatures.add(sig)
+                    elif (
+                        normalized_tc.name == "create_council"
+                        and isinstance(tool_result, dict)
+                        and tool_result.get("status") == "created"
+                    ):
+                        created_council_result = tool_result
+
                     accumulated_tool_calls.append({
-                        "id": tc.id,
-                        "name": tc.name,
-                        "arguments": tc.arguments,
+                        "id": normalized_tc.id,
+                        "name": normalized_tc.name,
+                        "arguments": coerced_args,
+                        "result": tool_result,
                     })
-                    tool_result = await self.execute_tool(tc.name, tc.arguments)
+                    executed_pairs.append((normalized_tc, tool_result))
 
-                    messages_payload.append({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": json.dumps(tool_result),
-                    })
+                if repeated_error_hit and not executed_pairs:
+                    candidate_text = self._strip_tool_markup(response.content or "")
+                    if candidate_text:
+                        final_content = candidate_text
+                    break
+
+                # Append tool calls & results as standard assistant/user turns
+                # so all provider adapters (OpenAI-compatible, Ollama, Anthropic, Mock) stay 100% compatible.
+                call_summaries = ", ".join(
+                    f"{tc.name}({json.dumps(tc.arguments, ensure_ascii=False, default=str)})"
+                    for tc, _ in executed_pairs
+                )
+                assistant_note = self._strip_tool_markup(response.content or "")
+                if assistant_note:
+                    assistant_note = f"{assistant_note}\n[Invoked tools: {call_summaries}]"
+                else:
+                    assistant_note = f"[Invoked tools: {call_summaries}]"
+                messages_payload.append({"role": "assistant", "content": assistant_note})
+
+                result_blocks = ["[TOOL_RESULTS]"]
+                for tc, res_obj in executed_pairs:
+                    result_blocks.append(
+                        f"Tool `{tc.name}` result:\n{json.dumps(res_obj, ensure_ascii=False, default=str)}"
+                    )
+                if created_council_result:
+                    result_blocks.append(
+                        "Council is now live. Summarize the session_id, objective, and every seat (role + model), "
+                        "and state that you are stepping aside into zero-token idle dormancy."
+                    )
+                else:
+                    result_blocks.append(
+                        "Continue with the next tool call if needed, or provide a concise final response to the Observer."
+                    )
+                messages_payload.append({"role": "user", "content": "\n\n".join(result_blocks)})
             else:
-                final_content = response.content or ""
+                final_content = self._strip_tool_markup(response.content or "")
                 break
 
-        if not final_content and accumulated_tool_calls:
-            final_content = "Action(s) completed successfully."
+        if not final_content:
+            if created_council_result:
+                final_content = self._format_launch_summary(created_council_result)
+            elif accumulated_tool_calls:
+                final_content = "Action(s) completed successfully."
 
-        # 3. Record assistant's response
+        # 3. Record assistant's response using the same session key as the incoming user turn
         await self.record_message(
             role="assistant",
             content=final_content,
@@ -1526,12 +1959,16 @@ class ControlPlaneCoordinator:
             cost_usd=total_cost_usd,
         )
 
-        return {
+        created_sid = created_council_result.get("session_id") if created_council_result else None
+        result_payload: Dict[str, Any] = {
             "response": final_content,
             "tool_calls": accumulated_tool_calls,
             "cost_usd": total_cost_usd,
-            "active_session_id": active_session_id,
+            "active_session_id": created_sid or active_session_id,
         }
+        if created_sid:
+            result_payload["created_session_id"] = created_sid
+        return result_payload
 
     # -----------------------------------------------------------------
     # Upward Council Handoff Handler
@@ -1544,6 +1981,8 @@ class ControlPlaneCoordinator:
         and logs the card to coordinator_messages.
         """
         runtime = self.manager.get_council(session_id) if self.manager else None
+        if asyncio.iscoroutine(runtime):
+            runtime = await runtime
         if runtime:
             card = await self.handoff_generator.generate_from_runtime(runtime)
         else:

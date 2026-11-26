@@ -19,13 +19,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 import mimetypes
 import os
 import random
+import re
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
@@ -39,6 +42,109 @@ _ENV_LOADED = False
 _OLLAMA_KEY_COUNTER = 0
 _OLLAMA_KEY_LOCK = threading.Lock()
 _OLLAMA_MODELS_CACHE: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
+_SHARED_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
+_CLIENT_POOL_LOCK = threading.Lock()
+
+
+def get_shared_async_client() -> httpx.AsyncClient:
+    """Return a pooled httpx.AsyncClient bound to the current running event loop.
+
+    Reuses persistent keep-alive connections across parallel seat waves and
+    multi-step tool bursts while isolating clients per event loop lifecycle.
+    """
+    loop = asyncio.get_running_loop()
+    with _CLIENT_POOL_LOCK:
+        client = _SHARED_CLIENTS.get(loop)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(
+                timeout=httpx.Timeout(120.0, connect=15.0),
+                limits=httpx.Limits(
+                    max_connections=100,
+                    max_keepalive_connections=40,
+                    keepalive_expiry=60.0,
+                ),
+            )
+            _SHARED_CLIENTS[loop] = client
+        return client
+
+
+async def close_shared_async_clients() -> None:
+    """Gracefully close pooled httpx.AsyncClient instances (for shutdown)."""
+    current_loop: Optional[asyncio.AbstractEventLoop] = None
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+
+    to_close: List[httpx.AsyncClient] = []
+    with _CLIENT_POOL_LOCK:
+        if current_loop is not None and current_loop in _SHARED_CLIENTS:
+            client = _SHARED_CLIENTS.pop(current_loop, None)
+            if client is not None and not client.is_closed:
+                to_close.append(client)
+
+    for client in to_close:
+        try:
+            await client.aclose()
+        except Exception as e:
+            logger.debug(f"Error closing shared httpx.AsyncClient: {e}")
+
+
+def parse_tool_arguments(raw_args: Any) -> Dict[str, Any]:
+    """Robustly parse model-emitted tool arguments with recovery for common formatting quirks."""
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, dict):
+        return raw_args
+    if not isinstance(raw_args, str):
+        return {"raw": raw_args}
+
+    text = raw_args.strip()
+    if not text:
+        return {}
+
+    # Strip markdown code fences if present (e.g. ```json ... ```)
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[0].startswith("```"):
+            lines = lines[1:]
+            if lines and lines[-1].strip().startswith("```"):
+                lines = lines[:-1]
+            text = "\n".join(lines).strip()
+
+    candidates = [text]
+    # Sanitized variant: strip trailing commas before } or ]
+    no_trailing_commas = re.sub(r",\s*([}\]])", r"\1", text)
+    if no_trailing_commas != text:
+        candidates.append(no_trailing_commas)
+
+    # Substring variant: extract outermost JSON object if surrounded by stray text
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        sub = text[first_brace:last_brace + 1]
+        candidates.append(sub)
+        sub_clean = re.sub(r",\s*([}\]])", r"\1", sub)
+        if sub_clean != sub:
+            candidates.append(sub_clean)
+
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+            # Handle double-encoded JSON strings
+            if isinstance(parsed, str):
+                try:
+                    parsed2 = json.loads(parsed)
+                    parsed = parsed2
+                except Exception:
+                    pass
+            if isinstance(parsed, dict):
+                return parsed
+            return {"value": parsed}
+        except Exception:
+            continue
+
+    return {"_parse_error": True, "raw": raw_args}
 
 
 def load_env_file(env_path: Optional[Union[str, Path]] = None, override: bool = False) -> bool:
@@ -308,6 +414,10 @@ class ProviderAdapter:
     ) -> LLMResponse:
         raise NotImplementedError
 
+    async def aclose(self) -> None:
+        """Close any adapter-owned HTTP resources (no-op for shared/injected clients)."""
+        return None
+
 
 # ---------------------------------------------------------------------------
 # Anthropic Messages Adapter
@@ -433,36 +543,35 @@ class AnthropicAdapter(ProviderAdapter):
         }
 
         async def _do_post():
-            client = self._client or httpx.AsyncClient(timeout=120.0)
-            try:
-                resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
-                resp.raise_for_status()
-                return resp.json()
-            finally:
-                if self._client is None:
-                    await client.aclose()
+            client = self._client if self._client is not None else get_shared_async_client()
+            resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
+            resp.raise_for_status()
+            return resp.json()
 
         data = await call_with_retry(_do_post)
 
         # Parse response
         content_text = ""
-        thought_text = None
+        thought_parts: List[str] = []
         tool_calls: List[ToolCall] = []
 
-        for block in data.get("content", []):
+        for block in (data.get("content") or []):
             btype = block.get("type")
             if btype == "text":
                 content_text += block.get("text", "")
             elif btype == "thinking":
-                thought_text = block.get("thinking", "")
+                t_val = block.get("thinking", "")
+                if t_val:
+                    thought_parts.append(t_val)
             elif btype == "tool_use":
                 tool_calls.append(ToolCall(
                     id=block.get("id", f"call_{len(tool_calls)}"),
                     name=block.get("name", ""),
-                    arguments=block.get("input", {}),
+                    arguments=parse_tool_arguments(block.get("input", {})),
                 ))
 
-        usage = data.get("usage", {})
+        thought_text = "\n".join(thought_parts) if thought_parts else None
+        usage = data.get("usage") or {}
         in_tok = usage.get("input_tokens", 0)
         cache_tok = usage.get("cache_read_input_tokens", 0)
         out_tok = usage.get("output_tokens", 0)
@@ -584,65 +693,65 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
         async def _do_post():
             last_err: Optional[Exception] = None
-            client = self._client or httpx.AsyncClient(timeout=120.0)
-            try:
-                for idx, candidate_key in enumerate(key_sequence):
-                    headers = {"Content-Type": "application/json"}
-                    if candidate_key:
-                        headers["Authorization"] = f"Bearer {candidate_key}"
-                    headers.update(self.default_headers)
-                    try:
-                        resp = await client.post(endpoint, headers=headers, json=payload)
-                        resp.raise_for_status()
-                        return resp.json()
-                    except httpx.HTTPStatusError as exc:
-                        last_err = exc
-                        # Fail over immediately to next rotated key on quota/auth errors before outer backoff
-                        if exc.response.status_code in (401, 403, 429) and idx + 1 < len(key_sequence):
-                            logger.warning(
-                                f"{self.provider_name} key #{idx + 1} returned HTTP {exc.response.status_code}; failing over to next key."
-                            )
-                            continue
-                        raise
-                if last_err:
-                    raise last_err
-            finally:
-                if self._client is None:
-                    await client.aclose()
+            client = self._client if self._client is not None else get_shared_async_client()
+            for idx, candidate_key in enumerate(key_sequence):
+                headers = {"Content-Type": "application/json"}
+                if candidate_key:
+                    headers["Authorization"] = f"Bearer {candidate_key}"
+                headers.update(self.default_headers)
+                try:
+                    resp = await client.post(endpoint, headers=headers, json=payload)
+                    resp.raise_for_status()
+                    return resp.json()
+                except httpx.HTTPStatusError as exc:
+                    last_err = exc
+                    # Fail over immediately to next rotated key on quota/auth errors before outer backoff
+                    if exc.response.status_code in (401, 403, 429) and idx + 1 < len(key_sequence):
+                        logger.warning(
+                            f"{self.provider_name} key #{idx + 1} returned HTTP {exc.response.status_code}; failing over to next key."
+                        )
+                        continue
+                    raise
+            if last_err:
+                raise last_err
 
         data = await call_with_retry(_do_post)
 
-        # Parse OpenAI-compatible structure
-        choice = data.get("choices", [{}])[0]
-        message = choice.get("message", {})
+        # Parse OpenAI-compatible structure safely
+        choices = data.get("choices") or []
+        choice = choices[0] if choices else {}
+        message = choice.get("message") or {}
         content = message.get("content") or ""
 
         # Extract reasoning content (DeepSeek R1 / o-series / Ollama Cloud thinking models)
         thought = message.get("reasoning_content") or message.get("reasoning") or None
+        if not thought and isinstance(content, str) and "<think>" in content and "</think>" in content:
+            think_matches = re.findall(r"<think>(.*?)</think>", content, flags=re.DOTALL)
+            if think_matches:
+                thought = "\n".join(m.strip() for m in think_matches if m.strip()) or None
+                content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
 
         tool_calls: List[ToolCall] = []
-        raw_tool_calls = message.get("tool_calls", [])
+        raw_tool_calls = message.get("tool_calls") or []
         for tc in raw_tool_calls:
-            fn = tc.get("function", {})
-            try:
-                args = json.loads(fn.get("arguments", "{}"))
-            except Exception:
-                args = {"raw": fn.get("arguments", "")}
+            fn = tc.get("function") or {}
+            args = parse_tool_arguments(fn.get("arguments", "{}"))
             tool_calls.append(ToolCall(
                 id=tc.get("id", f"call_{len(tool_calls)}"),
                 name=fn.get("name", ""),
                 arguments=args,
             ))
 
-        usage = data.get("usage", {})
-        in_tok = usage.get("prompt_tokens", 0)
-        out_tok = usage.get("completion_tokens", 0)
+        usage = data.get("usage") or {}
+        in_tok = usage.get("prompt_tokens", 0) or 0
+        out_tok = usage.get("completion_tokens", 0) or 0
 
         # Cache metrics
-        prompt_details = usage.get("prompt_tokens_details", {})
+        prompt_details = usage.get("prompt_tokens_details") or {}
         cached_tok = (
             prompt_details.get("cached_tokens", 0)
             or usage.get("prompt_cache_hit_tokens", 0)
+            or 0
         )
 
         cost = 0.0
@@ -680,7 +789,10 @@ class MockAdapter(ProviderAdapter):
         config: Dict[str, Any],
     ) -> LLMResponse:
         if self.response_hook:
-            return self.response_hook(model_id, system_prompt, messages, tools, config)
+            res = self.response_hook(model_id, system_prompt, messages, tools, config)
+            if inspect.isawaitable(res):
+                return await res
+            return res
 
         # Default smart mock: checks if last message invites action
         return LLMResponse(
