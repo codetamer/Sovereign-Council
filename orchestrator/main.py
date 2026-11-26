@@ -2421,6 +2421,16 @@ if WEB_UI_DIR.exists():
     app.mount("/ui", StaticFiles(directory=str(WEB_UI_DIR)), name="ui")
 
 
+@app.middleware("http")
+async def add_ui_no_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.startswith("/ui/"):
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+
 @app.get("/")
 async def root() -> Response:
     """Serve the Observer God-View Single-Page Application."""
