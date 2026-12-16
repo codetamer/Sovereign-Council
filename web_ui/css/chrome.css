@@ -10,9 +10,9 @@
 #god-bar {
   position: relative;
   z-index: 120;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   height: var(--toolbar-height);
   padding: 0 14px;
@@ -27,6 +27,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 0 1 auto;
   min-width: 0;
 }
 
@@ -34,6 +35,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 auto;
+  margin: 0 auto;
   min-width: 0;
 }
 
@@ -42,7 +45,7 @@
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  min-width: 0;
+  flex: 0 0 auto;
 }
 
 /* Brand Home Button */
@@ -91,11 +94,14 @@
 /* Council Switcher Button */
 .council-switcher-dropdown {
   position: relative;
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
   min-width: 0;
 }
 
 .switcher-btn {
-  max-width: 210px;
+  max-width: clamp(110px, 16vw, 210px);
   min-width: 0;
   height: 28px;
   padding: 0 9px;
@@ -181,7 +187,11 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
+  flex: 0 0 auto;
+}
+
+.toolbar-council-group[hidden] {
+  display: none !important;
 }
 
 .transport-btn-group {
@@ -189,6 +199,7 @@
   align-items: center;
   gap: 2px;
   padding: 2px;
+  flex-shrink: 0;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
@@ -226,6 +237,7 @@
 .more-menu-wrap,
 .telemetry-popover-wrap {
   position: relative;
+  flex-shrink: 0;
 }
 
 .telemetry-pill-btn {
@@ -1436,17 +1448,28 @@
 }
 
 /* --------------------------------------------------------------------------
- * 6. Responsive Viewport Adaptation (1024px – 1920px, Zero Overflow)
+ * 6. Responsive Viewport Adaptation (880px – 1920px+, Zero Overlap)
  * -------------------------------------------------------------------------- */
 
-@media (max-width: 1260px) {
+@media (max-width: 1320px) {
+  .coord-toggle-btn .kbd-hint,
+  #god-coord-dormancy {
+    display: none;
+  }
+}
+
+@media (max-width: 1180px) {
   #god-bar {
     padding: 0 10px;
     gap: 8px;
   }
 
+  .brand-name {
+    display: none;
+  }
+
   .switcher-btn {
-    max-width: 155px;
+    max-width: 145px;
   }
 
   .nav-tab {
@@ -1455,17 +1478,56 @@
   }
 }
 
-@media (max-width: 1120px) {
-  .brand-name {
-    display: none;
+@media (max-width: 980px) {
+  #god-bar {
+    gap: 6px;
   }
 
-  .coord-toggle-btn .kbd-hint {
-    display: none;
+  .toolbar-left,
+  .toolbar-right {
+    gap: 6px;
+  }
+
+  .toolbar-council-group {
+    gap: 4px;
   }
 
   .switcher-btn {
-    max-width: 145px;
+    max-width: 130px;
+  }
+
+  .nav-tab {
+    padding: 0 8px;
+  }
+
+  .transport-play-btn,
+  .transport-btn-group #btn-step {
+    padding: 0 7px;
+  }
+
+  .telemetry-pill-btn {
+    padding: 0 8px;
+  }
+}
+
+@media (max-width: 880px) {
+  #god-bar {
+    height: auto;
+    min-height: 52px;
+    padding: 6px 10px;
+    flex-wrap: wrap;
+  }
+
+  .toolbar-center {
+    order: 3;
+    width: 100%;
+    margin: 0;
+    overflow-x: auto;
+    justify-content: flex-start;
+  }
+
+  .toolbar-center .segmented-nav {
+    margin: 0 auto;
   }
 }
 
