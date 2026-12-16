@@ -1,0 +1,1636 @@
+/**
+ * Track: chrome (Owner: Phase 2 chrome builder)
+ * Owns: #god-bar toolbar, popovers, #coordinator-drawer, #mind-drawer, modals
+ */
+
+import { state, actions } from "./state.js";
+import * as api from "./api.js";
+import {
+  escapeHtml,
+  formatTime,
+  formatCurrency,
+  getSeatColor,
+  getAvatarEmoji,
+  renderMarkdown,
+  showToast,
+} from "./utils.js";
+
+const MANAGED_MODALS = [
+  "arenas-modal",
+  "new-session-modal",
+  "fork-modal",
+  "hot-add-seat-modal",
+  "reopen-council-modal",
+];
+
+const FALLBACK_MODELS_BY_PROVIDER = {
+  ollama: [
+    "glm-5.3",
+    "deepseek-v4.1-flash",
+    "kimi-k3.1-pro",
+    "gemma4:31b",
+    "mistral-large-4",
+    "muse-spark-open",
+  ],
+  anthropic: ["claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"],
+  openai: ["gpt-4o", "gpt-4o-mini", "o3-mini"],
+  deepseek: ["deepseek-reasoner", "deepseek-chat"],
+  gemini: ["gemini-2.5-pro", "gemini-2.5-flash"],
+  openrouter: ["anthropic/claude-3.7-sonnet", "openai/gpt-4o"],
+};
+
+let initialized = false;
+let isLoadingHistory = false;
+let selectedPrivateFilePath = null;
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+function statusDotClass(status) {
+  const s = String(status || "").toUpperCase();
+  if (s === "RUNNING") return "running";
+  if (s === "AWAITING_REVIEW" || s === "CLOSING_WINDOW") return "review";
+  if (s === "COMPLETED" || s === "ARCHIVED") return "completed";
+  return "paused";
+}
+
+function formatBudgetShort(usd) {
+  const num = Number(usd || 0);
+  return Number.isInteger(num) ? `$${num}` : `$${num.toFixed(2)}`;
+}
+
+function closeAllPopovers() {
+  const pairs = [
+    ["council-switcher-menu", "btn-council-switcher"],
+    ["council-more-menu", "btn-more-menu"],
+    ["telemetry-popover", "btn-telemetry-popover"],
+  ];
+  for (const [menuId, btnId] of pairs) {
+    const menu = document.getElementById(menuId);
+    const btn = document.getElementById(btnId);
+    if (menu) menu.hidden = true;
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  }
+}
+
+function togglePopover(menuId, btnId) {
+  const menu = document.getElementById(menuId);
+  const btn = document.getElementById(btnId);
+  if (!menu) return;
+  const willOpen = Boolean(menu.hidden);
+  closeAllPopovers();
+  menu.hidden = !willOpen;
+  if (btn) btn.setAttribute("aria-expanded", String(willOpen));
+}
+
+function isAnyManagedModalOpen() {
+  return MANAGED_MODALS.some((id) =>
+    document.getElementById(id)?.classList.contains("open")
+  );
+}
+
+function updateUnreadCoordBadge(increment = false) {
+  const drawer = document.getElementById("coordinator-drawer");
+  const badge = document.getElementById("coord-badge");
+  if (!badge) return;
+
+  if (drawer?.classList.contains("open")) {
+    state.unreadCoordinatorCount = 0;
+    badge.hidden = true;
+    badge.textContent = "0";
+    return;
+  }
+
+  if (increment && !isLoadingHistory) {
+    state.unreadCoordinatorCount = (state.unreadCoordinatorCount || 0) + 1;
+  }
+
+  const count = state.unreadCoordinatorCount || 0;
+  badge.hidden = count <= 0;
+  badge.textContent = count > 99 ? "99+" : String(count);
+}
+
+function scrollCoordStreamToBottom() {
+  const stream = document.getElementById("coordinator-chat-stream");
+  if (stream) {
+    stream.scrollTop = stream.scrollHeight;
+  }
+}
+
+function getLatestEventSeq() {
+  if (!Array.isArray(state.events) || state.events.length === 0) return 1;
+  const last = state.events[state.events.length - 1];
+  return Number(last?.seq_id || state.events.length || 1);
+}
+
+function getLatestWaveId() {
+  if (!Array.isArray(state.events) || state.events.length === 0) return 1;
+  for (let i = state.events.length - 1; i >= 0; i--) {
+    if (state.events[i]?.wave_id) return Number(state.events[i].wave_id);
+  }
+  return 1;
+}
+
+// ============================================================================
+// Initialization & Event Wiring
+// ============================================================================
+
+export function initChrome() {
+  if (initialized) return;
+  initialized = true;
+
+  // Brand home -> Architect Studio
+  document.getElementById("btn-brand-studio")?.addEventListener("click", () => {
+    closeAllPopovers();
+    actions.openStudioView?.(true);
+  });
+
+  // Segmented navigation tabs
+  document.querySelectorAll(".nav-tab[data-view]").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      closeAllPopovers();
+      const targetView = tab.dataset.view;
+      if (targetView) actions.switchView?.(targetView);
+    });
+  });
+
+  // Popover toggles
+  document.getElementById("btn-council-switcher")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePopover("council-switcher-menu", "btn-council-switcher");
+  });
+
+  document.getElementById("btn-more-menu")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePopover("council-more-menu", "btn-more-menu");
+  });
+
+  document.getElementById("btn-telemetry-popover")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePopover("telemetry-popover", "btn-telemetry-popover");
+  });
+
+  // Keep clicks inside popovers from closing prematurely unless explicitly handled
+  ["council-switcher-menu", "council-more-menu", "telemetry-popover"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("click", (e) => {
+      e.stopPropagation();
+    });
+  });
+
+  // Click outside closes all popovers
+  document.addEventListener("click", () => {
+    closeAllPopovers();
+  });
+
+  // Switcher footer actions
+  document.getElementById("btn-new-session")?.addEventListener("click", () => {
+    closeAllPopovers();
+    openModal("new-session-modal");
+  });
+
+  document.getElementById("btn-arenas-modal")?.addEventListener("click", () => {
+    closeAllPopovers();
+    openModal("arenas-modal");
+  });
+
+  // More menu actions
+  document.getElementById("btn-fork-modal")?.addEventListener("click", () => {
+    closeAllPopovers();
+    if (!state.currentSessionId) {
+      showToast("Select a council before forking its timeline.", "warning");
+      return;
+    }
+    openModal("fork-modal");
+  });
+
+  document.getElementById("btn-more-hot-add")?.addEventListener("click", () => {
+    closeAllPopovers();
+    if (!state.currentSessionId) {
+      showToast("Select a council before adding a seat.", "warning");
+      return;
+    }
+    openModal("hot-add-seat-modal");
+  });
+
+  document.getElementById("btn-more-stage-popout")?.addEventListener("click", () => {
+    closeAllPopovers();
+    if (!state.currentSessionId) {
+      showToast("Select a council to open its Live Stage.", "warning");
+      return;
+    }
+    window.open(`/stage/${state.currentSessionId}/`, "_blank", "noopener");
+  });
+
+  // Firewall deep link inside telemetry popover
+  document.getElementById("firewall-pill")?.addEventListener("click", () => {
+    closeAllPopovers();
+    actions.switchView?.("firewall");
+  });
+
+  // Transport controls: Play / Pause & Step
+  document.getElementById("btn-play-pause")?.addEventListener("click", handlePlayPauseClick);
+  document.getElementById("btn-step")?.addEventListener("click", handleStepClick);
+
+  // Coordinator Drawer wiring
+  document.getElementById("btn-coordinator-toggle")?.addEventListener("click", () => {
+    closeAllPopovers();
+    const drawer = document.getElementById("coordinator-drawer");
+    if (drawer?.classList.contains("open")) {
+      closeCoordinatorDrawer();
+    } else {
+      openCoordinatorDrawer();
+    }
+  });
+
+  document.getElementById("btn-close-coordinator")?.addEventListener("click", closeCoordinatorDrawer);
+  document.getElementById("coordinator-drawer-overlay")?.addEventListener("click", closeCoordinatorDrawer);
+  document.getElementById("btn-coord-history-refresh")?.addEventListener("click", () => {
+    loadCoordinatorHistory();
+  });
+
+  document.getElementById("btn-send-coordinator")?.addEventListener("click", submitCoordinatorInput);
+  document.getElementById("coordinator-input")?.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      submitCoordinatorInput();
+    }
+  });
+
+  document.querySelectorAll(".quick-prompt-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const prompt = btn.dataset.prompt || btn.textContent?.trim() || "";
+      const input = document.getElementById("coordinator-input");
+      if (input && prompt) {
+        input.value = prompt;
+        input.focus();
+      }
+    });
+  });
+
+  // Mind Drawer wiring
+  document.getElementById("btn-close-drawer")?.addEventListener("click", closeMindDrawer);
+  document.getElementById("mind-drawer-overlay")?.addEventListener("click", closeMindDrawer);
+
+  document.querySelectorAll(".drawer-tab[data-dtab]").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      const nextTab = tab.dataset.dtab;
+      if (!nextTab) return;
+      state.activeDrawerTab = nextTab;
+      syncMindDrawerTabs(nextTab);
+    });
+  });
+
+  document.getElementById("btn-refresh-private-files")?.addEventListener("click", () => {
+    refreshMindDrawerContent();
+  });
+
+  document.getElementById("btn-send-dm")?.addEventListener("click", submitSeatDm);
+  document.getElementById("dm-input-text")?.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      submitSeatDm();
+    }
+  });
+
+  // Modal close buttons & backdrop clicks (excluding #confirm-modal managed by utils.js)
+  document.querySelectorAll(".modal-close-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.modal;
+      if (targetId) {
+        document.getElementById(targetId)?.classList.remove("open");
+      } else {
+        closeAllModals();
+      }
+    });
+  });
+
+  MANAGED_MODALS.forEach((modalId) => {
+    const backdrop = document.getElementById(modalId);
+    backdrop?.addEventListener("click", (e) => {
+      if (e.target === backdrop) {
+        backdrop.classList.remove("open");
+      }
+    });
+  });
+
+  // Modal confirm buttons
+  document.getElementById("btn-confirm-create-session")?.addEventListener("click", handleCreateSession);
+  document.getElementById("btn-confirm-fork")?.addEventListener("click", handleForkSession);
+  document.getElementById("btn-confirm-hot-add-seat")?.addEventListener("click", handleHotAddSeat);
+  document.getElementById("btn-confirm-reopen")?.addEventListener("click", handleReopenCouncil);
+
+  // Hot-add provider sync
+  document.getElementById("hot-add-provider")?.addEventListener("change", (e) => {
+    syncHotAddModelOptions(e.target.value, true);
+  });
+
+  // Global keyboard shortcuts: Cmd/Ctrl + K & Escape
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      closeAllPopovers();
+      const coordDrawer = document.getElementById("coordinator-drawer");
+      if (coordDrawer?.classList.contains("open")) {
+        closeCoordinatorDrawer();
+      } else {
+        openCoordinatorDrawer();
+      }
+      return;
+    }
+
+    if (e.key === "Escape") {
+      if (document.getElementById("confirm-modal")?.classList.contains("open")) {
+        return;
+      }
+      if (isAnyManagedModalOpen()) {
+        e.preventDefault();
+        closeAllModals();
+        return;
+      }
+      const anyPopoverOpen = [
+        "council-switcher-menu",
+        "council-more-menu",
+        "telemetry-popover",
+      ].some((id) => !document.getElementById(id)?.hidden);
+      if (anyPopoverOpen) {
+        e.preventDefault();
+        closeAllPopovers();
+        return;
+      }
+      if (document.getElementById("mind-drawer")?.classList.contains("open")) {
+        e.preventDefault();
+        closeMindDrawer();
+        return;
+      }
+      if (document.getElementById("coordinator-drawer")?.classList.contains("open")) {
+        e.preventDefault();
+        closeCoordinatorDrawer();
+      }
+    }
+  });
+
+  updateToolbarForView(state.activeView || "studio");
+  updateCoordinatorIdentityUI();
+}
+
+// ============================================================================
+// Toolbar, Switcher & Telemetry
+// ============================================================================
+
+export function updateToolbarForView(viewName) {
+  closeAllPopovers();
+  const isCouncilView = Boolean(viewName && viewName !== "studio");
+  const councilGroup = document.getElementById("toolbar-council-group");
+  if (councilGroup) {
+    councilGroup.hidden = !isCouncilView;
+  }
+
+  const session = state.currentSession;
+  const status = String(session?.status || "PAUSED").toUpperCase();
+  const isRunning = status === "RUNNING";
+  const isCompleted = status === "COMPLETED" || status === "ARCHIVED";
+
+  const playPauseBtn = document.getElementById("btn-play-pause");
+  if (playPauseBtn) {
+    playPauseBtn.dataset.running = String(isRunning);
+    playPauseBtn.classList.toggle("is-running", isRunning);
+    playPauseBtn.disabled = !state.currentSessionId || isCompleted;
+    playPauseBtn.title = isRunning ? "Pause Autonomous Loop" : "Resume Autonomous Loop";
+
+    const iconEl = playPauseBtn.querySelector(".play-pause-icon");
+    const labelEl = playPauseBtn.querySelector(".play-pause-label");
+    if (iconEl) iconEl.textContent = isRunning ? "⏸" : "▶";
+    if (labelEl) labelEl.textContent = isRunning ? "Pause" : "Play";
+  }
+
+  const stepBtn = document.getElementById("btn-step");
+  if (stepBtn) {
+    stepBtn.disabled = !state.currentSessionId || isRunning || isCompleted;
+  }
+
+  const forkItem = document.getElementById("btn-fork-modal");
+  const hotAddItem = document.getElementById("btn-more-hot-add");
+  const stageItem = document.getElementById("btn-more-stage-popout");
+  if (forkItem) forkItem.disabled = !state.currentSessionId;
+  if (hotAddItem) hotAddItem.disabled = !state.currentSessionId || isCompleted;
+  if (stageItem) stageItem.disabled = !state.currentSessionId;
+
+  const coordDot = document.getElementById("coord-status-dot");
+  const dormancyPill = document.getElementById("god-coord-dormancy");
+  if (coordDot) {
+    coordDot.className = `status-dot ${state.coordinatorBusy ? "review" : "completed"}`;
+  }
+  if (dormancyPill) {
+    dormancyPill.textContent = state.coordinatorBusy ? "Working" : "Idle";
+    dormancyPill.classList.toggle("is-working", Boolean(state.coordinatorBusy));
+  }
+}
+
+export function renderCouncilSwitcher() {
+  const labelEl = document.getElementById("current-council-label");
+  const switcherDot = document.querySelector("#btn-council-switcher .switcher-dot");
+
+  if (state.currentSession) {
+    if (labelEl) labelEl.textContent = state.currentSession.title || state.currentSession.id;
+    if (switcherDot) {
+      switcherDot.className = `switcher-dot status-dot ${statusDotClass(state.currentSession.status)}`;
+    }
+  } else {
+    const matched = (state.sessions || []).find((s) => s.id === state.currentSessionId);
+    if (labelEl) labelEl.textContent = matched ? matched.title || matched.id : "Select Council";
+    if (switcherDot) {
+      switcherDot.className = `switcher-dot status-dot ${statusDotClass(matched?.status || "PAUSED")}`;
+    }
+  }
+
+  const buckets = {
+    active: [],
+    review: [],
+    paused: [],
+    archived: [],
+  };
+
+  for (const s of state.sessions || []) {
+    const st = String(s.status || "PAUSED").toUpperCase();
+    if (st === "RUNNING") {
+      buckets.active.push(s);
+    } else if (st === "AWAITING_REVIEW" || st === "CLOSING_WINDOW") {
+      buckets.review.push(s);
+    } else if (st === "COMPLETED" || st === "ARCHIVED" || st === "FAILED") {
+      buckets.archived.push(s);
+    } else {
+      buckets.paused.push(s);
+    }
+  }
+
+  const renderBucket = (containerId, items, emptyLabel) => {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    el.innerHTML = "";
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "switcher-empty";
+      empty.textContent = emptyLabel;
+      el.appendChild(empty);
+      return;
+    }
+
+    for (const s of items) {
+      const isSelected = s.id === state.currentSessionId;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `switcher-item${isSelected ? " active" : ""}`;
+      const seatCount = s.seat_count ?? (Array.isArray(s.seats) ? s.seats.length : 0);
+      const costStr = formatCurrency(s.total_cost_usd || 0, 2);
+
+      btn.innerHTML = `
+        <span class="status-dot ${statusDotClass(s.status)}"></span>
+        <span class="switcher-item-body">
+          <span class="switcher-item-title">${escapeHtml(s.title || s.id)}</span>
+          <span class="switcher-item-meta mono-num">${escapeHtml(s.id)} · ${seatCount} seats · ${costStr}</span>
+        </span>
+        ${isSelected ? '<span class="switcher-item-check" aria-hidden="true">✓</span>' : ""}
+      `;
+      btn.addEventListener("click", () => {
+        closeAllPopovers();
+        actions.selectSession?.(s.id);
+      });
+      el.appendChild(btn);
+    }
+  };
+
+  renderBucket("switcher-active-list", buckets.active, "No active councils");
+  renderBucket("switcher-review-list", buckets.review, "None awaiting review");
+  renderBucket("switcher-paused-list", buckets.paused, "No paused councils");
+  renderBucket("switcher-archived-list", buckets.archived, "No archived councils");
+}
+
+export function updateHeaderTelemetry() {
+  const session = state.currentSession;
+  const stats = state.sessionStats;
+
+  const totalCost = Number(stats?.total_cost_usd ?? session?.total_cost_usd ?? 0);
+  const budgetLimit = Number(stats?.budget_limit_usd ?? session?.budget_limit_usd ?? 10);
+  const status = String(stats?.status ?? session?.status ?? "ARCHITECT").toUpperCase();
+
+  const liveSpendEl = document.getElementById("live-spend-val");
+  const budgetLimitEl = document.getElementById("budget-limit-val");
+  const spendDetailEl = document.getElementById("telemetry-spend-detail");
+  const spendBarFill = document.getElementById("spend-bar-fill");
+
+  if (liveSpendEl) liveSpendEl.textContent = formatCurrency(totalCost, 2);
+  if (budgetLimitEl) budgetLimitEl.textContent = formatBudgetShort(budgetLimit);
+  if (spendDetailEl) {
+    spendDetailEl.textContent = `${formatCurrency(totalCost, 3)} / ${formatCurrency(budgetLimit, 2)}`;
+  }
+
+  if (spendBarFill) {
+    const pct = Math.min(100, Math.max(0, (totalCost / Math.max(0.01, budgetLimit)) * 100));
+    spendBarFill.style.width = `${pct.toFixed(1)}%`;
+    spendBarFill.classList.toggle("is-warn", pct >= 75 && pct < 92);
+    spendBarFill.classList.toggle("is-danger", pct >= 92);
+  }
+
+  const statusTextEl = document.getElementById("session-status-text");
+  const statusPillDot = document.querySelector("#session-status-pill .status-dot");
+  if (statusTextEl) statusTextEl.textContent = status;
+  if (statusPillDot) statusPillDot.className = `status-dot ${statusDotClass(status)}`;
+
+  // Sandbox & execution indicator
+  const activeExecuting =
+    Number(stats?.active_executing_seats || 0) ||
+    (state.seats || []).filter((s) => s.state === "EXECUTING" || s.state === "THINKING").length;
+  const isRunning = status === "RUNNING";
+  const bwrapDot = document.getElementById("bwrap-indicator");
+  const sandboxText = document.getElementById("telemetry-sandbox-text");
+
+  if (bwrapDot) {
+    bwrapDot.classList.toggle("active", isRunning || activeExecuting > 0);
+  }
+  if (sandboxText) {
+    if (activeExecuting > 0) {
+      sandboxText.textContent = `Active (${activeExecuting} seat${activeExecuting > 1 ? "s" : ""})`;
+    } else if (isRunning) {
+      sandboxText.textContent = "Sandboxed (Live)";
+    } else {
+      sandboxText.textContent = "Idle";
+    }
+  }
+
+  // Tokens & Wave
+  const inTok = Number(stats?.total_input_tokens || 0);
+  const cachedTok = Number(stats?.total_cached_tokens || 0);
+  const outTok = Number(stats?.total_output_tokens || 0);
+  const tokensTextEl = document.getElementById("telemetry-tokens-text");
+  if (tokensTextEl) {
+    tokensTextEl.textContent = `${inTok.toLocaleString()} / ${cachedTok.toLocaleString()} / ${outTok.toLocaleString()}`;
+  }
+
+  const waveTextEl = document.getElementById("telemetry-wave-text");
+  if (waveTextEl) {
+    waveTextEl.textContent = `#${getLatestWaveId()}`;
+  }
+
+  // Firewall pending badge counters
+  const pendingCount = Array.isArray(state.pendingFirewall)
+    ? state.pendingFirewall.length
+    : Number(session?.pending_firewall_count || 0);
+
+  const fwNavBadge = document.getElementById("fw-nav-badge");
+  const fwPopBadge = document.getElementById("fw-pending-count");
+  if (fwNavBadge) {
+    fwNavBadge.hidden = pendingCount <= 0;
+    fwNavBadge.textContent = pendingCount > 99 ? "99+" : String(pendingCount);
+  }
+  if (fwPopBadge) {
+    fwPopBadge.textContent = String(pendingCount);
+    fwPopBadge.className = `badge ${pendingCount > 0 ? "badge-red" : "badge-dim"}`;
+  }
+
+  updateToolbarForView(state.activeView || "studio");
+}
+
+async function handlePlayPauseClick() {
+  const sid = state.currentSessionId;
+  if (!sid) return;
+  const btn = document.getElementById("btn-play-pause");
+  const isRunning = state.currentSession?.status === "RUNNING";
+
+  if (btn) btn.disabled = true;
+  try {
+    const res = isRunning ? await api.pauseSession(sid) : await api.resumeSession(sid);
+    if (state.currentSession) {
+      state.currentSession.status = res?.session_status || (isRunning ? "PAUSED" : "RUNNING");
+    }
+    updateHeaderTelemetry();
+    renderCouncilSwitcher();
+    actions.renderStudioSessions?.();
+    showToast(
+      state.currentSession?.status === "RUNNING" ? "Council resumed" : "Council paused",
+      "info",
+      2200
+    );
+  } catch (err) {
+    showToast(`Transport error: ${err.message}`, "error");
+  } finally {
+    updateHeaderTelemetry();
+  }
+}
+
+async function handleStepClick() {
+  const sid = state.currentSessionId;
+  if (!sid) return;
+  const btn = document.getElementById("btn-step");
+  if (btn) btn.disabled = true;
+
+  try {
+    const res = await api.stepSession(sid);
+    if (state.currentSession && res?.session_status) {
+      state.currentSession.status = res.session_status;
+    }
+    await Promise.all([
+      actions.loadEvents?.(),
+      actions.loadSessionStats?.(),
+      actions.loadSeats?.(),
+    ]);
+    showToast("Stepped 1 wave", "success", 2000);
+  } catch (err) {
+    showToast(`Step failed: ${err.message}`, "error");
+  } finally {
+    updateHeaderTelemetry();
+  }
+}
+
+// ============================================================================
+// Coordinator Control Plane Drawer
+// ============================================================================
+
+export function setCoordinatorActivity(isWorking, activeLabel = "Architecting Council...") {
+  state.coordinatorBusy = Boolean(isWorking);
+
+  const toggleBtn = document.getElementById("btn-coordinator-toggle");
+  const dot = document.getElementById("coord-status-dot");
+  const dormancy = document.getElementById("god-coord-dormancy");
+  const drawerDot = document.getElementById("coord-drawer-dot");
+  const drawerSub = document.getElementById("coord-drawer-sub");
+  const drawerBadge = document.getElementById("coord-drawer-dormancy-badge");
+
+  toggleBtn?.classList.toggle("is-working", state.coordinatorBusy);
+  if (dot) dot.className = `status-dot ${state.coordinatorBusy ? "review" : "completed"}`;
+  if (dormancy) {
+    dormancy.textContent = state.coordinatorBusy ? "Working" : "Idle";
+    dormancy.classList.toggle("is-working", state.coordinatorBusy);
+  }
+  if (drawerDot) {
+    drawerDot.className = `status-dot ${state.coordinatorBusy ? "review" : "completed"}`;
+  }
+  if (drawerSub) {
+    drawerSub.textContent = state.coordinatorBusy
+      ? activeLabel
+      : `Idle · Dormant · 0 tokens · ${state.coordinatorInfo?.model_id || "glm-5.3"}`;
+  }
+  if (drawerBadge) {
+    drawerBadge.textContent = state.coordinatorBusy ? activeLabel : "Idle · 0 tokens";
+    drawerBadge.className = `badge ${state.coordinatorBusy ? "badge-amber" : "badge-purple"}`;
+  }
+}
+
+export function updateCoordinatorIdentityUI() {
+  const titleEl = document.getElementById("coord-drawer-title");
+  const subEl = document.getElementById("coord-drawer-sub");
+  const info = state.coordinatorInfo || { provider: "ollama", model_id: "glm-5.3" };
+  if (titleEl) {
+    titleEl.textContent = "Coordinator";
+  }
+  if (subEl && !state.coordinatorBusy) {
+    subEl.textContent = `Idle · Dormant · 0 tokens · ${info.model_id || "glm-5.3"} (${info.provider || "ollama"})`;
+  }
+}
+
+export function openCoordinatorDrawer() {
+  closeAllPopovers();
+  closeMindDrawer();
+  document.getElementById("coordinator-drawer-overlay")?.classList.add("open");
+  document.getElementById("coordinator-drawer")?.classList.add("open");
+  updateUnreadCoordBadge(false);
+  setTimeout(() => {
+    document.getElementById("coordinator-input")?.focus();
+  }, 160);
+}
+
+export function closeCoordinatorDrawer() {
+  document.getElementById("coordinator-drawer-overlay")?.classList.remove("open");
+  document.getElementById("coordinator-drawer")?.classList.remove("open");
+}
+
+export async function loadCoordinatorHistory() {
+  const stream = document.getElementById("coordinator-chat-stream");
+  if (!stream) return;
+
+  isLoadingHistory = true;
+  try {
+    const history = await api.getCoordinatorHistory();
+    // Preserve welcome card while clearing prior dynamic entries
+    const welcomeCard = stream.querySelector(".coord-welcome-card");
+    stream.innerHTML = "";
+    if (welcomeCard) {
+      stream.appendChild(welcomeCard);
+    }
+
+    for (const item of history || []) {
+      const content = item?.content || "";
+      if (
+        (item.role === "assistant" || item.role === "coordinator") &&
+        typeof content === "string" &&
+        content.startsWith("[EXECUTIVE_HANDOFF_CARD]")
+      ) {
+        const cleanMd = content.replace(/^\[EXECUTIVE_HANDOFF_CARD\]\s*\n?/, "");
+        renderCoordMessage("coordinator", cleanMd, [], item.created_at, {
+          skipDedup: true,
+          skipScroll: true,
+        });
+      } else {
+        renderCoordMessage(item.role, content, item.tool_calls || [], item.created_at, {
+          skipDedup: true,
+          skipScroll: true,
+        });
+      }
+
+      if (Array.isArray(item.tool_calls)) {
+        for (const tc of item.tool_calls) {
+          if (tc?.name === "create_council" && tc?.result?.session_id) {
+            renderLaunchCard(tc.result, tc.result.session_id, {
+              skipDedup: true,
+              skipScroll: true,
+            });
+          }
+        }
+      }
+    }
+
+    scrollCoordStreamToBottom();
+  } catch (err) {
+    console.warn("Could not load coordinator history:", err);
+  } finally {
+    isLoadingHistory = false;
+  }
+}
+
+async function submitCoordinatorInput() {
+  const input = document.getElementById("coordinator-input");
+  const sendBtn = document.getElementById("btn-send-coordinator");
+  if (!input) return;
+
+  const text = input.value.trim();
+  if (!text) return;
+
+  input.value = "";
+  if (sendBtn) sendBtn.disabled = true;
+  setCoordinatorActivity(true, "Architecting Council...");
+
+  renderCoordMessage("user", text, [], new Date().toISOString());
+
+  try {
+    const res = await api.sendCoordinatorMessage({
+      message: text,
+      active_session_id: state.currentSessionId || null,
+    });
+
+    if (res?.response) {
+      renderCoordMessage("coordinator", res.response, res.tool_calls || [], new Date().toISOString());
+    }
+
+    if (Array.isArray(res?.launch_cards)) {
+      for (const card of res.launch_cards) {
+        renderLaunchCard(card, card?.session_id || res.created_session_id || null);
+      }
+    }
+
+    await actions.loadSessions?.();
+  } catch (err) {
+    renderCoordMessage(
+      "coordinator",
+      `**Error:** ${err.message || "Coordinator request failed."}`,
+      [],
+      new Date().toISOString(),
+      { skipDedup: true }
+    );
+    showToast(`Coordinator error: ${err.message}`, "error");
+  } finally {
+    setCoordinatorActivity(false);
+    if (sendBtn) sendBtn.disabled = false;
+    input.focus();
+  }
+}
+
+export function renderCoordMessage(role, content, toolCalls = [], timestamp = null, options = {}) {
+  const stream = document.getElementById("coordinator-chat-stream");
+  if (!stream) return;
+
+  const normalizedRole = role === "user" ? "user" : "coordinator";
+  const key = String(content || "").trim();
+
+  if (
+    !options.skipDedup &&
+    normalizedRole === "coordinator" &&
+    key &&
+    key === state.lastCoordResponseKey &&
+    Date.now() - Number(state.lastCoordResponseAt || 0) < 4000
+  ) {
+    return;
+  }
+
+  if (normalizedRole === "coordinator" && key && !options.skipDedup) {
+    state.lastCoordResponseKey = key;
+    state.lastCoordResponseAt = Date.now();
+  }
+
+  const card = document.createElement("div");
+  card.className = `coord-msg coord-msg-${normalizedRole}`;
+
+  const timeStr = timestamp ? formatTime(timestamp) : formatTime(new Date().toISOString());
+  const roleLabel = normalizedRole === "user" ? "Observer" : "Coordinator";
+
+  let toolsHtml = "";
+  if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+    const itemsHtml = toolCalls
+      .map((tc) => {
+        const name = tc?.name || "tool";
+        const ok = tc?.result?.status !== "error";
+        return `<div class="coord-tool-pill">
+          <span>${escapeHtml(name)}</span>
+          <span class="badge ${ok ? "badge-green" : "badge-red"}">${ok ? "ok" : "err"}</span>
+        </div>`;
+      })
+      .join("");
+    toolsHtml = `
+      <details class="coord-tools-disclosure">
+        <summary>▸ ${toolCalls.length} control-plane tool call${toolCalls.length > 1 ? "s" : ""}</summary>
+        <div class="coord-tools-list">${itemsHtml}</div>
+      </details>
+    `;
+  }
+
+  card.innerHTML = `
+    <div class="coord-msg-header">
+      <span class="coord-msg-role">${roleLabel}</span>
+      <span class="mono-num">${escapeHtml(timeStr)}</span>
+    </div>
+    ${renderMarkdown(content || "")}
+    ${toolsHtml}
+  `;
+
+  stream.appendChild(card);
+
+  if (normalizedRole === "coordinator" && !options.skipDedup) {
+    updateUnreadCoordBadge(true);
+  }
+  if (!options.skipScroll) {
+    scrollCoordStreamToBottom();
+  }
+}
+
+export function renderLaunchCard(cardData, createdSessionId = null, options = {}) {
+  const stream = document.getElementById("coordinator-chat-stream");
+  if (!stream || !cardData) return;
+
+  const sid = createdSessionId || cardData.session_id || cardData.id || "";
+  const cKey = JSON.stringify(cardData);
+
+  if (
+    !options.skipDedup &&
+    cKey &&
+    cKey === state.lastLaunchCardKey &&
+    Date.now() - Number(state.lastLaunchCardAt || 0) < 4000
+  ) {
+    return;
+  }
+  if (sid && stream.querySelector(`.coord-launch-card[data-session-id="${CSS.escape(sid)}"]`)) {
+    return;
+  }
+
+  if (!options.skipDedup) {
+    state.lastLaunchCardKey = cKey;
+    state.lastLaunchCardAt = Date.now();
+  }
+
+  const title = cardData.name || cardData.title || sid || "New Council";
+  const objective = cardData.objective || "";
+  const budget = cardData.budget_usd ?? cardData.budget_limit_usd ?? 10;
+  const seats = Array.isArray(cardData.seats) ? cardData.seats : [];
+
+  const card = document.createElement("div");
+  card.className = "coord-launch-card";
+  if (sid) card.dataset.sessionId = sid;
+
+  const seatsHtml = seats
+    .map((s) => {
+      const sId = s.id || s.seat_id || s.display_name || "seat";
+      const color = getSeatColor(sId);
+      const name = s.display_name || sId;
+      const model = s.model_id || "";
+      const prov = s.provider || "";
+      const brief = s.role_brief || "";
+      return `
+        <div class="launch-seat-row">
+          <div class="launch-seat-head">
+            <span class="launch-seat-name">
+              <span class="status-dot" style="background:${color};"></span>
+              <span>${escapeHtml(name)}</span>
+            </span>
+            <span class="badge badge-dim mono-num">${escapeHtml(prov ? `${prov}/${model}` : model)}</span>
+          </div>
+          ${brief ? `<div class="launch-seat-brief">${escapeHtml(brief)}</div>` : ""}
+        </div>
+      `;
+    })
+    .join("");
+
+  card.innerHTML = `
+    <div class="launch-card-top">
+      <span class="badge badge-blue">⬡ Council Launched</span>
+      <span class="badge badge-dim mono-num">${escapeHtml(sid || "pending")} · ${formatCurrency(budget, 2)} cap</span>
+    </div>
+    <div class="launch-card-title">${escapeHtml(title)}</div>
+    ${objective ? `<div class="launch-card-objective">${escapeHtml(objective)}</div>` : ""}
+    ${seatsHtml ? `<div class="launch-seats-list">${seatsHtml}</div>` : ""}
+    <div class="launch-card-footer">
+      <span class="dim" style="font-size:11px;">Coordinator entered 0-token dormancy</span>
+      <button type="button" class="btn btn-primary btn-sm launch-enter-btn" ${sid ? "" : "disabled"}>Enter Council →</button>
+    </div>
+  `;
+
+  card.querySelector(".launch-enter-btn")?.addEventListener("click", () => {
+    if (!sid) return;
+    closeCoordinatorDrawer();
+    actions.selectSession?.(sid);
+  });
+
+  stream.appendChild(card);
+  if (!options.skipDedup) {
+    updateUnreadCoordBadge(true);
+  }
+  if (!options.skipScroll) {
+    scrollCoordStreamToBottom();
+  }
+}
+
+export function renderMutationBadge(badgeData) {
+  const stream = document.getElementById("coordinator-chat-stream");
+  if (!stream || !badgeData) return;
+
+  const rawType = String(badgeData.type_name || badgeData.type || "control").toLowerCase();
+  const toneClass =
+    rawType === "add" ? "is-add" : rawType === "remove" ? "is-remove" : "is-control";
+  const icon = rawType === "add" ? "+" : rawType === "remove" ? "−" : "◈";
+  const timeStr = badgeData.timestamp ? formatTime(badgeData.timestamp) : formatTime(new Date().toISOString());
+
+  const el = document.createElement("div");
+  el.className = `coord-mutation-badge ${toneClass}`;
+  el.innerHTML = `
+    <span><strong>${icon}</strong> ${escapeHtml(badgeData.text || "Council updated")}</span>
+    <span class="mono-num" style="opacity:0.75;font-size:10.5px;">${escapeHtml(timeStr)}</span>
+  `;
+
+  stream.appendChild(el);
+  scrollCoordStreamToBottom();
+}
+
+export function renderAssistancePetition(petition) {
+  const container = document.getElementById("coordinator-petitions-container");
+  if (!container || !petition) return;
+
+  const sid = petition.session_id || state.currentSessionId || "";
+  const seatId = petition.seat_id || "seat";
+  const summary = petition.summary || "Seat requested Observer or Coordinator assistance.";
+  const artifacts = Array.isArray(petition.artifact_paths) ? petition.artifact_paths : [];
+
+  const card = document.createElement("div");
+  card.className = "petition-card";
+
+  const artifactsHtml = artifacts.length
+    ? `<div class="handoff-deliverables">${artifacts
+        .map((p) => {
+          const clean = String(p).replace(/^\/?shared\//, "");
+          return `<button type="button" class="handoff-file-btn" data-path="${escapeHtml(clean)}">/shared/${escapeHtml(clean)}</button>`;
+        })
+        .join("")}</div>`
+    : "";
+
+  card.innerHTML = `
+    <div class="petition-head">
+      <span class="badge badge-amber">Petition · ${escapeHtml(seatId)}</span>
+      <span class="mono-num dim">${escapeHtml(sid)}</span>
+    </div>
+    <div class="petition-summary">${escapeHtml(summary)}</div>
+    ${artifactsHtml}
+    <div class="petition-actions">
+      ${sid && sid !== state.currentSessionId ? '<button type="button" class="btn btn-xs btn-outline petition-open-btn">Inspect Council</button>' : ""}
+      <button type="button" class="btn btn-xs btn-ghost petition-dismiss-btn">Dismiss</button>
+    </div>
+  `;
+
+  card.querySelectorAll(".handoff-file-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const path = btn.dataset.path;
+      if (path) {
+        closeCoordinatorDrawer();
+        actions.switchView?.("deck");
+        actions.openSharedFileInDeck?.(path);
+      }
+    });
+  });
+
+  card.querySelector(".petition-open-btn")?.addEventListener("click", () => {
+    if (sid) {
+      closeCoordinatorDrawer();
+      actions.selectSession?.(sid);
+    }
+  });
+
+  card.querySelector(".petition-dismiss-btn")?.addEventListener("click", () => {
+    card.remove();
+  });
+
+  container.appendChild(card);
+  updateUnreadCoordBadge(true);
+}
+
+export function renderHandoffCard(handoff) {
+  const stream = document.getElementById("coordinator-chat-stream");
+  if (!stream || !handoff) return;
+
+  state.activeHandoff = handoff;
+  const sid = handoff.session_id || state.currentSessionId || "";
+  const status = handoff.status || "AWAITING_REVIEW";
+  const verification = handoff.verification_status || "Pending review";
+  const deliverables = Array.isArray(handoff.deliverables) ? handoff.deliverables : [];
+  const minorityNotes = Array.isArray(handoff.minority_notes)
+    ? handoff.minority_notes
+    : handoff.minority_notes
+      ? [String(handoff.minority_notes)]
+      : [];
+  const telemetry = handoff.telemetry || {};
+
+  const deliverablesHtml = deliverables.length
+    ? deliverables
+        .map((d) => {
+          const path = d.path || d.basename || String(d);
+          const clean = String(path).replace(/^\/?shared\//, "");
+          const size = d.size_bytes !== undefined ? `${Number(d.size_bytes).toLocaleString()} B` : "";
+          return `
+            <button type="button" class="handoff-file-btn" data-path="${escapeHtml(clean)}">
+              <span>/shared/${escapeHtml(clean)}</span>
+              <span class="dim">${escapeHtml(size)}</span>
+            </button>
+          `;
+        })
+        .join("")
+    : '<div class="dim" style="font-size:11.5px;">No files produced in /shared/.</div>';
+
+  const notesHtml = minorityNotes.length
+    ? `<div>
+        <div class="handoff-section-label">Minority &amp; Verification Notes</div>
+        <ul class="handoff-notes-list">${minorityNotes
+          .map((n) => `<li>${escapeHtml(n)}</li>`)
+          .join("")}</ul>
+      </div>`
+    : "";
+
+  const card = document.createElement("div");
+  card.className = "coord-handoff-card";
+  card.innerHTML = `
+    <div class="launch-card-top">
+      <span class="badge badge-amber">🏛 Executive Handoff</span>
+      <span class="badge badge-dim mono-num">${escapeHtml(sid)} · ${escapeHtml(status)}</span>
+    </div>
+    ${handoff.objective ? `<div class="launch-card-objective">${escapeHtml(handoff.objective)}</div>` : ""}
+    <div>
+      <div class="handoff-section-label">Verification</div>
+      <span class="badge badge-green" style="white-space:normal;height:auto;padding:4px 8px;">${escapeHtml(verification)}</span>
+    </div>
+    <div>
+      <div class="handoff-section-label">Deliverables (${deliverables.length})</div>
+      <div class="handoff-deliverables">${deliverablesHtml}</div>
+    </div>
+    ${notesHtml}
+    <div class="handoff-telemetry-grid">
+      <div class="handoff-stat-box">
+        <span class="handoff-stat-label">Waves</span>
+        <span class="handoff-stat-val mono-num">${escapeHtml(String(telemetry.waves ?? "—"))}</span>
+      </div>
+      <div class="handoff-stat-box">
+        <span class="handoff-stat-label">Duration</span>
+        <span class="handoff-stat-val mono-num">${escapeHtml(telemetry.duration_formatted || "—")}</span>
+      </div>
+      <div class="handoff-stat-box">
+        <span class="handoff-stat-label">Spend</span>
+        <span class="handoff-stat-val mono-num">${formatCurrency(telemetry.total_cost_usd ?? 0, 3)}</span>
+      </div>
+    </div>
+    <div class="handoff-actions">
+      <button type="button" class="btn btn-success btn-sm handoff-accept-btn">Accept &amp; Archive</button>
+      <button type="button" class="btn btn-warning btn-sm handoff-reopen-btn">Reopen…</button>
+      ${sid ? '<button type="button" class="btn btn-outline btn-sm handoff-inspect-btn">Inspect Workspace</button>' : ""}
+    </div>
+  `;
+
+  card.querySelectorAll(".handoff-file-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const path = btn.dataset.path;
+      if (!path) return;
+      closeCoordinatorDrawer();
+      if (sid && sid !== state.currentSessionId) {
+        await actions.selectSession?.(sid);
+      } else {
+        actions.switchView?.("deck");
+      }
+      actions.openSharedFileInDeck?.(path);
+    });
+  });
+
+  card.querySelector(".handoff-accept-btn")?.addEventListener("click", async () => {
+    if (sid && sid !== state.currentSessionId) {
+      await actions.selectSession?.(sid);
+    }
+    await actions.resolveHandoff?.("accept", "");
+  });
+
+  card.querySelector(".handoff-reopen-btn")?.addEventListener("click", async () => {
+    if (sid && sid !== state.currentSessionId) {
+      await actions.selectSession?.(sid);
+    }
+    openModal("reopen-council-modal");
+  });
+
+  card.querySelector(".handoff-inspect-btn")?.addEventListener("click", () => {
+    if (sid) {
+      closeCoordinatorDrawer();
+      actions.selectSession?.(sid);
+    }
+  });
+
+  stream.appendChild(card);
+  updateUnreadCoordBadge(true);
+  scrollCoordStreamToBottom();
+}
+
+// ============================================================================
+// Mind Slide-Over Drawer (#mind-drawer)
+// ============================================================================
+
+function syncMindDrawerTabs(tabName) {
+  document.querySelectorAll(".drawer-tab[data-dtab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.dtab === tabName);
+  });
+  ["thoughts", "files", "dm"].forEach((t) => {
+    document.getElementById(`dtab-${t}`)?.classList.toggle("active", t === tabName);
+  });
+}
+
+export async function openMindDrawer(seatId, initialTab = "thoughts") {
+  if (!seatId) return;
+  closeAllPopovers();
+  closeCoordinatorDrawer();
+
+  state.selectedSeatId = seatId;
+  state.activeDrawerTab = initialTab || "thoughts";
+  selectedPrivateFilePath = null;
+
+  const seat = (state.seats || []).find((s) => s.id === seatId);
+  const displayName = seat?.display_name || seatId;
+  const modelText = seat ? `${seat.id} · ${seat.provider || ""}/${seat.model_id || ""}` : seatId;
+
+  const avatarEl = document.getElementById("drawer-seat-avatar");
+  const nameEl = document.getElementById("drawer-seat-name");
+  const detailsEl = document.getElementById("drawer-seat-details");
+  if (avatarEl) {
+    avatarEl.textContent = getAvatarEmoji(`${displayName} ${seat?.role_brief || ""}`);
+    avatarEl.style.borderColor = getSeatColor(seatId);
+  }
+  if (nameEl) nameEl.textContent = displayName;
+  if (detailsEl) detailsEl.textContent = modelText;
+
+  syncMindDrawerTabs(state.activeDrawerTab);
+
+  document.getElementById("mind-drawer-overlay")?.classList.add("open");
+  document.getElementById("mind-drawer")?.classList.add("open");
+
+  await refreshMindDrawerContent();
+}
+
+export function closeMindDrawer() {
+  document.getElementById("mind-drawer-overlay")?.classList.remove("open");
+  document.getElementById("mind-drawer")?.classList.remove("open");
+}
+
+export async function refreshMindDrawerContent() {
+  const sid = state.currentSessionId;
+  const seatId = state.selectedSeatId;
+  if (!sid || !seatId) return;
+
+  const thoughtsEl = document.getElementById("drawer-thoughts-list");
+  const dmEl = document.getElementById("drawer-dm-history");
+  const filesListEl = document.getElementById("private-files-list");
+
+  try {
+    const [mind, filesData] = await Promise.all([
+      api.getSeatMind(sid, seatId),
+      api.getSeatFiles(sid, seatId),
+    ]);
+
+    // Update header metadata from live endpoint
+    const nameEl = document.getElementById("drawer-seat-name");
+    const detailsEl = document.getElementById("drawer-seat-details");
+    if (nameEl && mind?.display_name) nameEl.textContent = mind.display_name;
+    if (detailsEl && mind?.model_id) {
+      detailsEl.textContent = `${seatId} · ${mind.model_id} · ${mind.state || "PARKED"}`;
+    }
+
+    // 1. Thoughts
+    if (thoughtsEl) {
+      const thoughts = mind?.thoughts || [];
+      if (!thoughts.length) {
+        thoughtsEl.innerHTML = '<div class="empty-state">No thoughts logged for this seat yet.</div>';
+      } else {
+        thoughtsEl.innerHTML = thoughts
+          .map(
+            (t) => `
+            <div class="thought-card">
+              <div class="thought-meta">
+                <span class="mono-num">Wave #${escapeHtml(String(t.wave_id ?? 1))} · Seq #${escapeHtml(String(t.seq_id ?? 0))}</span>
+                <span class="mono-num">${escapeHtml(formatTime(t.created_at))}</span>
+              </div>
+              ${renderMarkdown(t.content || "")}
+            </div>
+          `
+          )
+          .join("");
+      }
+    }
+
+    // 2. Direct DMs
+    if (dmEl) {
+      const dms = mind?.dms || [];
+      if (!dms.length) {
+        dmEl.innerHTML = '<div class="empty-state">No private DMs sent to this seat yet.</div>';
+      } else {
+        dmEl.innerHTML = dms
+          .map(
+            (d) => `
+            <div class="dm-msg-card">
+              <div class="thought-meta">
+                <span class="coord-msg-role">Observer DM</span>
+                <span class="mono-num">${escapeHtml(formatTime(d.created_at))}</span>
+              </div>
+              ${renderMarkdown(d.content || "")}
+            </div>
+          `
+          )
+          .join("");
+      }
+    }
+
+    // 3. Private Files
+    if (filesListEl) {
+      const files = filesData?.files || [];
+      filesListEl.innerHTML = "";
+      if (!files.length) {
+        filesListEl.innerHTML = '<li class="file-item dim" style="padding:8px;">No private files yet.</li>';
+      } else {
+        for (const f of files) {
+          const li = document.createElement("li");
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = `private-file-item${selectedPrivateFilePath === f.path ? " active" : ""}`;
+          btn.innerHTML = `
+            <span>${escapeHtml(f.path)}</span>
+            <span class="dim">${Number(f.size_bytes || 0).toLocaleString()} B</span>
+          `;
+          btn.addEventListener("click", () => loadPrivateFilePreview(sid, seatId, f.path, btn));
+          li.appendChild(btn);
+          filesListEl.appendChild(li);
+        }
+      }
+    }
+  } catch (err) {
+    showToast(`Failed to load seat mind: ${err.message}`, "error");
+  }
+}
+
+async function loadPrivateFilePreview(sid, seatId, filePath, clickedBtn) {
+  selectedPrivateFilePath = filePath;
+  document.querySelectorAll("#private-files-list .private-file-item").forEach((el) => {
+    el.classList.toggle("active", el === clickedBtn);
+  });
+
+  const pathEl = document.getElementById("private-preview-path");
+  const contentEl = document.getElementById("private-preview-content");
+  if (pathEl) pathEl.textContent = `/private/${seatId}/${filePath}`;
+  if (contentEl) contentEl.innerHTML = "<code>Loading…</code>";
+
+  try {
+    const text = await api.getSeatFileContent(sid, seatId, filePath);
+    if (contentEl) {
+      contentEl.innerHTML = `<code>${escapeHtml(text)}</code>`;
+    }
+  } catch (err) {
+    if (contentEl) {
+      contentEl.innerHTML = `<code>Error loading file: ${escapeHtml(err.message)}</code>`;
+    }
+  }
+}
+
+async function submitSeatDm() {
+  const sid = state.currentSessionId;
+  const seatId = state.selectedSeatId;
+  const input = document.getElementById("dm-input-text");
+  const sendBtn = document.getElementById("btn-send-dm");
+  if (!sid || !seatId || !input) return;
+
+  const content = input.value.trim();
+  if (!content) {
+    showToast("Enter a private message first.", "warning");
+    return;
+  }
+
+  if (sendBtn) sendBtn.disabled = true;
+  try {
+    await api.sendSeatDm(sid, { seat_id: seatId, content });
+    input.value = "";
+    await refreshMindDrawerContent();
+    showToast(`Private DM sent to ${seatId}`, "success", 2400);
+  } catch (err) {
+    showToast(`Failed to send DM: ${err.message}`, "error");
+  } finally {
+    if (sendBtn) sendBtn.disabled = false;
+  }
+}
+
+// ============================================================================
+// Modals, Arenas & Provider Readiness
+// ============================================================================
+
+export function updateProviderReadinessBanner() {
+  const banner = document.getElementById("provider-readiness-banner");
+  if (!banner) return;
+
+  const providers = state.configuredProviders || {};
+  const entries = Object.entries(providers);
+  const active = entries.filter(([, ok]) => Boolean(ok)).map(([name]) => name);
+
+  if (!entries.length) {
+    banner.innerHTML = '<span class="dim">Checking provider readiness…</span>';
+    return;
+  }
+
+  if (!active.length) {
+    banner.innerHTML = `
+      <span class="badge badge-amber">No live API keys detected</span>
+      <span class="dim">Configure OLLAMA_API_KEY or provider keys in .env to run live models.</span>
+    `;
+    return;
+  }
+
+  const pills = active
+    .map((name) => {
+      const label = name === "ollama" ? "Ollama Cloud Ready" : `${name.toUpperCase()} Ready`;
+      return `<span class="badge badge-green">● ${escapeHtml(label)}</span>`;
+    })
+    .join("");
+
+  const adaptNote = providers.ollama
+    ? '<span class="dim" style="margin-left:auto;">Unconfigured arena seats auto-adapt to diverse Ollama Cloud models.</span>'
+    : "";
+
+  banner.innerHTML = `${pills}${adaptNote}`;
+}
+
+export function renderArenasModal() {
+  const grid = document.getElementById("arenas-cards-grid");
+  if (!grid) return;
+
+  const arenas = state.arenas || [];
+  if (!arenas.length) {
+    grid.innerHTML = '<div class="empty-state">No starter arenas available.</div>';
+    return;
+  }
+
+  grid.innerHTML = "";
+  for (const arena of arenas) {
+    const seats = Array.isArray(arena.seats) ? arena.seats : [];
+
+    const card = document.createElement("div");
+    card.className = "arena-card";
+
+    const seatRowsHtml = seats
+      .map((s) => {
+        const sId = s.id || s.display_name || "seat";
+        const color = getSeatColor(sId);
+        const name = s.display_name || sId;
+        const model = s.model_id || s.provider || "";
+        return `
+          <div class="arena-seat-row">
+            <span class="arena-seat-name">
+              <span class="status-dot" style="background:${color};"></span>
+              <span>${escapeHtml(name)}</span>
+            </span>
+            ${model ? `<span class="badge badge-dim mono-num">${escapeHtml(model)}</span>` : ""}
+          </div>
+        `;
+      })
+      .join("");
+
+    card.innerHTML = `
+      <div>
+        <div class="arena-card-head">
+          <div class="arena-card-title">${escapeHtml(arena.title || arena.name || arena.id)}</div>
+          <span class="badge badge-purple">${seats.length || arena.seat_count || 0} seats</span>
+        </div>
+        <div class="arena-card-desc">${escapeHtml(arena.description || arena.objective || "")}</div>
+      </div>
+      ${seatRowsHtml ? `<div class="arena-seats-list">${seatRowsHtml}</div>` : ""}
+      <div class="arena-card-footer">
+        <span class="mono-num dim">${formatCurrency(arena.budget_limit_usd ?? 10, 2)} cap</span>
+        <button type="button" class="btn btn-primary btn-sm arena-launch-btn">Launch Arena</button>
+      </div>
+    `;
+
+    const launchBtn = card.querySelector(".arena-launch-btn");
+    launchBtn?.addEventListener("click", async () => {
+      launchBtn.disabled = true;
+      launchBtn.textContent = "Launching…";
+      try {
+        const res = await api.launchArena(arena.id);
+        closeAllModals();
+        await actions.loadSessions?.();
+        if (res?.session_id) {
+          await actions.selectSession?.(res.session_id);
+        }
+        showToast(`Launched ${arena.title || arena.name}`, "success");
+      } catch (err) {
+        showToast(`Failed to launch arena: ${err.message}`, "error");
+        launchBtn.disabled = false;
+        launchBtn.textContent = "Launch Arena";
+      }
+    });
+
+    grid.appendChild(card);
+  }
+}
+
+export function syncHotAddModelOptions(provider, resetInput = false) {
+  const providerSelect = document.getElementById("hot-add-provider");
+  const modelInput = document.getElementById("hot-add-model");
+  const dataList = document.getElementById("hot-add-models-list");
+
+  const activeProviders = Object.entries(state.configuredProviders || {})
+    .filter(([, ok]) => Boolean(ok))
+    .map(([name]) => name);
+
+  const chosenProvider =
+    provider ||
+    (state.configuredProviders?.ollama ? "ollama" : activeProviders[0] || providerSelect?.value || "ollama");
+
+  if (providerSelect && resetInput) {
+    providerSelect.value = chosenProvider;
+  }
+
+  const catalogMatches = (state.modelsCatalog || [])
+    .filter((m) => String(m.provider || "").toLowerCase() === chosenProvider.toLowerCase())
+    .map((m) => m.model_id)
+    .filter(Boolean);
+
+  const models = catalogMatches.length
+    ? [...new Set(catalogMatches)]
+    : FALLBACK_MODELS_BY_PROVIDER[chosenProvider] || FALLBACK_MODELS_BY_PROVIDER.ollama;
+
+  if (dataList) {
+    dataList.innerHTML = models
+      .map((mid) => `<option value="${escapeHtml(mid)}"></option>`)
+      .join("");
+  }
+
+  if (modelInput && (resetInput || !modelInput.value.trim() || !models.includes(modelInput.value.trim()))) {
+    modelInput.value = models[0] || "";
+  }
+}
+
+export function openModal(modalId) {
+  closeAllPopovers();
+  const modal = document.getElementById(modalId);
+  if (!modal) return;
+
+  if (modalId === "arenas-modal") {
+    updateProviderReadinessBanner();
+    renderArenasModal();
+  } else if (modalId === "fork-modal") {
+    const seqInput = document.getElementById("fork-target-seq");
+    const titleInput = document.getElementById("fork-session-title");
+    if (seqInput) seqInput.value = String(getLatestEventSeq());
+    if (titleInput) {
+      const baseTitle = state.currentSession?.title || "Council";
+      titleInput.value = `${baseTitle} (Fork)`;
+    }
+  } else if (modalId === "hot-add-seat-modal") {
+    const preferredProvider = state.configuredProviders?.ollama
+      ? "ollama"
+      : document.getElementById("hot-add-provider")?.value || "ollama";
+    syncHotAddModelOptions(preferredProvider, true);
+  } else if (modalId === "reopen-council-modal") {
+    const noteInput = document.getElementById("reopen-note-input");
+    if (noteInput) {
+      noteInput.value = "";
+      setTimeout(() => noteInput.focus(), 80);
+    }
+  }
+
+  modal.classList.add("open");
+}
+
+export function closeAllModals() {
+  for (const id of MANAGED_MODALS) {
+    document.getElementById(id)?.classList.remove("open");
+  }
+}
+
+async function handleCreateSession() {
+  const titleEl = document.getElementById("new-session-title");
+  const objEl = document.getElementById("new-session-objective");
+  const budgetEl = document.getElementById("new-session-budget");
+  const btn = document.getElementById("btn-confirm-create-session");
+
+  const title = titleEl?.value.trim() || "Autonomous Synthesis Council";
+  const objective = objEl?.value.trim() || "Collaborate autonomously to produce verified solutions.";
+  const budget_limit_usd = Math.max(1, Number(budgetEl?.value || 10));
+
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api.createSession({ title, objective, budget_limit_usd });
+    closeAllModals();
+    await actions.loadSessions?.();
+    if (res?.session_id) {
+      await actions.selectSession?.(res.session_id);
+    }
+    showToast(`Created council "${title}"`, "success");
+  } catch (err) {
+    showToast(`Failed to create council: ${err.message}`, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleForkSession() {
+  const sid = state.currentSessionId;
+  if (!sid) return;
+  const seqEl = document.getElementById("fork-target-seq");
+  const titleEl = document.getElementById("fork-session-title");
+  const btn = document.getElementById("btn-confirm-fork");
+
+  const target_seq_id = Math.max(1, parseInt(seqEl?.value || "1", 10) || 1);
+  const title = titleEl?.value.trim() || `${state.currentSession?.title || "Council"} (Fork)`;
+
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api.forkSession(sid, { target_seq_id, title });
+    closeAllModals();
+    await actions.loadSessions?.();
+    if (res?.forked_session_id) {
+      await actions.selectSession?.(res.forked_session_id);
+    }
+    showToast(`Forked timeline at seq #${target_seq_id}`, "success");
+  } catch (err) {
+    showToast(`Fork failed: ${err.message}`, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleHotAddSeat() {
+  const sid = state.currentSessionId;
+  if (!sid) return;
+
+  const display_name = document.getElementById("hot-add-name")?.value.trim() || "Specialist";
+  const provider = document.getElementById("hot-add-provider")?.value || "ollama";
+  const model_id = document.getElementById("hot-add-model")?.value.trim() || "glm-5.3";
+  const role_brief = document.getElementById("hot-add-brief")?.value.trim() || "";
+  const btn = document.getElementById("btn-confirm-hot-add-seat");
+
+  if (!role_brief) {
+    showToast("Please provide a role brief for the new seat.", "warning");
+    return;
+  }
+
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api.hotAddSeat(sid, {
+      display_name,
+      provider,
+      model_id,
+      role_brief,
+    });
+    closeAllModals();
+    await actions.loadSeats?.();
+    renderMutationBadge({
+      type: "add",
+      text: `Hot-added seat '${display_name}' (${res?.seat?.seat_id || model_id})`,
+    });
+    showToast(`Added seat ${display_name}`, "success");
+  } catch (err) {
+    showToast(`Failed to add seat: ${err.message}`, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleReopenCouncil() {
+  const btn = document.getElementById("btn-confirm-reopen");
+  const note = document.getElementById("reopen-note-input")?.value.trim() || "";
+  if (btn) btn.disabled = true;
+  try {
+    await actions.resolveHandoff?.("reopen", note);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}

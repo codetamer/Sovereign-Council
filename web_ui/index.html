@@ -3,123 +3,155 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Sovereign Council // Observer God-View</title>
-  <link rel="stylesheet" href="/ui/style.css?v=20261126b" />
+  <title>Sovereign Council</title>
+  <link rel="stylesheet" href="/ui/css/tokens.css?v=3" />
+  <link rel="stylesheet" href="/ui/style.css?v=3" />
+  <link rel="stylesheet" href="/ui/css/chrome.css?v=3" />
+  <link rel="stylesheet" href="/ui/css/studio.css?v=3" />
+  <link rel="stylesheet" href="/ui/css/deck.css?v=3" />
+  <link rel="stylesheet" href="/ui/css/views.css?v=3" />
 </head>
 <body>
   <!-- ========================================================================= -->
-  <!-- Top God-Mode Transport Bar                                                -->
+  <!-- Single 52px macOS Toolbar                                                 -->
   <!-- ========================================================================= -->
   <header id="god-bar">
-    <div class="god-brand">
-      <button id="btn-brand-studio" class="logo-badge logo-btn" type="button" title="Return to Starting Coordinator Studio">
-        <span class="logo-glyph">⬡</span>
-        <div class="logo-text">
-          <span class="brand-title">SOVEREIGN COUNCIL</span>
-          <span class="brand-sub">OBSERVER GOD-VIEW // KERNEL v1.0</span>
-        </div>
+    <div class="toolbar-left">
+      <button id="btn-brand-studio" class="brand-home-btn" type="button" title="Return to Starting Coordinator Studio">
+        <span class="brand-glyph" aria-hidden="true">⬡</span>
+        <span class="brand-name">Sovereign Council</span>
       </button>
 
-      <div class="session-picker-wrap">
-        <div class="council-switcher-dropdown">
-          <button id="btn-council-switcher" class="btn btn-sm btn-outline switcher-btn" type="button" title="Switch Council">
-            <span class="switcher-dot status-dot paused"></span>
-            <span id="current-council-label" class="switcher-text">Select Council</span>
-            <span class="switcher-arrow">▾</span>
-          </button>
-          <div id="council-switcher-menu" class="switcher-menu" style="display: none;">
-            <div class="switcher-section-title">ACTIVE COUNCILS</div>
+      <div class="council-switcher-dropdown">
+        <button id="btn-council-switcher" class="btn btn-sm btn-outline switcher-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Switch Council">
+          <span class="switcher-dot status-dot paused"></span>
+          <span id="current-council-label" class="switcher-text">Select Council</span>
+          <span class="switcher-arrow" aria-hidden="true">▾</span>
+        </button>
+
+        <div id="council-switcher-menu" class="glass-popover switcher-menu" hidden>
+          <div class="switcher-scroll">
+            <div class="switcher-section-title">Active</div>
             <div id="switcher-active-list" class="switcher-items"></div>
-            <div class="switcher-section-title">AWAITING REVIEW</div>
+            <div class="switcher-section-title">Awaiting Review</div>
             <div id="switcher-review-list" class="switcher-items"></div>
-            <div class="switcher-section-title">PAUSED COUNCILS</div>
+            <div class="switcher-section-title">Paused</div>
             <div id="switcher-paused-list" class="switcher-items"></div>
-            <div class="switcher-section-title">ARCHIVED / COMPLETED</div>
+            <div class="switcher-section-title">Archived</div>
             <div id="switcher-archived-list" class="switcher-items"></div>
           </div>
+          <div class="switcher-footer">
+            <button id="btn-new-session" class="btn btn-xs btn-ghost" type="button">+ New Blank Council</button>
+            <button id="btn-arenas-modal" class="btn btn-xs btn-outline" type="button">Starter Arenas…</button>
+          </div>
         </div>
-        <select id="session-select" aria-label="Select Session" style="display: none;">
-          <option value="">Loading sessions...</option>
-        </select>
-        <button id="btn-new-session" class="btn btn-sm btn-outline" type="button" title="Open Council Architect Studio (+ New Council)">+ New / Architect</button>
-        <button id="btn-arenas-modal" class="btn btn-sm btn-primary" type="button" title="Browse and launch starter arenas">⚡ Arenas</button>
       </div>
     </div>
 
-    <!-- Transport Controls -->
-    <div class="transport-controls">
-      <div class="transport-btn-group">
-        <button id="btn-resume" class="btn btn-icon btn-success" type="button" title="Play / Resume Council Autonomous Loop">▶</button>
-        <button id="btn-pause" class="btn btn-icon btn-secondary" type="button" title="Pause Council Execution">⏸</button>
-        <button id="btn-step" class="btn btn-sm btn-outline" type="button" title="Step 1 Wave / Micro-batch">⏭ Step</button>
-        <button id="btn-fork-modal" class="btn btn-sm btn-warning" type="button" title="Time-Travel Fork at Selected Event">🔱 Fork</button>
-      </div>
-      <div class="status-pill" id="session-status-pill">
-        <span class="status-dot paused"></span>
-        <span id="session-status-text">ARCHITECT</span>
-      </div>
+    <div class="toolbar-center">
+      <nav class="nav-view-group segmented-nav" aria-label="Workspace Views">
+        <button class="nav-tab active" data-view="studio" type="button">Architect</button>
+        <button class="nav-tab" data-view="deck" type="button">Workspace</button>
+        <button class="nav-tab" data-view="graph" type="button">Graph</button>
+        <button class="nav-tab" data-view="git" type="button">Ledger</button>
+        <button class="nav-tab" data-view="firewall" type="button">
+          <span>Firewall</span>
+          <span id="fw-nav-badge" class="nav-pill-count" hidden>0</span>
+        </button>
+      </nav>
     </div>
 
-    <!-- Live Telemetry & God Indicators -->
-    <div class="god-telemetry">
-      <div class="telemetry-item telemetry-pill" title="Live bwrap Linux namespace execution status">
-        <span class="indicator-dot" id="bwrap-indicator"></span>
-        <span class="telemetry-label">SANDBOX</span>
-      </div>
-
-      <div class="telemetry-item spend-meter-wrap" title="Live USD spend vs hard budget cap">
-        <div class="spend-header">
-          <span class="spend-title">SPEND</span>
-          <span class="spend-values">
-            <span id="live-spend-val">$0.000</span>
-            <span class="spend-limit">/ <span id="budget-limit-val">$10.00</span></span>
-          </span>
+    <div class="toolbar-right">
+      <div id="toolbar-council-group" class="toolbar-council-group" hidden>
+        <div class="transport-btn-group">
+          <button id="btn-play-pause" class="btn btn-sm btn-outline transport-play-btn" type="button" title="Resume Autonomous Loop" data-running="false">
+            <span class="play-pause-icon" aria-hidden="true">▶</span>
+            <span class="play-pause-label">Play</span>
+          </button>
+          <button id="btn-step" class="btn btn-sm btn-ghost" type="button" title="Step 1 Wave">Step</button>
         </div>
-        <div class="spend-bar-bg">
-          <div id="spend-bar-fill" class="spend-bar-fill" style="width: 0%;"></div>
+
+        <div class="more-menu-wrap">
+          <button id="btn-more-menu" class="btn btn-icon btn-ghost" type="button" aria-haspopup="true" aria-expanded="false" title="More Council Actions">⋯</button>
+          <div id="council-more-menu" class="glass-popover action-popover" hidden>
+            <button id="btn-fork-modal" class="popover-menu-item" type="button">Fork Timeline…</button>
+            <button id="btn-more-hot-add" class="popover-menu-item" type="button">Hot-Add Seat…</button>
+            <button id="btn-more-stage-popout" class="popover-menu-item" type="button">Open Live Stage ↗</button>
+          </div>
+        </div>
+
+        <div class="telemetry-popover-wrap">
+          <button id="btn-telemetry-popover" class="telemetry-pill-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Session Telemetry &amp; Budget">
+            <span class="indicator-dot" id="bwrap-indicator"></span>
+            <span class="mono-num">
+              <span id="live-spend-val">$0.00</span>
+              <span class="dim">/</span>
+              <span id="budget-limit-val">$10</span>
+            </span>
+          </button>
+
+          <div id="telemetry-popover" class="glass-popover telemetry-popover" hidden>
+            <div class="telemetry-pop-row">
+              <span class="telemetry-pop-label">Council Status</span>
+              <span class="status-pill" id="session-status-pill">
+                <span class="status-dot paused"></span>
+                <span id="session-status-text">ARCHITECT</span>
+              </span>
+            </div>
+            <div class="telemetry-pop-row">
+              <span class="telemetry-pop-label">Sandbox (bwrap)</span>
+              <span id="telemetry-sandbox-text" class="mono-num">Idle</span>
+            </div>
+            <div class="telemetry-pop-spend">
+              <div class="telemetry-pop-row">
+                <span class="telemetry-pop-label">Budget Spend</span>
+                <span id="telemetry-spend-detail" class="mono-num">$0.000 / $10.00</span>
+              </div>
+              <div class="spend-bar-bg">
+                <div id="spend-bar-fill" class="spend-bar-fill" style="width: 0%;"></div>
+              </div>
+            </div>
+            <div class="telemetry-pop-row">
+              <span class="telemetry-pop-label">Tokens (In / Cached / Out)</span>
+              <span id="telemetry-tokens-text" class="mono-num">0 / 0 / 0</span>
+            </div>
+            <div class="telemetry-pop-row">
+              <span class="telemetry-pop-label">Current Wave</span>
+              <span id="telemetry-wave-text" class="mono-num">#1</span>
+            </div>
+            <button id="firewall-pill" class="telemetry-fw-link" type="button">
+              <span>Risk Firewall Approvals</span>
+              <span id="fw-pending-count" class="badge badge-dim">0</span>
+            </button>
+          </div>
         </div>
       </div>
 
-      <div class="telemetry-item firewall-alert-pill" id="firewall-pill" title="IPC Risk Firewall Pending Approvals">
-        <span class="fw-icon">🛡️</span>
-        <span class="fw-text">FIREWALL</span>
-        <span id="fw-pending-count" class="badge badge-rose">0</span>
-      </div>
-
-      <!-- Coordinator Command Drawer Toggle Button -->
-      <button id="btn-coordinator-toggle" class="btn btn-sm btn-accent coord-toggle-btn" type="button" title="Coordinator: Idle (Dormant · 0 tokens) — Open Control-Plane (Ctrl+K)">
-        <span class="coord-icon">⚡</span>
-        <span class="coord-btn-text">COORDINATOR</span>
-        <span id="god-coord-dormancy" class="coord-dormant-pill">Idle · 0t</span>
-        <span id="coord-badge" class="badge badge-purple" style="display: none;">0</span>
+      <button id="btn-coordinator-toggle" class="btn btn-sm btn-outline coord-toggle-btn" type="button" title="Coordinator Control Plane (⌘K)">
+        <span id="coord-status-dot" class="status-dot completed"></span>
+        <span class="coord-btn-text">Coordinator</span>
+        <span id="god-coord-dormancy" class="coord-dormant-pill">Idle</span>
+        <span class="kbd-hint">⌘K</span>
+        <span id="coord-badge" class="badge badge-purple" hidden>0</span>
       </button>
     </div>
-
-    <!-- View Navigation Tabs -->
-    <nav class="nav-view-group" aria-label="Workspace Views">
-      <button class="nav-tab" data-view="deck" type="button">God-Deck</button>
-      <button class="nav-tab" data-view="graph" type="button">Interaction Graph</button>
-      <button class="nav-tab" data-view="git" type="button">Git Diff Ledger</button>
-      <button class="nav-tab" data-view="firewall" type="button">Risk Firewall</button>
-    </nav>
   </header>
 
   <!-- ========================================================================= -->
-  <!-- Entry View: Starting Coordinator & Council Architect Studio               -->
+  <!-- View 1: Starting Coordinator Studio (Architect)                           -->
   <!-- ========================================================================= -->
   <section id="view-studio" class="view-panel active">
     <div class="studio-scroll-container">
       <div class="studio-shell">
-        <!-- Hero & Coordinator Status -->
         <div class="studio-hero">
           <div class="studio-hero-left">
             <div class="studio-eyebrow">
-              <span class="studio-eyebrow-hex">⬡</span>
-              <span>STARTING COORDINATOR · COUNCIL ARCHITECT</span>
+              <span class="studio-eyebrow-hex" aria-hidden="true">⬡</span>
+              <span>Starting Coordinator · Council Architect</span>
             </div>
             <h1 class="studio-title">Spin up an autonomous council from a single brief.</h1>
             <p class="studio-subtitle">
-              Describe what your council should investigate, build, or verify. The Starting Coordinator casts diverse members, epistemic roles, model families, and an objective—then enters zero-token dormancy.
+              Describe what your council should investigate, build, or verify. The Starting Coordinator casts diverse seats, epistemic roles, and model families—then enters zero-token dormancy.
             </p>
           </div>
           <div class="studio-hero-status">
@@ -133,13 +165,12 @@
           </div>
         </div>
 
-        <!-- Prompt Composer Card -->
-        <div class="studio-composer-card">
+        <div class="studio-composer-card surface-card">
           <div class="studio-card-topbar">
-            <span class="studio-card-label">COUNCIL BRIEF &amp; OBJECTIVE</span>
+            <span class="studio-card-label">Council Brief &amp; Objective</span>
             <div class="studio-budget-control">
               <label for="studio-budget-input">Budget Cap ($ USD)</label>
-              <input id="studio-budget-input" type="number" class="form-input studio-budget-input" value="10.00" min="1" step="1" />
+              <input id="studio-budget-input" type="number" class="form-input studio-budget-input mono-num" value="10.00" min="1" step="1" />
             </div>
           </div>
 
@@ -147,44 +178,41 @@
             id="studio-prompt-input"
             class="studio-textarea"
             rows="4"
-            placeholder="Tell the Starting Coordinator what this council is about (e.g., 'Build an interactive orbital physics sandbox in /shared/web/ with automated browser QA', or 'Audit our tokenomics model for edge-case exploits')... [Ctrl/Cmd + Enter]"
+            placeholder="Describe what this council should build, audit, or solve... (⌘/Ctrl + Enter)"
           ></textarea>
 
           <div class="studio-examples-row">
-            <span class="examples-label">Blueprints:</span>
-            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat council to design, build, and browser-verify an interactive cyberpunk synthwave visualizer web app in /shared/web/.">🎮 Interactive Web App Studio</button>
-            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat adversarial security council to design a zero-trust API gateway, write threat tests, and audit all edge cases in /shared/.">🛡️ Adversarial Security Audit</button>
-            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat quantitative research council to prototype and backtest a mean-reversion statistical arbitrage model with strict tail-risk invariants.">📊 Quant &amp; Risk Council</button>
-            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat formal engineering council to implement and benchmark a lock-free rate limiter with rigorous unit and stress tests in /shared/.">📐 Systems &amp; Benchmarks</button>
+            <span class="examples-label">Blueprints</span>
+            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat council to design, build, and browser-verify an interactive orbital physics sandbox web app in /shared/web/.">Interactive Web App</button>
+            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat adversarial security council to design a zero-trust API gateway, write threat tests, and audit all edge cases in /shared/.">Adversarial Security Audit</button>
+            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat quantitative research council to prototype and backtest a mean-reversion statistical arbitrage model with strict tail-risk invariants.">Quant &amp; Risk Model</button>
+            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat formal engineering council to implement and benchmark a lock-free rate limiter with rigorous unit and stress tests in /shared/.">Systems &amp; Benchmarks</button>
           </div>
 
           <div class="studio-composer-actions">
             <div class="studio-secondary-actions">
-              <button id="btn-studio-arenas" class="btn btn-sm btn-outline" type="button">⚡ Starter Arenas</button>
-              <button id="btn-studio-manual" class="btn btn-sm btn-ghost" type="button">⚙ Manual Blank Council</button>
-              <button id="btn-studio-drawer" class="btn btn-sm btn-ghost" type="button">💬 Coordinator Chat</button>
+              <button id="btn-studio-arenas" class="btn btn-sm btn-outline" type="button">Starter Arenas…</button>
+              <button id="btn-studio-manual" class="btn btn-sm btn-ghost" type="button">Blank Council…</button>
+              <button id="btn-studio-drawer" class="btn btn-sm btn-ghost" type="button">Coordinator Chat</button>
             </div>
             <button id="btn-studio-architect" class="btn btn-primary studio-launch-btn" type="button">
               <span>Ask Coordinator to Spin Up Council</span>
-              <span>⚡</span>
             </button>
           </div>
         </div>
 
-        <!-- Live Architecting & Cast Preview Stage -->
-        <div id="studio-cast-stage" class="studio-cast-stage" style="display: none;"></div>
+        <div id="studio-cast-stage" class="studio-cast-stage surface-card" hidden></div>
 
-        <!-- Existing Councils Directory -->
         <div id="studio-sessions-section" class="studio-sessions-section">
           <div class="studio-section-header">
             <div class="studio-section-title-group">
-              <h2>EXISTING COUNCILS</h2>
+              <h2>Councils</h2>
               <span id="studio-sessions-count" class="badge badge-dim">0 councils</span>
             </div>
-            <button id="btn-studio-refresh-sessions" class="btn btn-xs btn-ghost" type="button">↻ Refresh</button>
+            <button id="btn-studio-refresh-sessions" class="btn btn-xs btn-ghost" type="button">Refresh</button>
           </div>
           <div id="studio-sessions-grid" class="studio-sessions-grid">
-            <div class="empty-state">Loading council sessions...</div>
+            <div class="empty-state">Loading council sessions…</div>
           </div>
         </div>
       </div>
@@ -192,103 +220,91 @@
   </section>
 
   <!-- ========================================================================= -->
-  <!-- Main View: God-Deck (3-Column Split View)                                 -->
+  <!-- View 2: Workspace (3-Column Split View)                                   -->
   <!-- ========================================================================= -->
   <main id="view-deck" class="view-panel">
-    <!-- LEFT PANEL: Members Roster & Quick Controls -->
+    <!-- Left Panel: Council Roster -->
     <aside id="left-roster" class="column-panel">
       <div class="panel-header">
         <div class="panel-title">
-          <span>COUNCIL ROSTER</span>
+          <span>Roster</span>
           <span id="roster-seat-count" class="badge badge-dim">0 seats</span>
         </div>
         <div class="panel-header-actions">
-          <button id="btn-hot-add-seat-trigger" class="btn btn-xs btn-outline" type="button" title="Hot-add a new seat to council">+ Seat</button>
-          <button id="btn-refresh-roster" class="btn btn-xs btn-ghost" type="button" title="Refresh seat states">↻</button>
+          <button id="btn-hot-add-seat-trigger" class="btn btn-xs btn-outline" type="button" title="Hot-add seat">+ Seat</button>
+          <button id="btn-refresh-roster" class="btn btn-xs btn-ghost" type="button" title="Refresh roster">↻</button>
         </div>
       </div>
 
       <div id="seats-list" class="roster-cards-container">
-        <!-- Seat Cards injected dynamically -->
         <div class="empty-state">No active session selected.</div>
       </div>
 
       <div class="roster-footer">
         <div class="wave-tracker">
-          <span>CURRENT WAVE:</span>
-          <span id="current-wave-number" class="highlight-val">#1</span>
+          <span>Current Wave</span>
+          <span id="current-wave-number" class="mono-num">#1</span>
         </div>
       </div>
     </aside>
 
-    <!-- CENTER PANEL: Shared Board & Whisper Radar -->
+    <!-- Center Panel: Shared Board & Whisper Radar -->
     <section id="center-board" class="column-panel">
-      <!-- Board Header & Filter Bar -->
       <div class="panel-header board-controls-bar">
         <div class="board-filters">
-          <button class="filter-chip active" data-filter="all" type="button">All Events</button>
-          <button class="filter-chip" data-filter="BOARD_POST" type="button">Board Posts</button>
+          <button class="filter-chip active" data-filter="all" type="button">All</button>
+          <button class="filter-chip" data-filter="BOARD_POST" type="button">Posts</button>
           <button class="filter-chip" data-filter="WHISPER" type="button">Whispers</button>
-          <button class="filter-chip" data-filter="TOOL_CALL" type="button">Tool Runs</button>
+          <button class="filter-chip" data-filter="TOOL_CALL" type="button">Tools</button>
           <button class="filter-chip" data-filter="SYSTEM_NOTE" type="button">System</button>
         </div>
 
         <div class="board-right-controls">
-          <!-- Whisper Radar Toggle Switch -->
-          <div class="whisper-radar-toggle" title="Toggle Whisper Radar: view secret seat-to-seat negotiations with lock badges">
-            <label class="switch-wrap">
-              <input type="checkbox" id="toggle-whisper-radar" checked />
-              <span class="slider round"></span>
-            </label>
-            <span class="radar-label">
-              <span class="lock-icon">🔒</span> Whisper Radar
-            </span>
-          </div>
+          <label class="whisper-radar-toggle" title="Toggle Whisper Radar: view private seat-to-seat whispers">
+            <input type="checkbox" id="toggle-whisper-radar" checked />
+            <span>Whisper Radar</span>
+          </label>
 
-          <div class="board-actions">
-            <label class="autoscroll-label">
-              <input type="checkbox" id="chk-autoscroll" checked /> Auto-scroll
-            </label>
-            <button id="btn-clear-feed" class="btn btn-xs btn-ghost" type="button" title="Clear board view">Clear</button>
-          </div>
+          <label class="autoscroll-label">
+            <input type="checkbox" id="chk-autoscroll" checked />
+            <span>Auto-scroll</span>
+          </label>
+
+          <button id="btn-clear-feed" class="btn btn-xs btn-ghost" type="button" title="Clear visible feed">Clear</button>
         </div>
       </div>
 
-      <!-- Closing Window & Awaiting Review Status Banner -->
-      <div id="closing-banner" class="closing-window-banner" style="display: none;">
+      <!-- Closing Ticket & Unanimous Consensus Banner -->
+      <div id="closing-banner" class="closing-window-banner" hidden>
         <div class="banner-main">
           <div class="banner-badge-icon" id="closing-banner-icon">⏳</div>
           <div class="banner-body">
             <div class="banner-title-row">
-              <span class="banner-title" id="closing-banner-title">1-Tick Closing Window Active</span>
-              <span id="closing-banner-counter" class="agreement-counter-badge" style="display: none;">0/0 Agreed</span>
+              <span class="banner-title" id="closing-banner-title">Closing Ticket Active</span>
+              <span id="closing-banner-counter" class="agreement-counter-badge" hidden>0/0 Agreed</span>
             </div>
-            <div class="banner-subtitle" id="closing-banner-desc">Seat signaled objective completion. Review period in effect.</div>
+            <div class="banner-subtitle" id="closing-banner-desc">Seat signaled objective completion.</div>
           </div>
         </div>
         <div class="banner-actions" id="closing-banner-actions">
-          <button id="btn-banner-view-handoff" class="btn btn-xs btn-primary" type="button">Review Handoff</button>
+          <button id="btn-banner-view-handoff" class="btn btn-xs btn-outline" type="button">Review Handoff</button>
           <button id="btn-banner-accept" class="btn btn-xs btn-success" type="button">Accept &amp; Archive</button>
-          <button id="btn-banner-reopen" class="btn btn-xs btn-warning" type="button">Reopen with Note</button>
+          <button id="btn-banner-reopen" class="btn btn-xs btn-warning" type="button">Reopen…</button>
         </div>
       </div>
 
-      <!-- Shared Board Events Feed -->
       <div id="board-feed" class="board-events-stream">
-        <div class="feed-welcome">
-          <h3>Sovereign Council Shared Board Ready</h3>
-          <p>Events, thoughts, tool executions, and whispers will stream here in real-time.</p>
-        </div>
+        <div class="empty-state">Select a council to inspect shared board events.</div>
       </div>
 
-      <!-- Observer Global Broadcast Input -->
+      <!-- Observer Broadcast Composer -->
       <div id="observer-broadcast-bar" class="broadcast-composer">
         <div class="composer-header">
-          <span class="composer-badge">OBSERVER BROADCAST</span>
+          <span class="composer-badge">Observer Broadcast</span>
           <div class="mention-selector">
-            <span class="mention-label">Wake Target:</span>
-            <select id="broadcast-mention-target" aria-label="Mention Target">
-              <option value="ALL">@all (Wake Whole Council)</option>
+            <label for="broadcast-mention-target" class="mention-label">Target</label>
+            <select id="broadcast-mention-target" class="form-input mention-select" aria-label="Mention Target">
+              <option value="ALL">@all (Whole Council)</option>
             </select>
           </div>
         </div>
@@ -296,60 +312,49 @@
           <textarea
             id="broadcast-input"
             rows="2"
-            placeholder="Broadcast message to the council board (wakes council)... [Cmd/Ctrl + Enter to send]"
+            placeholder="Message the council board (⌘/Ctrl + Enter to send)…"
           ></textarea>
-          <button id="btn-send-broadcast" class="btn btn-primary btn-send" type="button">
-            <span>Broadcast</span>
-            <span class="btn-kbd">↵</span>
-          </button>
+          <button id="btn-send-broadcast" class="btn btn-primary btn-send" type="button">Send</button>
         </div>
       </div>
     </section>
 
-    <!-- RIGHT PANEL: Live Playground Stage & Shared Workspace -->
+    <!-- Right Panel: Live Stage & Shared Files -->
     <aside id="right-stage" class="column-panel">
-      <!-- Right Pane Tabs -->
       <div class="panel-header stage-header-tabs">
         <div class="tab-button-group">
-          <button class="stage-tab active" data-tab="stage" type="button">
-            <span class="tab-dot"></span> Live Stage (/shared/web/)
-          </button>
-          <button class="stage-tab" data-tab="files" type="button">
-            <span>📁 Shared Files &amp; Tools</span>
-          </button>
+          <button class="stage-tab active" data-tab="stage" type="button">Live Stage</button>
+          <button class="stage-tab" data-tab="files" type="button">Shared Files</button>
         </div>
-
         <div class="stage-quick-actions" id="stage-actions-bar">
-          <button id="btn-stage-reload" class="btn btn-xs btn-outline" type="button" title="Reload Stage Iframe">↻ Reload</button>
-          <button id="btn-stage-popout" class="btn btn-xs btn-ghost" type="button" title="Open Stage in New Browser Window">↗ Open</button>
+          <button id="btn-stage-reload" class="btn btn-xs btn-ghost" type="button" title="Reload Live Stage">↻</button>
+          <button id="btn-stage-popout" class="btn btn-xs btn-ghost" type="button" title="Open in New Window">↗</button>
         </div>
       </div>
 
-      <!-- Tab Content 1: Live Stage iframe -->
       <div id="tab-stage-view" class="stage-tab-content active">
         <div class="stage-iframe-wrapper">
           <iframe id="stage-iframe" src="about:blank" title="Live Stage Preview"></iframe>
         </div>
       </div>
 
-      <!-- Tab Content 2: Shared Workspace Files & Tools -->
       <div id="tab-files-view" class="stage-tab-content">
         <div class="files-explorer-split">
           <div class="files-tree-panel">
             <div class="tree-header">
-              <span>SHARED TREE</span>
-              <button id="btn-refresh-tree" class="btn btn-xs btn-ghost" type="button">↻</button>
+              <span>/shared/</span>
+              <button id="btn-refresh-tree" class="btn btn-xs btn-ghost" type="button" title="Refresh files">↻</button>
             </div>
             <ul id="shared-tree-list" class="file-tree-list">
-              <li class="file-item dim">Loading files...</li>
+              <li class="file-item dim">Loading files…</li>
             </ul>
           </div>
           <div class="files-preview-panel">
             <div class="preview-header">
-              <span id="preview-filepath">No file selected</span>
+              <span id="preview-filepath" class="mono-num">No file selected</span>
               <button id="btn-copy-file" class="btn btn-xs btn-ghost" type="button">Copy</button>
             </div>
-            <pre id="preview-content" class="code-preview"><code>Select a file from /shared/ to inspect content.</code></pre>
+            <pre id="preview-content" class="code-preview"><code>Select a file from /shared/ to inspect its contents.</code></pre>
           </div>
         </div>
       </div>
@@ -357,14 +362,14 @@
   </main>
 
   <!-- ========================================================================= -->
-  <!-- View Panel: Interaction Graph & Timeline Replay                           -->
+  <!-- View 3: Interaction Graph & Timeline Replay                               -->
   <!-- ========================================================================= -->
   <section id="view-graph" class="view-panel">
     <div class="graph-view-container">
       <div class="graph-top-bar">
         <div class="graph-title-group">
-          <h2>COUNCIL INTERACTION NETWORK &amp; CONVERGENCE REPLAY</h2>
-          <p>Directed communication vectors: Public mentions (cyan), Whispers (purple), Shared file edits (emerald).</p>
+          <h2>Interaction Network &amp; Convergence Replay</h2>
+          <p>Public mentions, private whispers, and direct seat-to-seat vectors across waves.</p>
         </div>
         <div class="graph-controls">
           <button id="btn-reset-graph" class="btn btn-sm btn-outline" type="button">Center Graph</button>
@@ -375,11 +380,10 @@
         <canvas id="interaction-canvas"></canvas>
       </div>
 
-      <!-- Timeline Replay Slider -->
       <div class="timeline-replay-bar">
         <div class="replay-controls">
           <button id="btn-replay-play" class="btn btn-sm btn-outline" type="button">▶ Play Replay</button>
-          <span class="replay-seq-display">Event <strong id="replay-curr-seq">0</strong> of <strong id="replay-max-seq">0</strong></span>
+          <span class="replay-seq-display mono-num">Event <strong id="replay-curr-seq">0</strong> of <strong id="replay-max-seq">0</strong></span>
         </div>
         <input type="range" id="replay-slider" min="0" max="0" value="0" class="replay-range" />
       </div>
@@ -387,25 +391,25 @@
   </section>
 
   <!-- ========================================================================= -->
-  <!-- View Panel: Git Diff Ledger                                               -->
+  <!-- View 4: Git Diff Ledger                                                   -->
   <!-- ========================================================================= -->
   <section id="view-git" class="view-panel">
     <div class="git-view-container">
       <div class="git-sidebar">
         <div class="git-sidebar-header">
-          <h3>GIT COMMITS (/shared/)</h3>
-          <button id="btn-refresh-git" class="btn btn-xs btn-ghost" type="button">↻</button>
+          <h3>Git Commits (/shared/)</h3>
+          <button id="btn-refresh-git" class="btn btn-xs btn-ghost" type="button" title="Refresh commits">↻</button>
         </div>
         <div id="git-commits-list" class="git-commits-stream">
-          <div class="empty-state">Loading commits...</div>
+          <div class="empty-state">Loading commits…</div>
         </div>
       </div>
 
       <div class="git-diff-viewer">
         <div class="diff-header">
           <div class="diff-title-wrap">
-            <span class="diff-badge">DIFF VIEW</span>
-            <span id="diff-commit-info">Select a commit to view side-by-side / unified diff</span>
+            <span class="badge badge-dim">Diff</span>
+            <span id="diff-commit-info">Select a commit to inspect changes</span>
           </div>
         </div>
         <pre id="git-diff-content" class="diff-code-view"><code>No commit selected.</code></pre>
@@ -414,32 +418,30 @@
   </section>
 
   <!-- ========================================================================= -->
-  <!-- View Panel: IPC Firewall & Audit Log                                      -->
+  <!-- View 5: IPC Risk Firewall & Audit Log                                     -->
   <!-- ========================================================================= -->
   <section id="view-firewall" class="view-panel">
     <div class="firewall-view-container">
       <div class="fw-section-header">
         <div class="fw-title-group">
-          <h2>EXECUTION RISK FIREWALL &amp; AUDIT LOG</h2>
-          <p>Host-side gate for Tier 3 external bridges (market orders, real-world writes, MCP actions).</p>
+          <h2>Execution Risk Firewall &amp; Audit Log</h2>
+          <p>Host-side approval gate for external bridges and privileged actions.</p>
         </div>
-        <button id="btn-refresh-fw" class="btn btn-sm btn-outline" type="button">↻ Refresh</button>
+        <button id="btn-refresh-fw" class="btn btn-sm btn-outline" type="button">Refresh</button>
       </div>
 
-      <!-- Pending Approval Cards -->
       <div class="fw-pending-section">
         <div class="fw-subhead">
-          <span>PENDING OBSERVER APPROVALS</span>
-          <span id="fw-pending-badge" class="badge badge-rose">0 pending</span>
+          <span>Pending Observer Approvals</span>
+          <span id="fw-pending-badge" class="badge badge-red">0 pending</span>
         </div>
         <div id="fw-pending-cards-grid" class="fw-pending-grid">
           <div class="empty-state">No actions currently waiting for approval.</div>
         </div>
       </div>
 
-      <!-- Full Audit Log Table -->
       <div class="fw-audit-section">
-        <div class="fw-subhead">HISTORICAL IPC AUDIT LOG</div>
+        <div class="fw-subhead">Historical IPC Audit Log</div>
         <div class="table-wrap">
           <table class="fw-table">
             <thead>
@@ -455,7 +457,7 @@
               </tr>
             </thead>
             <tbody id="fw-audit-tbody">
-              <tr><td colspan="8" class="text-center dim">Loading audit log...</td></tr>
+              <tr><td colspan="8" class="empty-state">Loading audit log…</td></tr>
             </tbody>
           </table>
         </div>
@@ -464,66 +466,60 @@
   </section>
 
   <!-- ========================================================================= -->
-  <!-- Slide-Over Drawer: Private Mind Inspector & Off-Board DM                  -->
+  <!-- Slide-Over Drawer: Seat Mind Inspector & 1-on-1 DM                        -->
   <!-- ========================================================================= -->
   <div id="mind-drawer-overlay" class="drawer-overlay"></div>
-  <aside id="mind-drawer" class="slide-drawer">
+  <aside id="mind-drawer" class="slide-drawer glass-sheet">
     <div class="drawer-header">
       <div class="drawer-seat-meta">
         <span class="drawer-avatar" id="drawer-seat-avatar">🤖</span>
         <div class="drawer-seat-info">
           <h3 id="drawer-seat-name">Seat Mind</h3>
-          <span class="drawer-sub" id="drawer-seat-details">seat_1 &bull; model</span>
+          <span class="drawer-sub" id="drawer-seat-details">seat_1 · model</span>
         </div>
       </div>
-      <button id="btn-close-drawer" class="btn btn-icon btn-ghost" type="button">✕</button>
+      <button id="btn-close-drawer" class="btn btn-icon btn-ghost" type="button" aria-label="Close Mind Drawer">✕</button>
     </div>
 
-    <!-- Drawer Tabs -->
     <div class="drawer-tab-bar">
-      <button class="drawer-tab active" data-dtab="thoughts" type="button">Thoughts Stream</button>
-      <button class="drawer-tab" data-dtab="files" type="button">Private Files (/private/)</button>
-      <button class="drawer-tab" data-dtab="dm" type="button">Direct 1-on-1 DM</button>
+      <button class="drawer-tab active" data-dtab="thoughts" type="button">Thoughts</button>
+      <button class="drawer-tab" data-dtab="files" type="button">Private Files</button>
+      <button class="drawer-tab" data-dtab="dm" type="button">Direct DM</button>
     </div>
 
-    <!-- Drawer Content: Thoughts -->
     <div id="dtab-thoughts" class="drawer-tab-body active">
       <div class="thoughts-stream" id="drawer-thoughts-list">
         <div class="empty-state">No thoughts logged for this seat yet.</div>
       </div>
     </div>
 
-    <!-- Drawer Content: Private Files Browser -->
     <div id="dtab-files" class="drawer-tab-body">
       <div class="private-files-wrapper">
         <div class="private-tree-header">
-          <span>PRIVATE WORKSPACE FILES</span>
-          <button id="btn-refresh-private-files" class="btn btn-xs btn-ghost" type="button">↻</button>
+          <span>/private/</span>
+          <button id="btn-refresh-private-files" class="btn btn-xs btn-ghost" type="button" title="Refresh private files">↻</button>
         </div>
         <ul id="private-files-list" class="file-tree-list">
-          <li class="file-item dim">Loading private files...</li>
+          <li class="file-item dim">Loading private files…</li>
         </ul>
         <div class="private-file-preview-wrap">
           <div class="preview-header">
-            <span id="private-preview-path">Select a file</span>
+            <span id="private-preview-path" class="mono-num">Select a file</span>
           </div>
-          <pre id="private-preview-content" class="code-preview"><code>Select a private scratchpad or .log file to inspect.</code></pre>
+          <pre id="private-preview-content" class="code-preview"><code>Select a private scratchpad or log file to inspect.</code></pre>
         </div>
       </div>
     </div>
 
-    <!-- Drawer Content: Direct 1-on-1 Off-Board DM -->
     <div id="dtab-dm" class="drawer-tab-body">
       <div class="dm-container">
         <div class="dm-explainer">
-          <p>Send an off-board private prompt directly to this seat.</p>
-          <p class="dim">This message is strictly isolated: it wakes only this seat and never leaks to the shared board.</p>
+          <p>Private 1-on-1 instruction isolated to this seat.</p>
+          <p class="dim">Wakes only this seat and never appears on the shared board.</p>
         </div>
-        <div class="dm-history-list" id="drawer-dm-history">
-          <!-- DMs listed here -->
-        </div>
+        <div class="dm-history-list" id="drawer-dm-history"></div>
         <div class="dm-composer">
-          <textarea id="dm-input-text" rows="3" placeholder="Type private instruction to this seat..."></textarea>
+          <textarea id="dm-input-text" rows="3" placeholder="Message this seat privately (⌘/Ctrl + Enter)…"></textarea>
           <button id="btn-send-dm" class="btn btn-primary" type="button">Send Private DM</button>
         </div>
       </div>
@@ -531,95 +527,83 @@
   </aside>
 
   <!-- ========================================================================= -->
-  <!-- Slide-Over Drawer: Collapsible Coordinator Command Drawer                -->
+  <!-- Slide-Over Drawer: Coordinator Control Plane                              -->
   <!-- ========================================================================= -->
   <div id="coordinator-drawer-overlay" class="drawer-overlay"></div>
-  <aside id="coordinator-drawer" class="slide-drawer coordinator-drawer">
+  <aside id="coordinator-drawer" class="slide-drawer coordinator-drawer glass-sheet">
     <div class="drawer-header coordinator-drawer-header">
       <div class="coordinator-meta">
-        <span class="coord-avatar-badge">⚡</span>
+        <span class="coord-avatar-badge" aria-hidden="true">⬡</span>
         <div class="coord-title-wrap">
-          <h3 id="coord-drawer-title">COORDINATOR &amp; ARCHITECT</h3>
-          <span id="coord-drawer-sub" class="drawer-sub">Coordinator: Idle (Dormant · 0 tokens)</span>
+          <h3 id="coord-drawer-title">Coordinator</h3>
+          <span id="coord-drawer-sub" class="drawer-sub">Idle · Dormant · 0 tokens</span>
         </div>
       </div>
       <div class="coord-header-actions">
-        <button id="btn-coord-history-refresh" class="btn btn-icon btn-ghost" type="button" title="Reload Conversation History">↻</button>
-        <button id="btn-close-coordinator" class="btn btn-icon btn-ghost" type="button" title="Close Drawer">✕</button>
+        <button id="btn-coord-history-refresh" class="btn btn-icon btn-ghost" type="button" title="Reload History">↻</button>
+        <button id="btn-close-coordinator" class="btn btn-icon btn-ghost" type="button" aria-label="Close Coordinator">✕</button>
       </div>
     </div>
 
     <div class="coordinator-status-strip">
       <div class="coord-status-indicator">
-        <span id="coord-drawer-dot" class="status-dot running"></span>
-        <span id="coord-session-focus">Session: None (Global)</span>
+        <span id="coord-drawer-dot" class="status-dot completed"></span>
+        <span id="coord-session-focus">Global Control Plane</span>
       </div>
-      <span id="coord-drawer-dormancy-badge" class="coord-status-mode badge badge-purple">Idle · Dormant · 0 tokens</span>
+      <span id="coord-drawer-dormancy-badge" class="badge badge-purple">Idle · 0 tokens</span>
     </div>
 
-    <!-- Coordinator Chat Stream & Cards -->
     <div id="coordinator-chat-stream" class="coordinator-stream">
-      <div class="coord-welcome-card">
-        <div class="welcome-header">
-          <span class="welcome-icon">⬡</span>
-          <h4>Control-Plane Architect Ready</h4>
-        </div>
-        <p>I operate at the control-plane: designing councils, dynamically adding or retiring seats, dropping files into councils, and presenting executive handoff reviews.</p>
+      <div class="coord-welcome-card surface-card">
+        <h4>Control-Plane Architect</h4>
+        <p>Design councils, add or retire seats dynamically, and review executive handoffs.</p>
         <div class="quick-prompts">
-          <button class="quick-prompt-btn" type="button" data-prompt="Create a 3-seat council to optimize our database performance with a $10 budget.">"Create DB optimization council"</button>
-          <button class="quick-prompt-btn" type="button" data-prompt="Inspect the current active council status and seat activities.">"Inspect active council"</button>
-          <button class="quick-prompt-btn" type="button" data-prompt="Add an adversarial security auditor seat to the current council.">"Hot-add auditor seat"</button>
+          <button class="quick-prompt-btn" type="button" data-prompt="Create a 3-seat council to optimize our database performance with a $10 budget.">Create DB optimization council</button>
+          <button class="quick-prompt-btn" type="button" data-prompt="Inspect the current active council status and seat activities.">Inspect active council</button>
+          <button class="quick-prompt-btn" type="button" data-prompt="Add an adversarial security auditor seat to the current council.">Hot-add auditor seat</button>
         </div>
       </div>
     </div>
 
-    <!-- Non-blocking Petitions Container -->
     <div id="coordinator-petitions-container" class="petitions-container"></div>
 
-    <!-- Coordinator Composer Input -->
     <div class="coordinator-composer">
       <textarea
         id="coordinator-input"
         rows="2"
-        placeholder="Instruct Coordinator (e.g., 'Spin up a council for...', 'Add a Rust expert seat')... [Ctrl+Enter]"
+        placeholder="Instruct Coordinator (⌘/Ctrl + Enter)…"
       ></textarea>
       <div class="composer-controls">
-        <span class="composer-hint">Press Ctrl+Enter to send</span>
-        <button id="btn-send-coordinator" class="btn btn-primary btn-send" type="button">
-          <span>Send</span>
-          <span class="btn-kbd">↵</span>
-        </button>
+        <span class="composer-hint">⌘/Ctrl + Enter to send</span>
+        <button id="btn-send-coordinator" class="btn btn-primary btn-sm" type="button">Send</button>
       </div>
     </div>
   </aside>
 
   <!-- ========================================================================= -->
-  <!-- Modal: Starter Arenas Launcher                                            -->
+  <!-- Modals                                                                    -->
   <!-- ========================================================================= -->
   <div id="arenas-modal" class="modal-backdrop">
     <div class="modal-box modal-lg">
       <div class="modal-header">
-        <h3>⚡ Starter Arenas (Ready-To-Run Councils)</h3>
-        <button class="btn btn-xs btn-ghost modal-close-btn" type="button" data-modal="arenas-modal">✕</button>
+        <h3>Starter Arenas</h3>
+        <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="arenas-modal" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <p class="dim">Launch a specialized sovereign council pre-configured for high-impact domains:</p>
+        <p class="dim">Launch a pre-configured council tailored for specialized workflows.</p>
         <div id="provider-readiness-banner" class="provider-readiness-pill"></div>
         <div id="arenas-cards-grid" class="arenas-grid">
-          <div class="empty-state">Loading arena configurations...</div>
+          <div class="empty-state">Loading arenas…</div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- ========================================================================= -->
-  <!-- Modal: New Custom Session                                                 -->
-  <!-- ========================================================================= -->
   <div id="new-session-modal" class="modal-backdrop">
     <div class="modal-box">
       <div class="modal-header">
-        <h3>Create New Sovereign Council Session</h3>
-        <button class="btn btn-xs btn-ghost modal-close-btn" type="button" data-modal="new-session-modal">✕</button>
+        <h3>New Blank Council</h3>
+        <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="new-session-modal" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
         <div class="form-group">
@@ -631,34 +615,31 @@
           <textarea id="new-session-objective" class="form-input" rows="3">Collaborate autonomously to analyze inputs, produce verified solutions, co-code in /shared/, and verify results.</textarea>
         </div>
         <div class="form-group">
-          <label for="new-session-budget">Hard Budget Cap ($ USD)</label>
-          <input type="number" id="new-session-budget" class="form-input" value="10.00" step="1.0" min="1.0" />
+          <label for="new-session-budget">Budget Cap ($ USD)</label>
+          <input type="number" id="new-session-budget" class="form-input mono-num" value="10.00" step="1.0" min="1.0" />
         </div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-secondary modal-close-btn" type="button" data-modal="new-session-modal">Cancel</button>
-        <button id="btn-confirm-create-session" class="btn btn-primary" type="button">Initialize Council</button>
+        <button id="btn-confirm-create-session" class="btn btn-primary" type="button">Create Council</button>
       </div>
     </div>
   </div>
 
-  <!-- ========================================================================= -->
-  <!-- Modal: Time-Travel Fork Dialog                                            -->
-  <!-- ========================================================================= -->
   <div id="fork-modal" class="modal-backdrop">
     <div class="modal-box">
       <div class="modal-header">
-        <h3>🔱 Time-Travel Fork Session</h3>
-        <button class="btn btn-xs btn-ghost modal-close-btn" type="button" data-modal="fork-modal">✕</button>
+        <h3>Time-Travel Fork</h3>
+        <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="fork-modal" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <p class="dim">Clone session state, events up to target event seq_id, and checkout the exact git commit in /shared/.</p>
+        <p class="dim" style="margin-bottom: 14px;">Clone session state and checkout the exact /shared/ git snapshot at a target event sequence.</p>
         <div class="form-group">
-          <label for="fork-target-seq">Target Event Sequence ID (seq_id)</label>
-          <input type="number" id="fork-target-seq" class="form-input" value="1" min="1" />
+          <label for="fork-target-seq">Target Event Sequence ID</label>
+          <input type="number" id="fork-target-seq" class="form-input mono-num" value="1" min="1" />
         </div>
         <div class="form-group">
-          <label for="fork-session-title">Forked Session Title</label>
+          <label for="fork-session-title">Forked Council Title</label>
           <input type="text" id="fork-session-title" class="form-input" placeholder="Forked Timeline Alpha" />
         </div>
       </div>
@@ -669,17 +650,14 @@
     </div>
   </div>
 
-  <!-- ========================================================================= -->
-  <!-- Modal: Hot-Add Seat to Live Council                                      -->
-  <!-- ========================================================================= -->
   <div id="hot-add-seat-modal" class="modal-backdrop">
     <div class="modal-box">
       <div class="modal-header">
-        <h3>➕ Hot-Add Seat to Council</h3>
-        <button class="btn btn-xs btn-ghost modal-close-btn" type="button" data-modal="hot-add-seat-modal">✕</button>
+        <h3>Hot-Add Seat</h3>
+        <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="hot-add-seat-modal" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <p class="dim">Provision an isolated bwrap Linux namespace and private workspace dynamically for this new seat.</p>
+        <p class="dim" style="margin-bottom: 14px;">Provision an isolated sandbox namespace and private workspace for a new member.</p>
         <div class="form-group">
           <label for="hot-add-name">Display Name</label>
           <input type="text" id="hot-add-name" class="form-input" placeholder="e.g. Auditor" value="Specialist" />
@@ -701,31 +679,27 @@
           <datalist id="hot-add-models-list"></datalist>
         </div>
         <div class="form-group">
-          <label for="hot-add-brief">Role Brief (Epistemic Lens)</label>
-          <textarea id="hot-add-brief" class="form-input" rows="3" placeholder="Define domain expertise and epistemic perspective (e.g., Adversarial security verification)...">Adversarial Verification and Security Analysis</textarea>
+          <label for="hot-add-brief">Role Brief</label>
+          <textarea id="hot-add-brief" class="form-input" rows="3" placeholder="Define domain expertise and epistemic perspective…">Adversarial Verification and Security Analysis</textarea>
         </div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-secondary modal-close-btn" type="button" data-modal="hot-add-seat-modal">Cancel</button>
-        <button id="btn-confirm-hot-add-seat" class="btn btn-primary" type="button">Hot-Add Seat</button>
+        <button id="btn-confirm-hot-add-seat" class="btn btn-primary" type="button">Add Seat</button>
       </div>
     </div>
   </div>
 
-  <!-- ========================================================================= -->
-  <!-- Modal: Reopen Council Dialog                                              -->
-  <!-- ========================================================================= -->
   <div id="reopen-council-modal" class="modal-backdrop">
     <div class="modal-box">
       <div class="modal-header">
-        <h3>↩ Reopen Council</h3>
-        <button class="btn btn-xs btn-ghost modal-close-btn" type="button" data-modal="reopen-council-modal">✕</button>
+        <h3>Reopen Council</h3>
+        <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="reopen-council-modal" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <p class="dim">Provide instructions or feedback to the council seats upon reopening:</p>
         <div class="form-group">
-          <label for="reopen-note-input">Reopening Note / Feedback</label>
-          <textarea id="reopen-note-input" class="form-input" rows="3" placeholder="E.g., Invariant #3 failed verification. Please fix edge case in payment processing."></textarea>
+          <label for="reopen-note-input">Feedback / Reopening Note</label>
+          <textarea id="reopen-note-input" class="form-input" rows="3" placeholder="Describe what the council should revisit…"></textarea>
         </div>
       </div>
       <div class="modal-footer">
@@ -735,7 +709,25 @@
     </div>
   </div>
 
-  <!-- Main JavaScript Application -->
-  <script src="/ui/app.js?v=20261126b"></script>
+  <div id="confirm-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <h3 id="confirm-modal-title">Confirm Action</h3>
+        <button id="confirm-modal-close" class="btn btn-icon btn-ghost" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-modal-message" class="dim"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="confirm-modal-cancel" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="confirm-modal-accept" class="btn btn-primary" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Non-blocking Apple Toast Stack -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="/ui/js/main.js?v=3"></script>
 </body>
 </html>
