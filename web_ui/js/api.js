@@ -147,6 +147,11 @@ export const hotRemoveSeat = (sid, seatId, reason = "Observer manual retirement"
       body: JSON.stringify({ reason }),
     }
   );
+export const setThinkingLevel = (sid, payload) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/thinking`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 export const getSeatMind = (sid, seatId) =>
   api(`/api/sessions/${encodeURIComponent(sid)}/seats/${encodeURIComponent(seatId)}/mind`);
 export const getSeatFiles = (sid, seatId) =>

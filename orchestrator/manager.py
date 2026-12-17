@@ -38,6 +38,7 @@ from orchestrator.engine import CouncilEngine
 from orchestrator.git_ledger import GitLedger
 from orchestrator.ipc_broker import IPCBroker
 from orchestrator.mcp_gateway import mcp_gateway
+from orchestrator.providers import normalize_thinking_level
 from orchestrator.sandbox import SandboxRunner
 from orchestrator.storage import (
     AsyncStorage,
@@ -125,6 +126,11 @@ def normalize_session_config(raw_config: Any) -> Tuple[Dict[str, Any], Dict[str,
         cfg["firewall_policy"] = fw_dict
     elif raw_fw is not None:
         cfg["firewall_policy"] = {}
+
+    if "thinking_level" in cfg or cfg.get("reasoning_effort"):
+        cfg["thinking_level"] = normalize_thinking_level(
+            cfg.get("thinking_level") if "thinking_level" in cfg else cfg.get("reasoning_effort")
+        )
 
     return cfg, fw_dict
 
@@ -338,7 +344,7 @@ class CouncilManager:
                 raise ValueError(f"Council session '{sid}' already exists.")
 
             session_cfg, fw_policy = normalize_session_config(config)
-            max_tool_steps = max(1, int(session_cfg.get("max_tool_steps_per_turn", 8) or 8))
+            max_tool_steps = max(1, int(session_cfg.get("max_tool_steps_per_turn", 16) or 16))
             raw_debounce = session_cfg.get("debounce_ms", 2000.0)
             debounce_ms = float(raw_debounce if raw_debounce is not None else 2000.0)
 
@@ -678,6 +684,31 @@ class CouncilManager:
             logger.debug(f"Budget pre-check during resume_council: {e}")
 
         await runtime.engine.start_session(session_id)
+
+        # If all active seats were parked in an already-started session with nothing queued, wake them cleanly
+        try:
+            latest_seq = await runtime.storage.get_latest_seq_id(session_id=session_id)
+            if latest_seq > 0:
+                seats_now = await runtime.storage.list_seats(session_id=session_id)
+                active_seats_now = [
+                    s for s in seats_now
+                    if getattr(s, "status", "ACTIVE") == "ACTIVE"
+                    and not runtime.engine.is_seat_removed(session_id, s.id)
+                ]
+                coalesce_q = runtime.engine._coalesce_queues.get(session_id, set())
+                paused_q = runtime.engine._paused_coalesce_queues.get(session_id, set())
+                if (
+                    active_seats_now
+                    and not coalesce_q
+                    and not paused_q
+                    and all(getattr(s, "state", "PARKED") in ("PARKED", "ERROR") for s in active_seats_now)
+                ):
+                    sess_chk = await runtime.storage.get_session(session_id)
+                    if sess_chk and getattr(sess_chk, "status", "") == "RUNNING":
+                        runtime.engine.queue_seat_wake(session_id, [s.id for s in active_seats_now])
+        except Exception as wake_err:
+            logger.debug(f"resume_council wake check: {wake_err}")
+
         try:
             sess_after = await runtime.storage.get_session(session_id)
             actual_status = getattr(sess_after, "status", "RUNNING") if sess_after else "RUNNING"
@@ -1319,10 +1350,239 @@ class CouncilManager:
                 "target_seq_id": target_seq_id,
             }
 
+        elif act == "step":
+            count = 1
+            if isinstance(value, dict):
+                count = int(value.get("count", 1) or 1)
+            elif value is not None:
+                count = int(value)
+            count = max(1, min(count, 10))
+            ok = await self.step_council(session_id, count=count)
+            return {
+                "status": "success" if ok else "error",
+                "session_id": session_id,
+                "waves_executed": count,
+            }
+
+        elif act in ("set_thinking_level", "thinking"):
+            target_seat = None
+            raw_level = value
+            if isinstance(value, dict):
+                raw_level = value.get("thinking_level") or value.get("level")
+                target_seat = value.get("seat_id")
+            return await self.update_thinking_level(
+                session_id=session_id,
+                thinking_level=str(raw_level or "auto"),
+                seat_id=target_seat,
+            )
+
+        elif act == "set_seat_model":
+            if not isinstance(value, dict) or not value.get("seat_id"):
+                raise ValueError("set_seat_model requires value={'seat_id': ..., 'model_id': ...}.")
+            target_seat_id = validate_safe_identifier(str(value["seat_id"]), "seat_id")
+            async with runtime.roster_lock:
+                seat = await runtime.storage.get_seat(target_seat_id, session_id=session_id)
+                if not seat or getattr(seat, "status", "ACTIVE") != "ACTIVE":
+                    raise ValueError(f"Active seat '{target_seat_id}' not found in council '{session_id}'.")
+                new_provider = str(value.get("provider") or seat.provider).strip()
+                new_model = str(value.get("model_id") or seat.model_id).strip()
+                cfg = dict(seat.config or {}) if hasattr(seat, "config") and isinstance(seat.config, dict) else {}
+                if not cfg and getattr(seat, "config_json", None):
+                    try:
+                        cfg = json.loads(seat.config_json)
+                    except Exception:
+                        cfg = {}
+                if "thinking_level" in value and value["thinking_level"] is not None:
+                    cfg["thinking_level"] = normalize_thinking_level(value["thinking_level"])
+                await runtime.storage.upsert_seat(SeatRecord(
+                    id=seat.id,
+                    session_id=session_id,
+                    display_name=seat.display_name,
+                    provider=new_provider,
+                    model_id=new_model,
+                    role_brief=seat.role_brief,
+                    state=seat.state,
+                    status=seat.status,
+                    joined_at_seq_id=seat.joined_at_seq_id,
+                    config_json=json.dumps(cfg),
+                    onboarding_mode=getattr(seat, "onboarding_mode", "full_public"),
+                ))
+            self._broadcast_event(session_id, {
+                "type": "SEAT_UPDATED",
+                "session_id": session_id,
+                "seat_id": target_seat_id,
+                "provider": new_provider,
+                "model_id": new_model,
+                "config": cfg,
+            })
+            return {
+                "status": "success",
+                "session_id": session_id,
+                "seat_id": target_seat_id,
+                "provider": new_provider,
+                "model_id": new_model,
+                "thinking_level": cfg.get("thinking_level", "auto"),
+            }
+
+        elif act == "resolve_firewall":
+            if not isinstance(value, dict) or "decision" not in value:
+                raise ValueError("resolve_firewall requires value={'request_id' or 'call_id': ..., 'decision': 'APPROVED'|'REJECTED', 'note': ...}.")
+            decision = str(value.get("decision", "")).strip().upper()
+            if decision not in ("APPROVED", "REJECTED"):
+                raise ValueError("Firewall decision must be APPROVED or REJECTED.")
+            note = str(value.get("note") or value.get("reason") or "Resolved by Coordinator")
+            req_id = str(value.get("request_id") or "")
+            call_id = value.get("call_id")
+            fw = getattr(runtime.ipc_broker, "firewall", None)
+            resolved = False
+            if fw:
+                if req_id and req_id in fw.pending_futures:
+                    resolved = fw.approve_action(req_id, note) if decision == "APPROVED" else fw.reject_action(req_id, note)
+                elif call_id is not None:
+                    for p_id, p_info in list(fw.pending_actions.items()):
+                        if str(p_info.get("data", {}).get("audit_id") or "") == str(call_id) or str(p_id) == str(call_id):
+                            resolved = fw.approve_action(p_id, note) if decision == "APPROVED" else fw.reject_action(p_id, note)
+                            req_id = p_id
+                            break
+                elif fw.pending_actions:
+                    first_id = next(iter(fw.pending_actions.keys()))
+                    resolved = fw.approve_action(first_id, note) if decision == "APPROVED" else fw.reject_action(first_id, note)
+                    req_id = first_id
+            if call_id is not None and hasattr(runtime.ipc_broker, "update_audit_decision"):
+                try:
+                    await runtime.ipc_broker.update_audit_decision(int(call_id), decision)
+                except Exception:
+                    pass
+            self._broadcast_event(session_id, {
+                "type": "FIREWALL_RESOLVED",
+                "session_id": session_id,
+                "call_id": call_id,
+                "request_id": req_id,
+                "decision": decision,
+                "reason": note,
+            })
+            return {
+                "status": "success" if resolved or call_id is not None else "not_found",
+                "session_id": session_id,
+                "request_id": req_id,
+                "call_id": call_id,
+                "decision": decision,
+                "resolved_in_memory": resolved,
+            }
+
         else:
             raise ValueError(
-                f"Unknown control action: '{action}'. Allowed: pause, resume, reopen, update_budget, fork."
+                f"Unknown control action: '{action}'. Allowed: pause, resume, step, reopen, update_budget, fork, set_thinking_level, set_seat_model, resolve_firewall."
             )
+
+    async def update_thinking_level(
+        self,
+        session_id: str,
+        thinking_level: str,
+        seat_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Update default council thinking_level or a specific seat's thinking_level cleanly."""
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+
+        normalized = normalize_thinking_level(thinking_level)
+        if seat_id:
+            clean_seat = validate_safe_identifier(seat_id, "seat_id")
+            async with runtime.roster_lock:
+                seat = await runtime.storage.get_seat(clean_seat, session_id=session_id)
+                if not seat or getattr(seat, "status", "ACTIVE") != "ACTIVE":
+                    raise ValueError(f"Active seat '{clean_seat}' not found in council '{session_id}'.")
+                cfg = {}
+                if getattr(seat, "config_json", None):
+                    try:
+                        cfg = json.loads(seat.config_json)
+                    except Exception:
+                        cfg = {}
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                cfg["thinking_level"] = normalized
+                await runtime.storage.upsert_seat(SeatRecord(
+                    id=seat.id,
+                    session_id=session_id,
+                    display_name=seat.display_name,
+                    provider=seat.provider,
+                    model_id=seat.model_id,
+                    role_brief=seat.role_brief,
+                    state=seat.state,
+                    status=seat.status,
+                    joined_at_seq_id=seat.joined_at_seq_id,
+                    config_json=json.dumps(cfg),
+                    onboarding_mode=getattr(seat, "onboarding_mode", "full_public"),
+                ))
+            self._broadcast_event(session_id, {
+                "type": "SEAT_UPDATED",
+                "session_id": session_id,
+                "seat_id": clean_seat,
+                "thinking_level": normalized,
+                "config": cfg,
+            })
+            return {
+                "status": "success",
+                "session_id": session_id,
+                "seat_id": clean_seat,
+                "thinking_level": normalized,
+            }
+
+        # Session-wide update (+ sync active seat configs that set thinking_level earlier or inherit cleanly)
+        sess = await runtime.storage.get_session(session_id)
+        raw_cfg = getattr(sess, "config", None) or getattr(sess, "config_json", {}) if sess else {}
+        if isinstance(raw_cfg, str):
+            try:
+                raw_cfg = json.loads(raw_cfg)
+            except Exception:
+                raw_cfg = {}
+        sess_cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+        sess_cfg["thinking_level"] = normalized
+        await runtime.storage.update_session(session_id=session_id, config=sess_cfg)
+        runtime.metadata["config"] = sess_cfg
+
+        # Reset any seat-specific overrides back to inherit cleanly OR update if requested
+        async with runtime.roster_lock:
+            seats = await runtime.storage.list_seats(session_id=session_id)
+            for s in seats:
+                if getattr(s, "status", "ACTIVE") != "ACTIVE":
+                    continue
+                scfg = {}
+                if getattr(s, "config_json", None):
+                    try:
+                        scfg = json.loads(s.config_json)
+                    except Exception:
+                        scfg = {}
+                if not isinstance(scfg, dict):
+                    scfg = {}
+                if "thinking_level" in scfg:
+                    scfg["thinking_level"] = normalized
+                    await runtime.storage.upsert_seat(SeatRecord(
+                        id=s.id,
+                        session_id=session_id,
+                        display_name=s.display_name,
+                        provider=s.provider,
+                        model_id=s.model_id,
+                        role_brief=s.role_brief,
+                        state=s.state,
+                        status=s.status,
+                        joined_at_seq_id=s.joined_at_seq_id,
+                        config_json=json.dumps(scfg),
+                        onboarding_mode=getattr(s, "onboarding_mode", "full_public"),
+                    ))
+
+        self._broadcast_event(session_id, {
+            "type": "SESSION_CONFIG_UPDATED",
+            "session_id": session_id,
+            "thinking_level": normalized,
+            "config": sess_cfg,
+        })
+        return {
+            "status": "success",
+            "session_id": session_id,
+            "thinking_level": normalized,
+        }
 
     async def drop_data_file(
         self, session_id: str, filename: str, content: Union[str, bytes]
@@ -1658,7 +1918,7 @@ class CouncilManager:
             return None
 
         session_cfg, fw_policy = normalize_session_config(getattr(sess, "config", None))
-        max_tool_steps = max(1, int(session_cfg.get("max_tool_steps_per_turn", 8) or 8))
+        max_tool_steps = max(1, int(session_cfg.get("max_tool_steps_per_turn", 16) or 16))
         raw_debounce = session_cfg.get("debounce_ms", 2000.0)
         debounce_ms = float(raw_debounce if raw_debounce is not None else 2000.0)
 

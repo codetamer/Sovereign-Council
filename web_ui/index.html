@@ -168,9 +168,22 @@
         <div class="studio-composer-card surface-card">
           <div class="studio-card-topbar">
             <span class="studio-card-label">Council Brief &amp; Objective</span>
-            <div class="studio-budget-control">
-              <label for="studio-budget-input">Budget Cap ($ USD)</label>
-              <input id="studio-budget-input" type="number" class="form-input studio-budget-input mono-num" value="10.00" min="1" step="1" />
+            <div class="studio-topbar-controls">
+              <div class="studio-thinking-control" title="Reasoning depth for council models">
+                <label for="studio-thinking-select">Thinking</label>
+                <select id="studio-thinking-select" class="form-input studio-thinking-select">
+                  <option value="auto" selected>Auto</option>
+                  <option value="off">Off</option>
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                  <option value="xhigh">XHigh</option>
+                </select>
+              </div>
+              <div class="studio-budget-control">
+                <label for="studio-budget-input">Budget Cap ($ USD)</label>
+                <input id="studio-budget-input" type="number" class="form-input studio-budget-input mono-num" value="10.00" min="1" step="1" />
+              </div>
             </div>
           </div>
 
@@ -241,6 +254,17 @@
       </div>
 
       <div class="roster-footer">
+        <div class="roster-thinking-row">
+          <label for="council-thinking-select">Thinking</label>
+          <select id="council-thinking-select" class="form-input roster-thinking-select" title="Default reasoning level for council seats">
+            <option value="auto">Auto</option>
+            <option value="off">Off</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+            <option value="xhigh">XHigh</option>
+          </select>
+        </div>
         <div class="wave-tracker">
           <span>Current Wave</span>
           <span id="current-wave-number" class="mono-num">#1</span>
@@ -682,6 +706,17 @@
           <label for="hot-add-model">Model ID</label>
           <input type="text" id="hot-add-model" list="hot-add-models-list" class="form-input" value="glm-5.3" />
           <datalist id="hot-add-models-list"></datalist>
+        </div>
+        <div class="form-group">
+          <label for="hot-add-thinking">Thinking Level</label>
+          <select id="hot-add-thinking" class="form-input">
+            <option value="auto" selected>Auto (Inherit Council Default)</option>
+            <option value="off">Off</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+            <option value="xhigh">Extra High (XHigh)</option>
+          </select>
         </div>
         <div class="form-group">
           <label for="hot-add-brief">Role Brief</label>

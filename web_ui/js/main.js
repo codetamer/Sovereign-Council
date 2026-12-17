@@ -515,6 +515,20 @@ export function handleSessionWsMessage(msg) {
       deck.updateSeatState(msg.seat_id, msg.state, msg.total_cost_usd);
       break;
 
+    case "SESSION_CONFIG_UPDATED":
+      if (state.currentSession && (!msg.session_id || state.currentSession.id === msg.session_id)) {
+        state.currentSession.config = msg.config || {
+          ...(state.currentSession.config || {}),
+          thinking_level: msg.thinking_level || "auto",
+        };
+        chrome.updateHeaderTelemetry();
+      }
+      break;
+
+    case "SEAT_UPDATED":
+      loadSeats();
+      break;
+
     default:
       break;
   }

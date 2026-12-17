@@ -79,9 +79,15 @@ class CreateSessionRequest(BaseModel):
     objective: str = "Collaborate and solve objectives autonomously."
     arena_id: Optional[str] = None
     budget_limit_usd: float = 10.0
+    thinking_level: Optional[str] = None
     config: Dict[str, Any] = Field(default_factory=dict)
     seats: List[SeatConfig] = Field(default_factory=list)
     initial_files: Dict[str, str] = Field(default_factory=dict)
+
+
+class SetThinkingLevelRequest(BaseModel):
+    thinking_level: str = "auto"
+    seat_id: Optional[str] = None
 
 
 class ObserverBroadcastRequest(BaseModel):
@@ -120,6 +126,7 @@ class HotAddSeatRequest(BaseModel):
     provider: str = "anthropic"
     model_id: str = "claude-3-7-sonnet-latest"
     role_brief: str = "Autonomous Council Member"
+    thinking_level: Optional[str] = None
     config: Dict[str, Any] = Field(default_factory=dict)
     onboarding_mode: str = "full_public"
 
@@ -1296,8 +1303,10 @@ async def create_session(req: CreateSessionRequest) -> Dict[str, Any]:
             detail=f"Sovereignty violation: {'; '.join(lint_issues)}",
         )
 
-    # Merge & normalize arena + request config (including firewall_policy presets)
+    # Merge & normalize arena + request config (including firewall_policy presets and thinking_level)
     merged_raw_config = {**arena_config, **(req.config or {})}
+    if req.thinking_level:
+        merged_raw_config["thinking_level"] = req.thinking_level
     session_cfg, _fw_policy = normalize_session_config(merged_raw_config)
 
     # Validate all initial_files relative paths via .resolve().relative_to(...) before writing
@@ -1628,6 +1637,9 @@ async def hot_add_seat(session_id: str, req: HotAddSeatRequest) -> Dict[str, Any
     if not runtime:
         raise HTTPException(status_code=404, detail="Session not found")
     _ensure_runtime_event_wiring(mgr, runtime)
+    seat_cfg = dict(req.config or {})
+    if req.thinking_level:
+        seat_cfg["thinking_level"] = req.thinking_level
     try:
         seat_info = await mgr.add_seat(
             session_id=session_id,
@@ -1635,7 +1647,7 @@ async def hot_add_seat(session_id: str, req: HotAddSeatRequest) -> Dict[str, Any
             provider=req.provider,
             model_id=req.model_id,
             role_brief=req.role_brief,
-            config=req.config,
+            config=seat_cfg,
             onboarding_mode=req.onboarding_mode,
         )
         return {"status": "ok", "seat": seat_info}
@@ -1643,6 +1655,30 @@ async def hot_add_seat(session_id: str, req: HotAddSeatRequest) -> Dict[str, Any
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to hot-add seat: {e}")
+
+
+@app.post("/api/sessions/{session_id}/thinking")
+async def set_session_thinking_level(session_id: str, req: SetThinkingLevelRequest) -> Dict[str, Any]:
+    """Update council-wide default thinking_level or a specific seat's thinking_level."""
+    db_path = get_db_path(session_id)
+    if not db_path.exists():
+        raise HTTPException(status_code=404, detail="Session not found")
+    mgr = get_council_manager()
+    runtime = await mgr.ensure_runtime(session_id)
+    if not runtime:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _ensure_runtime_event_wiring(mgr, runtime)
+    try:
+        res = await mgr.update_thinking_level(
+            session_id=session_id,
+            thinking_level=req.thinking_level,
+            seat_id=req.seat_id,
+        )
+        return {"status": "ok", **res}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to update thinking level: {e}")
 
 
 @app.post("/api/sessions/{session_id}/seats/{seat_id}/hot-remove")
@@ -1778,6 +1814,17 @@ async def _run_coordinator_turn(message: str, active_session_id: Optional[str]) 
                 "type": "MUTATION_BADGE",
                 "type_name": "control",
                 "text": f"Executed tool: control_council ({action_name})",
+                "session_id": targs.get("session_id") or active_session_id,
+                "details": targs,
+                "result": tc_res,
+                "timestamp": now_iso,
+            })
+        elif tname == "relay_user_dm" and tc_res.get("status") in ("relayed", "broadcasted"):
+            tgt_label = tc_res.get("target_seat_id") or "council"
+            mutation_badges.append({
+                "type": "MUTATION_BADGE",
+                "type_name": "dm" if tc_res.get("status") == "relayed" else "control",
+                "text": f"Coordinator sent {tc_res.get('status')} message -> {tgt_label}",
                 "session_id": targs.get("session_id") or active_session_id,
                 "details": targs,
                 "result": tc_res,

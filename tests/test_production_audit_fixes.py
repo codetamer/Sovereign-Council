@@ -553,3 +553,420 @@ async def test_fastapi_tail_ws_origin_stage_csp_and_coordinator_pagination(temp_
     recent = await coord_2.get_history(active_session_id=sid, limit=3)
     assert [m["content"] for m in recent] == ["coord_msg_6", "coord_msg_7", "coord_msg_8"]
     assert recent[0]["id"] < recent[1]["id"] < recent[2]["id"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Unified Thinking Level Forwarding, 400 Fallback & Session/Seat API
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_thinking_level_forwarding_and_fallback(monkeypatch):
+    """Verify Anthropic/OpenAI-compatible thinking_level translation, 400 fallback, and REST endpoint."""
+    from orchestrator.main import get_council_manager
+    from orchestrator.providers import (
+        AnthropicAdapter,
+        OpenAICompatibleAdapter,
+        normalize_thinking_level,
+    )
+
+    assert normalize_thinking_level("HIGH") == "high"
+    assert normalize_thinking_level("XHIGH") == "xhigh"
+    assert normalize_thinking_level("unknown-mode", default="auto") == "auto"
+
+    anthropic_payloads: List[Dict[str, Any]] = []
+
+    def anthropic_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        anthropic_payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "OK"}],
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(anthropic_handler)) as client:
+        ant = AnthropicAdapter(api_key="test-ant", client=client)
+        await ant.generate(
+            "claude-sonnet-4-6",
+            "sys",
+            [{"role": "user", "content": "hi"}],
+            [],
+            {"thinking_level": "high"},
+        )
+        await ant.generate(
+            "claude-sonnet-4-6",
+            "sys",
+            [{"role": "user", "content": "hi"}],
+            [],
+            {"thinking_level": "off"},
+        )
+
+    assert anthropic_payloads[0]["thinking"]["type"] == "enabled"
+    assert anthropic_payloads[0]["thinking"]["budget_tokens"] >= 8000
+    assert anthropic_payloads[0]["temperature"] == 1.0
+    assert anthropic_payloads[0]["max_tokens"] >= 16384
+    assert anthropic_payloads[1]["thinking"] == {"type": "disabled"}
+
+    openai_payloads: List[Dict[str, Any]] = []
+    call_count = 0
+
+    def openai_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        body = json.loads(request.content.decode("utf-8"))
+        openai_payloads.append(body)
+        if call_count == 1:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Unsupported reasoning_effort 'xhigh'"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Recovered"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 4},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(openai_handler)) as client:
+        oai = OpenAICompatibleAdapter(
+            base_url="https://api.example.test/v1",
+            api_key="test-oai",
+            client=client,
+            provider_name="openai",
+        )
+        resp = await oai.generate(
+            "o3-mini",
+            "sys",
+            [{"role": "user", "content": "hi"}],
+            [],
+            {"thinking_level": "xhigh"},
+        )
+
+    assert resp.content == "Recovered"
+    assert resp.finish_reason == "stop"
+    assert openai_payloads[0]["reasoning_effort"] == "xhigh"
+    # Automatic step-down or strip fallback succeeds cleanly without raising
+    assert len(openai_payloads) >= 2
+    assert openai_payloads[-1].get("reasoning_effort") != "xhigh"
+
+    # REST endpoint + CouncilManager persistence check (short tmp dir for AF_UNIX path limit)
+    mgr = get_council_manager()
+    with tempfile.TemporaryDirectory(prefix="tk_") as td:
+        test_ws = Path(td) / "ws"
+        test_ws.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", test_ws)
+        old_mgr_ws = mgr.workspaces_dir
+        mgr.workspaces_dir = test_ws
+        try:
+            rt = await mgr.create_council(
+                name="Thinking API Test",
+                objective="Verify thinking persistence",
+                budget_usd=1.0,
+                seats=[
+                    {
+                        "id": "seat_1",
+                        "display_name": "Architect",
+                        "provider": "mock",
+                        "model_id": "mock-v1",
+                        "role_brief": "Builds systems.",
+                    }
+                ],
+                start_immediately=False,
+            )
+            sid = rt.session_id
+            st = rt.storage
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                res_sess = await client.post(
+                    f"/api/sessions/{sid}/thinking",
+                    json={"thinking_level": "high"},
+                )
+                assert res_sess.status_code == 200
+                assert res_sess.json()["thinking_level"] == "high"
+
+                res_seat = await client.post(
+                    f"/api/sessions/{sid}/thinking",
+                    json={"thinking_level": "off", "seat_id": "seat_1"},
+                )
+                assert res_seat.status_code == 200
+                assert res_seat.json()["thinking_level"] == "off"
+
+            reloaded_sess = await st.get_session(sid)
+            reloaded_seat = await st.get_seat("seat_1", sid)
+            assert reloaded_sess is not None and reloaded_seat is not None
+            assert reloaded_sess.config.get("thinking_level") == "high"
+            assert reloaded_seat.config.get("thinking_level") == "off"
+        finally:
+            await mgr.shutdown_all()
+            mgr.workspaces_dir = old_mgr_ws
+
+
+# ---------------------------------------------------------------------------
+# 7. Premature Parked Regression: Thinking Truncation Retry & Step Wrap-Up
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_engine_thinking_truncation_retry_and_step_wrapup(tmp_path: Path):
+    """Verify thinking-only length truncation retries cleanly and tool-bursts get a wrap-up post."""
+    # Case A: Model exhausts tokens inside thought with empty content/tools -> must retry with boosted max_tokens
+    ws_a = tmp_path / "ws_a"
+    (ws_a / "shared").mkdir(parents=True)
+    (ws_a / "private" / "seat_a").mkdir(parents=True)
+    st_a = AsyncStorage(str(ws_a / "council.db"), session_id="sess_trunc")
+    await st_a.init_db()
+    await st_a.create_session(
+        id="sess_trunc",
+        title="Truncation Retry",
+        objective="Never park silently on reasoning length exhaustion",
+        budget_limit_usd=5.0,
+        config={"thinking_level": "high"},
+    )
+    await st_a.upsert_seat(
+        SeatRecord("seat_a", "sess_trunc", "Thinker", "mock", "mock-think", "Deep thinker")
+    )
+
+    seen_configs: List[Dict[str, Any]] = []
+    attempt = 0
+
+    class _TruncatingAdapter:
+        async def generate(self, model_id, system_prompt, messages, tools, config):
+            nonlocal attempt
+            attempt += 1
+            seen_configs.append(dict(config or {}))
+            if attempt == 1:
+                return LLMResponse(
+                    content="",
+                    thought="Very long reasoning trace cut off before tool call...",
+                    tool_calls=[],
+                    finish_reason="length",
+                    input_tokens=100,
+                    output_tokens=4096,
+                    cost_usd=0.01,
+                )
+            return LLMResponse(
+                content="Published after boosted retry.",
+                thought="Short summary.",
+                tool_calls=[],
+                finish_reason="stop",
+                input_tokens=120,
+                output_tokens=40,
+                cost_usd=0.01,
+            )
+
+    engine_a = CouncilEngine(workspace_dir=ws_a, storage=st_a)
+    with patch("orchestrator.engine.get_provider_adapter", return_value=_TruncatingAdapter()):
+        await engine_a.start_session("sess_trunc")
+        await asyncio.sleep(0.25)
+
+    events_a = await st_a.get_events("sess_trunc")
+    public_posts_a = [e for e in events_a if e.event_type == "BOARD_POST"]
+    assert attempt >= 2
+    assert any("Published after boosted retry." in str(e.payload.get("message", "")) for e in public_posts_a)
+    assert seen_configs[1].get("max_tokens", 0) >= 32768
+
+    # Case B: Seat hits max_tool_steps_per_turn=2 doing reads without posting -> gets wrap-up turn
+    ws_b = tmp_path / "ws_b"
+    (ws_b / "shared").mkdir(parents=True)
+    (ws_b / "private" / "seat_b").mkdir(parents=True)
+    (ws_b / "shared" / "spec.txt").write_text("Important spec", encoding="utf-8")
+    st_b = AsyncStorage(str(ws_b / "council.db"), session_id="sess_wrapup")
+    await st_b.init_db()
+    await st_b.create_session(
+        id="sess_wrapup",
+        title="Step Wrap-Up",
+        objective="Wrap up cleanly after reading files",
+        budget_limit_usd=5.0,
+        config={"max_tool_steps_per_turn": 2},
+    )
+    await st_b.upsert_seat(
+        SeatRecord("seat_b", "sess_wrapup", "Builder", "mock", "mock-build", "Builds from spec")
+    )
+
+    tool_lists_seen: List[List[str]] = []
+    call_b = 0
+
+    class _ToolBurstAdapter:
+        async def generate(self, model_id, system_prompt, messages, tools, config):
+            nonlocal call_b
+            call_b += 1
+            tool_lists_seen.append([t.get("function", t)["name"] for t in tools])
+            if call_b <= 2:
+                return LLMResponse(
+                    content="",
+                    thought="Reading spec...",
+                    tool_calls=[
+                        ToolCall(
+                            id=f"tc_{call_b}",
+                            name="read_file",
+                            arguments={"scope": "shared", "path": "spec.txt"},
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                )
+            return LLMResponse(
+                content="",
+                thought="Now publishing findings.",
+                tool_calls=[
+                    ToolCall(
+                        id="tc_wrap",
+                        name="post_board",
+                        arguments={"message": "Wrap-up report published cleanly."},
+                    )
+                ],
+                finish_reason="tool_calls",
+            )
+
+    engine_b = CouncilEngine(workspace_dir=ws_b, storage=st_b, max_tool_steps_per_turn=2)
+    with patch("orchestrator.engine.get_provider_adapter", return_value=_ToolBurstAdapter()):
+        await engine_b.start_session("sess_wrapup")
+        await asyncio.sleep(0.25)
+
+    events_b = await st_b.get_events("sess_wrapup")
+    public_posts_b = [e for e in events_b if e.event_type == "BOARD_POST"]
+    assert call_b == 3
+    # Wrap-up turn restricts tools strictly to communication tools (no read_file/write_file)
+    assert "read_file" not in tool_lists_seen[2]
+    assert "post_board" in tool_lists_seen[2]
+    assert any("Wrap-up report published cleanly." in str(e.payload.get("message", "")) for e in public_posts_b)
+
+
+# ---------------------------------------------------------------------------
+# 8. Coordinator Full Management, DM/Broadcast Parity & Private Diagnostics
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_coordinator_full_management_dm_broadcast_and_diagnostics():
+    """Verify Coordinator retains 10 tools while gaining full management, diagnostics, thinking, and Observer broadcast."""
+    from orchestrator.coordinator import CONTROL_PLANE_TOOLS, ControlPlaneCoordinator
+    from orchestrator.manager import CouncilManager
+
+    assert len(CONTROL_PLANE_TOOLS) == 10
+
+    with tempfile.TemporaryDirectory(prefix="cd_") as td:
+        base_dir = Path(td)
+        ws_dir = base_dir / "ws"
+        arenas_dir = base_dir / "ar"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        arenas_dir.mkdir(parents=True, exist_ok=True)
+
+        mgr = CouncilManager(base_dir=base_dir, workspaces_dir=ws_dir)
+        coord = ControlPlaneCoordinator(
+            manager=mgr,
+            provider_name="mock",
+            model_id="mock-v1",
+            arenas_dir=arenas_dir,
+            db_path=ws_dir / "coordinator.db",
+        )
+        mgr.set_coordinator(coord)
+
+        try:
+            created = await coord.create_council(
+                name="Full Management Test",
+                objective="Verify full coordinator parity, diagnostics, thinking levels, and room broadcast.",
+                budget_usd=12.0,
+                thinking_level="high",
+                seats=[
+                    {
+                        "display_name": "Architect",
+                        "provider": "mock",
+                        "model_id": "mock-v1",
+                        "role_brief": "Inspect system invariants empirically. Verify every runtime claim against stored logs. Your private thoughts and /private/ workspace belong strictly to you.",
+                    },
+                    {
+                        "display_name": "Auditor",
+                        "provider": "mock",
+                        "model_id": "mock-v1",
+                        "role_brief": "Challenge weak assumptions with reproducible checks. Demand concrete evidence. Your private thoughts and /private/ workspace belong strictly to you.",
+                    },
+                ],
+            )
+            assert created["status"] == "created"
+            sid = created["session_id"]
+            await asyncio.sleep(0.1)
+
+            rt = mgr.get_council(sid)
+            assert rt is not None
+            sess_rec = await rt.storage.get_session(sid)
+            assert sess_rec is not None
+            assert sess_rec.config.get("thinking_level") == "high"
+            seats = await rt.storage.get_seats(sid)
+            seat_id = seats[0].id
+
+            # Seed a private diagnostic file + thought + tool error
+            priv_file = rt.workspace_dir / "private" / seat_id / "scratch.txt"
+            priv_file.parent.mkdir(parents=True, exist_ok=True)
+            priv_file.write_text("private scratch note v1", encoding="utf-8")
+            await rt.storage.log_event(
+                session_id=sid,
+                wave_id=1,
+                seat_id=seat_id,
+                event_type="THOUGHT",
+                visibility="PRIVATE",
+                target_seats=[seat_id],
+                payload={"content": "Private diagnostic reasoning trace"},
+            )
+
+            # Diagnostic inspect + read_file
+            diag = await coord.inspect_council(
+                session_id=sid,
+                detail_level="diagnostic",
+                seat_id=seat_id,
+                include_private_diagnostics=True,
+                read_file={"scope": "private", "seat_id": seat_id, "path": "scratch.txt"},
+            )
+            assert diag["status"] in ("RUNNING", "PAUSED")
+            assert diag["thinking_level"] == "high"
+            assert "scratch.txt" in (diag.get("seat_private_files", {}).get(seat_id, []))
+            assert "private scratch note v1" in (diag.get("file_preview", {}).get("content", ""))
+            assert any("Private diagnostic reasoning trace" in str(ev) for ev in diag.get("private_diagnostics", []))
+
+            # Traversal protection
+            trav = await coord.inspect_council(
+                session_id=sid,
+                read_file={"scope": "shared", "path": "../../etc/passwd"},
+            )
+            assert "error" in (trav.get("file_preview") or {})
+
+            # Control actions: set_thinking_level, set_seat_model, step
+            res_think = await coord.control_council(
+                sid, "set_thinking_level", {"thinking_level": "xhigh", "seat_id": seat_id}
+            )
+            assert res_think["status"] == "success"
+            seat_after_think = await rt.storage.get_seat(seat_id, sid)
+            assert seat_after_think.config.get("thinking_level") == "xhigh"
+
+            res_model = await coord.control_council(
+                sid, "set_seat_model", {"seat_id": seat_id, "provider": "mock", "model_id": "mock-v2"}
+            )
+            assert res_model["status"] == "success"
+            seat_after_model = await rt.storage.get_seat(seat_id, sid)
+            assert seat_after_model.model_id == "mock-v2"
+
+            res_step = await coord.control_council(sid, "step", 1)
+            assert res_step["status"] == "success"
+
+            # Observer broadcast via relay_user_dm('all')
+            res_bcast = await coord.relay_user_dm(
+                session_id=sid,
+                target_seat_id="all",
+                message="Observer directive via coordinator",
+                visibility="public",
+            )
+            assert res_bcast["status"] == "broadcasted"
+            assert res_bcast["visibility"] == "public"
+
+            board_evs = await rt.storage.get_events(sid)
+            assert any(
+                "Observer directive via coordinator" in str(e.payload.get("message", e.payload.get("content", "")))
+                for e in board_evs
+            )
+        finally:
+            await mgr.shutdown_all()
+

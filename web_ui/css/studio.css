@@ -197,17 +197,35 @@
   color: var(--text-secondary);
 }
 
+.studio-topbar-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.studio-thinking-control,
 .studio-budget-control {
   display: inline-flex;
   align-items: center;
   gap: 8px;
 }
 
+.studio-thinking-control label,
 .studio-budget-control label {
   font-size: 11px;
   font-weight: 500;
   color: var(--text-tertiary);
   white-space: nowrap;
+}
+
+.studio-thinking-select {
+  width: auto;
+  min-width: 118px;
+  height: 26px;
+  padding: 2px 8px;
+  font-size: 12px;
+  border-radius: var(--radius-xs);
 }
 
 .studio-budget-input {

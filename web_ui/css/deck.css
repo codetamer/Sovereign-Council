@@ -335,9 +335,33 @@
 }
 
 .roster-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   padding: 9px 12px;
   border-top: 1px solid var(--border-subtle);
   background: rgba(255, 255, 255, 0.015);
+}
+
+.roster-thinking-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.roster-thinking-row label {
+  white-space: nowrap;
+}
+
+.roster-thinking-select {
+  width: 118px;
+  height: 24px;
+  padding: 1px 6px;
+  font-size: 11px;
+  border-radius: var(--radius-xs);
 }
 
 .wave-tracker {

@@ -405,6 +405,34 @@ def fetch_ollama_models(force_refresh: bool = False) -> List[Dict[str, Any]]:
 # Data Models
 # ---------------------------------------------------------------------------
 
+THINKING_LEVELS: Tuple[str, ...] = ("auto", "off", "low", "medium", "high", "xhigh")
+
+
+def normalize_thinking_level(raw: Any, default: str = "auto") -> str:
+    """Normalize thinking/reasoning level strings into a canonical value."""
+    if raw is None:
+        return default
+    val = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "": default,
+        "default": "auto",
+        "auto": "auto",
+        "none": "off",
+        "disabled": "off",
+        "off": "off",
+        "minimal": "low",
+        "low": "low",
+        "med": "medium",
+        "medium": "medium",
+        "high": "high",
+        "max": "xhigh",
+        "very_high": "xhigh",
+        "extra_high": "xhigh",
+        "xhigh": "xhigh",
+    }
+    return aliases.get(val, default)
+
+
 @dataclass
 class ToolCall:
     """Standardized representation of a model-requested tool invocation."""
@@ -423,6 +451,7 @@ class LLMResponse:
     cached_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
+    finish_reason: Optional[str] = None
     raw_response: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -700,8 +729,12 @@ class AnthropicAdapter(ProviderAdapter):
                 anthropic_messages.append({"role": role, "content": str(content) or "(empty)"})
 
         # Format request payload
+        thinking_level = normalize_thinking_level(config.get("thinking_level"))
+        anthropic_budgets = {"low": 2048, "medium": 6144, "high": 12288, "xhigh": 20480}
+        default_max_tok = 24576 if thinking_level in ("high", "xhigh") else 16384
+        max_tokens = int(config.get("max_tokens") or default_max_tok)
         temperature = config.get("temperature", 0.7)
-        max_tokens = config.get("max_tokens", 4096)
+
         payload: Dict[str, Any] = {
             "model": model_id,
             "system": system_payload,
@@ -709,6 +742,14 @@ class AnthropicAdapter(ProviderAdapter):
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        if thinking_level in anthropic_budgets:
+            budget_tok = int(config.get("thinking_budget_tokens") or anthropic_budgets[thinking_level])
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget_tok}
+            payload["max_tokens"] = max(max_tokens, budget_tok + 4096)
+            payload["temperature"] = 1.0  # Required by Anthropic Messages API when thinking is enabled
+        elif thinking_level == "off":
+            payload["thinking"] = {"type": "disabled"}
+
         if anthropic_tools:
             payload["tools"] = anthropic_tools
 
@@ -770,6 +811,7 @@ class AnthropicAdapter(ProviderAdapter):
             cached_tokens=cache_read_tok,
             output_tokens=out_tok,
             cost_usd=cost,
+            finish_reason=data.get("stop_reason"),
             raw_response=data,
         )
 
@@ -881,15 +923,30 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             else:
                 formatted_messages.append({"role": m["role"], "content": content})
 
+        thinking_level = normalize_thinking_level(
+            config.get("thinking_level") if "thinking_level" in config else config.get("reasoning_effort")
+        )
+        default_max_tok = 32768 if thinking_level == "xhigh" else (24576 if thinking_level == "high" else 16384)
         payload: Dict[str, Any] = {
             "model": model_id,
             "messages": formatted_messages,
         }
         if not self._is_reasoning_model_without_temp_max_tokens(model_id):
             payload["temperature"] = config.get("temperature", 0.7)
-            payload["max_tokens"] = config.get("max_tokens", 4096)
+            payload["max_tokens"] = int(config.get("max_tokens") or default_max_tok)
         elif "max_completion_tokens" in config:
             payload["max_completion_tokens"] = config["max_completion_tokens"]
+
+        # Map canonical thinking_level to OpenAI-compatible reasoning_effort
+        effort_map = {
+            "off": "none",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh" if self.provider_name in ("openai", "openrouter") else "high",
+        }
+        if thinking_level in effort_map:
+            payload["reasoning_effort"] = effort_map[thinking_level]
 
         if tools:
             payload["tools"] = tools
@@ -901,17 +958,32 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             last_err: Optional[Exception] = None
             client = self._client if self._client is not None else get_shared_async_client()
             key_sequence = self._next_api_key_sequence()
+            active_payload = dict(payload)
             for idx, candidate_key in enumerate(key_sequence):
                 headers = {"Content-Type": "application/json"}
                 if candidate_key:
                     headers["Authorization"] = f"Bearer {candidate_key}"
                 headers.update(self.default_headers)
                 try:
-                    resp = await client.post(endpoint, headers=headers, json=payload)
+                    resp = await client.post(endpoint, headers=headers, json=active_payload)
                     resp.raise_for_status()
                     return resp.json()
                 except httpx.HTTPStatusError as exc:
                     last_err = exc
+                    # Gracefully fall back if a provider/model rejects reasoning_effort (or xhigh) with HTTP 400
+                    if exc.response.status_code == 400 and "reasoning_effort" in active_payload:
+                        err_body = (exc.response.text or "").lower()
+                        if any(tok in err_body for tok in ("reasoning_effort", "reasoning", "effort", "xhigh", "unsupported")):
+                            if active_payload.get("reasoning_effort") == "xhigh":
+                                active_payload["reasoning_effort"] = "high"
+                            else:
+                                active_payload.pop("reasoning_effort", None)
+                            logger.info(
+                                f"{self.provider_name}/{model_id} rejected reasoning_effort; retrying cleanly with {active_payload.get('reasoning_effort', 'provider default')}."
+                            )
+                            resp = await client.post(endpoint, headers=headers, json=active_payload)
+                            resp.raise_for_status()
+                            return resp.json()
                     if exc.response.status_code == 401 and candidate_key:
                         self._revoked_keys.add(candidate_key)
                     # Fail over immediately to next rotated key on quota/auth errors before outer backoff
@@ -986,6 +1058,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             cached_tokens=cached_tok,
             output_tokens=out_tok,
             cost_usd=cost,
+            finish_reason=choice.get("finish_reason"),
             raw_response=data,
         )
 

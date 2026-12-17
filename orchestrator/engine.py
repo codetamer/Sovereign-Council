@@ -107,7 +107,7 @@ class CouncilEngine:
         sandbox_runner: Optional[Any] = None,
         git_ledger: Optional[Any] = None,
         event_broadcaster: Optional[Callable[[Dict[str, Any]], Any]] = None,
-        max_tool_steps_per_turn: int = 8,
+        max_tool_steps_per_turn: int = 16,
         debounce_ms: float = 2000.0,
         max_concurrent_seats: int = 4,
         handoff_callback: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
@@ -1225,7 +1225,9 @@ class CouncilEngine:
 
         provider = get_provider_adapter(provider_name)
         turn_ended = False
-        nudged_empty = False
+        empty_or_truncated_streak = 0
+        step_max_tokens_boost = 0
+        did_tool_work = False
         parse_error_streak = 0
         bounce_hits = 0
         aborted_turn = False
@@ -1276,6 +1278,37 @@ class CouncilEngine:
                     refreshed_target.context_checkpoint_seq_id = target_info.context_checkpoint_seq_id
                     refreshed_target.memory_checkpoint_text = target_info.memory_checkpoint_text
                 target_info = refreshed_target
+                latest_raw_seat = next((s for s in latest_seats if getattr(s, "id", None) == seat_id), None)
+                if latest_raw_seat is not None:
+                    raw_cfg = getattr(latest_raw_seat, "config_json", seat_config)
+                    if isinstance(raw_cfg, str):
+                        try:
+                            raw_cfg = json.loads(raw_cfg)
+                        except Exception:
+                            raw_cfg = seat_config
+                    if isinstance(raw_cfg, dict):
+                        seat_config = raw_cfg
+
+            # Resolve live session + seat configuration (including inherited thinking_level)
+            sess_cfg = getattr(sess_check, "config", None) or getattr(sess_check, "config_json", {})
+            if isinstance(sess_cfg, str):
+                try:
+                    sess_cfg = json.loads(sess_cfg)
+                except Exception:
+                    sess_cfg = {}
+            if not isinstance(sess_cfg, dict):
+                sess_cfg = {}
+
+            step_config = dict(seat_config)
+            seat_thinking = str(step_config.get("thinking_level") or "auto").strip().lower()
+            sess_thinking = str(sess_cfg.get("thinking_level") or "auto").strip().lower()
+            if seat_thinking in ("", "auto") and sess_thinking not in ("", "auto"):
+                step_config["thinking_level"] = sess_thinking
+            if step_max_tokens_boost > 0:
+                step_config["max_tokens"] = max(int(step_config.get("max_tokens") or 0), step_max_tokens_boost)
+            if empty_or_truncated_streak >= 2 and str(step_config.get("thinking_level") or "auto").lower() in ("auto", "high", "xhigh"):
+                # Briefly lower reasoning effort on retry #2 so truncated models emit concrete tool calls
+                step_config["thinking_level"] = "medium"
 
             # 1. Stale-Turn Protection: Pull latest committed SQLite events right before dispatch
             raw_events = await self._get_events(session_id)
@@ -1290,7 +1323,7 @@ class CouncilEngine:
                 events=events,
                 wave_id=wave_id,
                 git_head=git_head,
-                max_context_tokens=seat_config.get("max_context_tokens"),
+                max_context_tokens=step_config.get("max_context_tokens"),
             )
 
             # 3. Model Dispatch
@@ -1299,7 +1332,7 @@ class CouncilEngine:
                 system_prompt=prompt_pkg["system"],
                 messages=prompt_pkg["messages"],
                 tools=prompt_pkg["tools"],
-                config=seat_config,
+                config=step_config,
             )
 
             # 4. Record token costs once; subsequent event logs pass charge_cost=False
@@ -1381,6 +1414,8 @@ class CouncilEngine:
 
             # 6. Process Tool Calls or Content
             if response.tool_calls:
+                empty_or_truncated_streak = 0
+                did_tool_work = True
                 for tc in response.tool_calls:
                     tname = tc.name
                     targs = parse_tool_arguments(tc.arguments)
@@ -1928,33 +1963,44 @@ class CouncilEngine:
                             all_peer_ids = [s.id for s in seat_infos if s.id != seat_id and not self.is_seat_removed(session_id, s.id)]
                             self.queue_seat_wake(session_id, all_peer_ids)
                         turn_ended = True
-                elif content_ckpts or thought_content:
-                    # Purely private memory checkpoint / thought step: handled privately without public broadcast
+                elif content_ckpts and not thought_content and getattr(response, "finish_reason", None) != "length":
+                    # Purely private <memory_checkpoint> distillation block: handled privately without public broadcast
                     self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
                     turn_ended = True
                 else:
-                    # Empty response (neither tool calls nor prose): nudge at most once, then park cleanly
-                    if not nudged_empty and step < self.max_tool_steps_per_turn:
-                        nudged_empty = True
+                    # Thinking-only, token-truncated, or empty response without tool calls: nudge up to 2x with boosted tokens
+                    finish_reason = getattr(response, "finish_reason", None)
+                    truncated = finish_reason == "length" or bool(thought_content and not clean_content)
+                    empty_or_truncated_streak += 1
+                    if empty_or_truncated_streak <= 2 and step < self.max_tool_steps_per_turn:
+                        step_max_tokens_boost = max(step_max_tokens_boost, 32768)
+                        nudge_text = (
+                            "Your previous turn produced internal thinking without any public post or tool call"
+                            + (f" (finish_reason={finish_reason})." if finish_reason else ".")
+                            + " Keep internal reasoning concise and immediately execute a concrete tool call (`write_file`, `patch_file`, `run_command`, `post_board`, `signal_coordinator`, or `pass_turn`) now."
+                        )
                         await self._log_event(
                             session_id=session_id,
                             wave_id=wave_id,
                             seat_id=seat_id,
                             event_type="SYSTEM_NOTE",
                             visibility="PRIVATE",
-                            payload={
-                                "content": "Your previous response contained no text and no tool calls. Invoke a tool (e.g. post_board, write_file, run_command, signal_coordinator, or pass_turn) to act or park."
-                            },
+                            payload={"content": nudge_text},
                             **_consume_step_cost_kwargs(),
                         )
                     else:
+                        reason_msg = (
+                            "Reasoning output truncated before emitting tool call after retries; parking gracefully."
+                            if truncated
+                            else "Empty model response after retries; parking gracefully."
+                        )
                         await self._log_event(
                             session_id=session_id,
                             wave_id=wave_id,
                             seat_id=seat_id,
                             event_type="PASS",
                             visibility="PRIVATE",
-                            payload={"reason": "Empty model response; parking gracefully."},
+                            payload={"reason": reason_msg, "finish_reason": finish_reason},
                             **_consume_step_cost_kwargs(),
                         )
                         turn_ended = True
@@ -1968,6 +2014,135 @@ class CouncilEngine:
                 self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
                 aborted_turn = True
                 break
+
+        # If seat ran tool work up to max_tool_steps_per_turn without posting or passing, give it 1 concise wrap-up turn
+        if not turn_ended and not aborted_turn and did_tool_work and not self.is_seat_removed(session_id, seat_id):
+            await self._log_event(
+                session_id=session_id,
+                wave_id=wave_id,
+                seat_id=seat_id,
+                event_type="SYSTEM_NOTE",
+                visibility="PRIVATE",
+                payload={
+                    "content": f"Reached {self.max_tool_steps_per_turn} tool steps for this turn. Summarize your progress or files on the board (`post_board`), notify peers, or call `pass_turn` now."
+                },
+            )
+            try:
+                raw_events_w = await self._get_events(session_id)
+                events_w = [self._to_event(e) for e in raw_events_w]
+                git_head_w = await self._get_git_head_async()
+                pkg_w = await self._build_prompt_package_async(
+                    target_info=target_info,
+                    seat_infos=seat_infos,
+                    objective=objective,
+                    events=events_w,
+                    wave_id=wave_id,
+                    git_head=git_head_w,
+                    max_context_tokens=seat_config.get("max_context_tokens"),
+                )
+                comm_tools = [
+                    t for t in (pkg_w.get("tools") or [])
+                    if (t.get("function") or t).get("name") in ("post_board", "whisper", "signal_coordinator", "pass_turn")
+                ]
+                wrap_resp: LLMResponse = await provider.generate(
+                    model_id=model_id,
+                    system_prompt=pkg_w["system"],
+                    messages=pkg_w["messages"],
+                    tools=comm_tools or pkg_w["tools"],
+                    config={**seat_config, "thinking_level": "low"},
+                )
+                await self._record_cost(
+                    session_id=session_id,
+                    seat_id=seat_id,
+                    cost_usd=wrap_resp.cost_usd,
+                    input_tokens=wrap_resp.input_tokens,
+                    cached_tokens=wrap_resp.cached_tokens,
+                    output_tokens=wrap_resp.output_tokens,
+                )
+                wrap_posted = False
+                if wrap_resp.tool_calls:
+                    for tc in wrap_resp.tool_calls:
+                        targs = parse_tool_arguments(tc.arguments)
+                        if tc.name == "post_board":
+                            msg, _ = _strip_memory_checkpoints(str(targs.get("message") or targs.get("content") or ""))
+                            if msg:
+                                mentions = targs.get("mentions", []) or []
+                                resolved_m = [self._resolve_seat_id(m, seat_infos) for m in mentions if str(m).strip()]
+                                active_m = [m for m in resolved_m if not self.is_seat_removed(session_id, m)]
+                                ev = await self._log_event(
+                                    session_id=session_id,
+                                    wave_id=wave_id,
+                                    seat_id=seat_id,
+                                    event_type="BOARD_POST",
+                                    visibility="PUBLIC",
+                                    target_seats=active_m,
+                                    payload={"message": msg, "mentions": active_m},
+                                    input_tokens=wrap_resp.input_tokens,
+                                    cached_tokens=wrap_resp.cached_tokens,
+                                    output_tokens=wrap_resp.output_tokens,
+                                    cost_usd=wrap_resp.cost_usd,
+                                    charge_cost=False,
+                                )
+                                await self._broadcast({
+                                    "type": "BOARD_POST",
+                                    "session_id": session_id,
+                                    "seat_id": seat_id,
+                                    "message": msg,
+                                    "mentions": active_m,
+                                    "seq_id": getattr(ev, "seq_id", 0),
+                                })
+                                self.queue_seat_wake(
+                                    session_id,
+                                    active_m or [s.id for s in seat_infos if s.id != seat_id and not self.is_seat_removed(session_id, s.id)],
+                                )
+                                wrap_posted = True
+                        elif tc.name == "pass_turn":
+                            reason, _ = _strip_memory_checkpoints(str(targs.get("reason", "Passing after tool burst.")))
+                            await self._log_event(
+                                session_id=session_id,
+                                wave_id=wave_id,
+                                seat_id=seat_id,
+                                event_type="PASS",
+                                visibility="PRIVATE",
+                                payload={"reason": reason},
+                                cost_usd=wrap_resp.cost_usd,
+                                charge_cost=False,
+                            )
+                            wrap_posted = True
+                elif (wrap_resp.content or "").strip():
+                    clean_w, _ = _strip_memory_checkpoints(wrap_resp.content)
+                    if clean_w:
+                        ev = await self._log_event(
+                            session_id=session_id,
+                            wave_id=wave_id,
+                            seat_id=seat_id,
+                            event_type="BOARD_POST",
+                            visibility="PUBLIC",
+                            target_seats=[],
+                            payload={"message": clean_w, "mentions": []},
+                            input_tokens=wrap_resp.input_tokens,
+                            cached_tokens=wrap_resp.cached_tokens,
+                            output_tokens=wrap_resp.output_tokens,
+                            cost_usd=wrap_resp.cost_usd,
+                            charge_cost=False,
+                        )
+                        await self._broadcast({
+                            "type": "BOARD_POST",
+                            "session_id": session_id,
+                            "seat_id": seat_id,
+                            "message": clean_w,
+                            "mentions": [],
+                            "seq_id": getattr(ev, "seq_id", 0),
+                        })
+                        self.queue_seat_wake(
+                            session_id,
+                            [s.id for s in seat_infos if s.id != seat_id and not self.is_seat_removed(session_id, s.id)],
+                        )
+                        wrap_posted = True
+                if wrap_posted:
+                    turn_ended = True
+            except Exception as wrap_err:
+                logger.debug(f"Wrap-up summary step failed for {seat_id}: {wrap_err}")
 
         if not turn_ended or aborted_turn:
             self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)

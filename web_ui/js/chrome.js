@@ -326,6 +326,26 @@ export function initChrome() {
     syncHotAddModelOptions(e.target.value, true);
   });
 
+  // Live council thinking-level control
+  document.getElementById("council-thinking-select")?.addEventListener("change", async (e) => {
+    const sid = state.currentSessionId;
+    const level = e.target.value || "auto";
+    if (!sid) return;
+    e.target.disabled = true;
+    try {
+      await api.setThinkingLevel(sid, { thinking_level: level });
+      if (state.currentSession) {
+        state.currentSession.config = { ...(state.currentSession.config || {}), thinking_level: level };
+      }
+      showToast(`Thinking level set to ${level.toUpperCase()}`, "success");
+    } catch (err) {
+      showToast(`Failed to update thinking level: ${err.message}`, "error");
+      updateHeaderTelemetry();
+    } finally {
+      e.target.disabled = false;
+    }
+  });
+
   // Global keyboard shortcuts: Cmd/Ctrl + K & Escape
   document.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -595,6 +615,14 @@ export function updateHeaderTelemetry() {
   const waveTextEl = document.getElementById("telemetry-wave-text");
   if (waveTextEl) {
     waveTextEl.textContent = `#${getLatestWaveId()}`;
+  }
+
+  const thinkingSelect = document.getElementById("council-thinking-select");
+  if (thinkingSelect) {
+    const lvl = String(session?.config?.thinking_level || "auto").toLowerCase();
+    const valid = ["auto", "off", "low", "medium", "high", "xhigh"].includes(lvl) ? lvl : "auto";
+    thinkingSelect.value = valid;
+    thinkingSelect.disabled = !session || ["COMPLETED", "ARCHIVED", "TERMINATED"].includes(status);
   }
 
   // Firewall pending badge counters
@@ -1855,6 +1883,7 @@ async function handleHotAddSeat() {
   const provider = document.getElementById("hot-add-provider")?.value || "ollama";
   const model_id = document.getElementById("hot-add-model")?.value.trim() || "glm-5.3";
   const role_brief = document.getElementById("hot-add-brief")?.value.trim() || "";
+  const thinking_level = document.getElementById("hot-add-thinking")?.value || "auto";
   const btn = document.getElementById("btn-confirm-hot-add-seat");
 
   if (!role_brief) {
@@ -1869,6 +1898,7 @@ async function handleHotAddSeat() {
       provider,
       model_id,
       role_brief,
+      thinking_level,
     });
     closeAllModals();
     await actions.loadSeats?.();

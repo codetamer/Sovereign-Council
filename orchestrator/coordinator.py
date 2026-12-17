@@ -90,17 +90,17 @@ Your primary mission is to serve as the Starting Coordinator: when the Sovereign
 
 ### Available Control-Plane Tools
 1. `list_models_and_arenas`: Discover configured providers, active model IDs, pricing, and starter arena templates.
-2. `create_council`: Create and auto-start a sovereign council session with validated epistemic seats.
+2. `create_council`: Create and auto-start a sovereign council session with validated epistemic seats and optional default `thinking_level` (`auto`, `off`, `low`, `medium`, `high`, `xhigh`).
 3. `list_councils`: List all council sessions with status, seats, spend, and budget.
-4. `inspect_council`: Retrieve a snapshot of an existing council's progress, board events, and files.
-5. `add_seat`: Hot-add a new epistemic seat to an active council.
+4. `inspect_council`: Complete inspection parity with the Observer — board events, seat states/private thoughts/tool errors/private files (`seat_id` / `include_private_diagnostics`), `/shared/` or `/private/` file reading (`read_file`), pending Risk Firewall approvals, and Git history.
+5. `add_seat`: Hot-add a new epistemic seat to an active council (with optional `thinking_level`).
 6. `remove_seat`: Safely retire an existing seat from a council.
 7. `end_council`: Terminate or gracefully finalize a council session.
-8. `control_council`: Pause, resume, reopen, update budget, or time-travel fork a council.
+8. `control_council`: Full Observer control over council execution — `pause`, `resume`, `step` (N waves), `reopen`, `update_budget`, `fork`, `set_thinking_level` (session or seat), `set_seat_model`, and `resolve_firewall` (`APPROVED`/`REJECTED`).
 9. `drop_data_file`: Inject a reference document or dataset into `/shared/` as `OBSERVER_DATA`.
-10. `relay_user_dm`: Send an off-board private direct message to a specific council seat.
+10. `relay_user_dm`: Message the council with full Observer access — send a private 1-on-1 DM (`target_seat_id`), multi-seat DMs (`target_seats`), OR wake/message the room (`target_seat_id="all"` / `visibility="public"`).
 
-Only invoke governance/inspection tools (`list_councils`, `inspect_council`, `add_seat`, `remove_seat`, `control_council`, `end_council`, `drop_data_file`, `relay_user_dm`) when the Observer asks about or requests changes to an existing session."""
+Note: When the Observer asks you to diagnose stalled/parked seats, inspect private outputs/errors, adjust thinking level or models, approve Firewall items, message or wake seats, or manage a session, execute those actions cleanly with complete transparency. Otherwise, remain strictly dormant (zero tokens) while councils run autonomously."""
 
 
 # =====================================================================
@@ -162,6 +162,12 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                         "description": "Whether to auto-close to COMPLETED when seats hand off without objections.",
                         "default": False,
                     },
+                    "thinking_level": {
+                        "type": "string",
+                        "enum": ["auto", "off", "low", "medium", "high", "xhigh"],
+                        "default": "auto",
+                        "description": "Default reasoning/thinking depth applied to council seats unless overridden per seat.",
+                    },
                     "initial_files": {
                         "type": "object",
                         "description": "Optional mapping of relative file paths to string contents in /shared/.",
@@ -188,16 +194,34 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inspect_council",
-            "description": "Retrieve a compact or detailed snapshot of a council: status, budget, spend, seat roster, recent board events, and shared files.",
+            "description": "Inspect a council thoroughly: status, thinking_level, budget, seats, board events, private thoughts/tool errors, pending firewall queue, git log, and /shared/ or /private/ file contents.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string", "description": "The council session ID."},
                     "detail_level": {
                         "type": "string",
-                        "enum": ["compact", "full"],
+                        "enum": ["compact", "full", "diagnostic"],
                         "default": "compact",
-                        "description": "Amount of detail to return.",
+                        "description": "Amount of detail to return ('diagnostic' includes private seat thoughts/errors, firewall pending queue, and git log).",
+                    },
+                    "seat_id": {
+                        "type": "string",
+                        "description": "Optional seat ID to inspect private thoughts, tool errors, and /private/<seat_id>/ files.",
+                    },
+                    "include_private_diagnostics": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Include private THOUGHT/PASS/SYSTEM_NOTE/TOOL_RESULT error diagnostics across seats.",
+                    },
+                    "read_file": {
+                        "type": "object",
+                        "description": "Optional file to read: {'scope': 'shared'|'private', 'path': '...', 'seat_id': optional}.",
+                        "properties": {
+                            "scope": {"type": "string", "enum": ["shared", "private"]},
+                            "path": {"type": "string"},
+                            "seat_id": {"type": "string"},
+                        },
                     },
                 },
                 "required": ["session_id"],
@@ -217,7 +241,13 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                     "provider": {"type": "string", "description": "Provider name (anthropic, openai, gemini, deepseek, ollama, mock)."},
                     "model_id": {"type": "string", "description": "Model ID to run on the seat."},
                     "role_brief": {"type": "string", "description": "Epistemic role brief for the seat."},
-                    "config": {"type": "object", "description": "Optional seat config (temperature, max_tokens, etc.).", "default": {}},
+                    "config": {"type": "object", "description": "Optional seat config (temperature, max_tokens, thinking_level, etc.).", "default": {}},
+                    "thinking_level": {
+                        "type": "string",
+                        "enum": ["auto", "off", "low", "medium", "high", "xhigh"],
+                        "default": "auto",
+                        "description": "Optional reasoning/thinking depth override for this seat.",
+                    },
                     "onboarding_mode": {"type": "string", "enum": ["full_public", "minimal"], "default": "full_public"},
                 },
                 "required": ["session_id", "display_name", "provider", "model_id", "role_brief"],
@@ -260,14 +290,27 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "control_council",
-            "description": "Control council execution state: pause, resume, reopen, update_budget, or fork.",
+            "description": "Full council management control: pause, resume, step (N waves), reopen, update_budget, fork, set_thinking_level, set_seat_model, or resolve_firewall.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string", "description": "The council session ID."},
-                    "action": {"type": "string", "enum": ["pause", "resume", "reopen", "update_budget", "fork"]},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "pause",
+                            "resume",
+                            "step",
+                            "reopen",
+                            "update_budget",
+                            "fork",
+                            "set_thinking_level",
+                            "set_seat_model",
+                            "resolve_firewall",
+                        ],
+                    },
                     "value": {
-                        "description": "Action parameter (e.g. float budget amount, fork target_seq_id or config object, reopen note).",
+                        "description": "Action parameter (int wave count for step; str or {'thinking_level','seat_id'} for set_thinking_level; {'seat_id','model_id','provider','thinking_level'} for set_seat_model; {'request_id'|'call_id','decision','note'} for resolve_firewall; float budget; fork seq/dict; reopen note).",
                         "anyOf": [
                             {"type": "string"},
                             {"type": "number"},
@@ -300,13 +343,27 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "relay_user_dm",
-            "description": "Send an off-board 1-on-1 private direct message from the Observer to a specific council seat.",
+            "description": "Send a message or private DM on behalf of the Observer: 1-on-1 DM (target_seat_id), multi-seat DM (target_seats), or wake/message the room (target_seat_id='all' or visibility='public').",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string", "description": "The council session ID."},
-                    "target_seat_id": {"type": "string", "description": "The target seat ID."},
-                    "message": {"type": "string", "description": "The private message text."},
+                    "target_seat_id": {
+                        "type": "string",
+                        "description": "Target seat ID, or 'all'/'board' to message & wake the whole council.",
+                    },
+                    "target_seats": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of multiple target seat IDs.",
+                    },
+                    "visibility": {
+                        "type": "string",
+                        "enum": ["private", "public"],
+                        "default": "private",
+                        "description": "'private' for USER_DM (default for single seat) or 'public' for Observer room post.",
+                    },
+                    "message": {"type": "string", "description": "The message text to send."},
                 },
                 "required": ["session_id", "target_seat_id", "message"],
             },
@@ -1666,6 +1723,7 @@ class ControlPlaneCoordinator:
         auto_close_on_handoff: bool = False,
         initial_files: Optional[Dict[str, str]] = None,
         auto_sanitize_minor: bool = True,
+        thinking_level: str = "auto",
     ) -> Dict[str, Any]:
         """Tool 2: Create a new council. Validates through SovereigntyLinter before provisioning."""
         normalized_seats = self._normalize_seats(seats)
@@ -1692,14 +1750,20 @@ class ControlPlaneCoordinator:
         if not self.manager:
             raise RuntimeError("CouncilManager is not configured on Coordinator.")
 
-        runtime = await self.manager.create_council(
-            name=name,
-            objective=clean_objective,
-            budget_usd=budget_usd,
-            seats=normalized_seats,
-            auto_close_on_handoff=auto_close_on_handoff,
-            initial_files=initial_files or {},
-        )
+        create_kwargs: Dict[str, Any] = {
+            "name": name,
+            "objective": clean_objective,
+            "budget_usd": budget_usd,
+            "seats": normalized_seats,
+            "auto_close_on_handoff": auto_close_on_handoff,
+            "initial_files": initial_files or {},
+        }
+        if thinking_level and str(thinking_level).strip().lower() != "auto":
+            mgr_params = inspect.signature(self.manager.create_council).parameters
+            if "config" in mgr_params:
+                create_kwargs["config"] = {"thinking_level": str(thinking_level).strip().lower()}
+
+        runtime = await self.manager.create_council(**create_kwargs)
 
         sid = getattr(runtime, "session_id", str(runtime))
         seats_summary = [
@@ -1719,6 +1783,7 @@ class ControlPlaneCoordinator:
             "name": name,
             "objective": clean_objective,
             "budget_usd": budget_usd,
+            "thinking_level": str(thinking_level or "auto"),
             "seat_count": len(seats_summary),
             "seats": seats_summary,
             "auto_close_on_handoff": auto_close_on_handoff,
@@ -1738,8 +1803,15 @@ class ControlPlaneCoordinator:
             return res
         return []
 
-    async def inspect_council(self, session_id: str, detail_level: str = "compact") -> Dict[str, Any]:
-        """Tool 4: Get compact or detailed snapshot of a council."""
+    async def inspect_council(
+        self,
+        session_id: str,
+        detail_level: str = "compact",
+        seat_id: Optional[str] = None,
+        include_private_diagnostics: bool = False,
+        read_file: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Tool 4: Full Observer-grade snapshot of a council, private diagnostics, firewall & files."""
         if not self.manager:
             return {"error": "CouncilManager not configured"}
 
@@ -1758,32 +1830,126 @@ class ControlPlaneCoordinator:
             sess = await ExecutiveHandoffGenerator._call_storage_method(storage, "get_session", session_id)
             seats = await ExecutiveHandoffGenerator._call_storage_method(storage, "list_seats", session_id) or []
 
-        # Deliverables check off the event loop
         ws_dir = getattr(runtime, "workspace_dir", Path("workspaces") / session_id)
         shared_dir = ws_dir / "shared"
+        private_dir = ws_dir / "private"
+        clean_seat_filter = seat_id.strip().lstrip("@") if seat_id else None
+        diag_mode = detail_level in ("full", "diagnostic") or include_private_diagnostics or bool(clean_seat_filter)
 
-        def _scan_shared_files() -> List[str]:
-            found: List[str] = []
+        def _scan_files_and_read() -> Tuple[List[str], Dict[str, List[str]], Optional[Dict[str, Any]]]:
+            found_shared: List[str] = []
             if shared_dir.exists():
                 for root, dirs, fs in os.walk(shared_dir):
                     dirs[:] = [d for d in dirs if d != ".git"]
                     for f in fs:
-                        found.append(str(Path(root).relative_to(shared_dir) / f))
-            return sorted(found)
+                        found_shared.append(str(Path(root).relative_to(shared_dir) / f))
 
-        files = await asyncio.to_thread(_scan_shared_files)
+            seat_priv_files: Dict[str, List[str]] = {}
+            if clean_seat_filter and (private_dir / clean_seat_filter).is_dir():
+                target_priv = private_dir / clean_seat_filter
+                priv_list: List[str] = []
+                for root, _, fs in os.walk(target_priv):
+                    for f in fs:
+                        priv_list.append(str(Path(root).relative_to(target_priv) / f))
+                seat_priv_files[clean_seat_filter] = sorted(priv_list)[:50]
 
-        # Recent events
+            file_preview: Optional[Dict[str, Any]] = None
+            if isinstance(read_file, dict) and read_file.get("path"):
+                scope = str(read_file.get("scope") or "shared").strip().lower()
+                rel = str(read_file["path"]).strip().lstrip("/")
+                if scope == "private":
+                    target_s = str(read_file.get("seat_id") or clean_seat_filter or "").strip().lstrip("@")
+                    base = (private_dir / target_s).resolve() if target_s else None
+                else:
+                    base = shared_dir.resolve()
+                    if rel.startswith("shared/"):
+                        rel = rel[len("shared/"):]
+                if base and base.exists():
+                    candidate = (base / rel).resolve()
+                    try:
+                        candidate.relative_to(base)
+                        if ".git" in candidate.parts:
+                            file_preview = {"error": "Access to .git internals is blocked."}
+                        elif candidate.is_file():
+                            raw_txt = candidate.read_text(encoding="utf-8", errors="replace")
+                            file_preview = {
+                                "scope": scope,
+                                "path": rel,
+                                "size_bytes": candidate.stat().st_size,
+                                "truncated": len(raw_txt) > 8000,
+                                "content": raw_txt[:8000],
+                            }
+                        else:
+                            file_preview = {"error": f"File not found: {scope}/{rel}"}
+                    except ValueError:
+                        file_preview = {"error": f"Path traversal blocked for '{rel}'."}
+                else:
+                    file_preview = {"error": f"Target directory not found for scope '{scope}'."}
+
+            return sorted(found_shared), seat_priv_files, file_preview
+
+        files, seat_private_files, file_preview = await asyncio.to_thread(_scan_files_and_read)
+
+        # Events & private diagnostics
         events_summary: List[Dict[str, Any]] = []
-        if storage and detail_level == "full":
+        diagnostics: List[Dict[str, Any]] = []
+        if storage and (diag_mode or detail_level in ("full", "diagnostic")):
             evs = await ExecutiveHandoffGenerator._call_storage_method(storage, "get_events", session_id)
-            for e in (evs or [])[-20:]:
-                events_summary.append({
+            ev_list = list(evs or [])
+            recent_slice = ev_list[-40:] if (detail_level == "diagnostic" or include_private_diagnostics or clean_seat_filter) else ev_list[-20:]
+            for e in recent_slice:
+                e_seat = getattr(e, "seat_id", "")
+                e_type = getattr(e, "event_type", "")
+                e_vis = getattr(e, "visibility", "")
+                e_payload = getattr(e, "payload", {}) or {}
+                if clean_seat_filter and e_seat != clean_seat_filter and e_vis == "PRIVATE":
+                    continue
+                summary_item: Dict[str, Any] = {
                     "seq_id": getattr(e, "seq_id", 0),
-                    "seat_id": getattr(e, "seat_id", ""),
-                    "event_type": getattr(e, "event_type", ""),
-                    "visibility": getattr(e, "visibility", ""),
-                })
+                    "wave_id": getattr(e, "wave_id", 0),
+                    "seat_id": e_seat,
+                    "event_type": e_type,
+                    "visibility": e_vis,
+                }
+                if e_vis == "PUBLIC" or e_type in ("BOARD_POST", "OBSERVER_POST", "USER_DM", "SEAT_JOINED", "SEAT_REMOVED"):
+                    msg = str(e_payload.get("message") or e_payload.get("content") or "")
+                    if msg:
+                        summary_item["excerpt"] = msg[:260]
+                if detail_level != "compact":
+                    events_summary.append(summary_item)
+
+                if diag_mode and (e_type in ("PASS", "SYSTEM_NOTE", "ERROR") or (e_type == "TOOL_RESULT" and isinstance(e_payload.get("result"), dict) and e_payload["result"].get("status") == "error") or (e_type == "THOUGHT" and clean_seat_filter and e_seat == clean_seat_filter)):
+                    diag_text = str(
+                        e_payload.get("reason")
+                        or e_payload.get("content")
+                        or (e_payload.get("result", {}).get("output") if isinstance(e_payload.get("result"), dict) else "")
+                        or ""
+                    )
+                    diagnostics.append({
+                        "seq_id": getattr(e, "seq_id", 0),
+                        "wave_id": getattr(e, "wave_id", 0),
+                        "seat_id": e_seat,
+                        "event_type": e_type,
+                        "excerpt": diag_text[-400:] if e_type == "THOUGHT" else diag_text[:400],
+                    })
+
+        # Pending Risk Firewall actions
+        pending_firewall: List[Dict[str, Any]] = []
+        ipc = getattr(runtime, "ipc_broker", None)
+        fw = getattr(ipc, "firewall", None) if ipc else None
+        if fw and hasattr(fw, "list_pending_actions"):
+            try:
+                pending_firewall = fw.list_pending_actions()
+            except Exception:
+                pass
+
+        # Git history in diagnostic mode
+        git_commits: List[Dict[str, Any]] = []
+        if detail_level in ("full", "diagnostic") and hasattr(runtime, "git_ledger") and runtime.git_ledger:
+            try:
+                git_commits = await asyncio.to_thread(runtime.git_ledger.log, max_count=8)
+            except Exception:
+                pass
 
         title = getattr(runtime, "name", session_id)
         status = getattr(sess, "status", None) or getattr(runtime, "status", "UNKNOWN")
@@ -1792,27 +1958,54 @@ class ControlPlaneCoordinator:
         if budget_usd is None:
             budget_usd = getattr(runtime, "budget_usd", 10.0)
         total_cost = getattr(sess, "total_cost_usd", 0.0) if sess else 0.0
+        sess_cfg = getattr(sess, "config", None) or getattr(sess, "config_json", {}) if sess else {}
+        if isinstance(sess_cfg, str):
+            try:
+                sess_cfg = json.loads(sess_cfg)
+            except Exception:
+                sess_cfg = {}
 
-        return {
+        seat_entries = []
+        for s in (seats or []):
+            scfg = getattr(s, "config", None) or getattr(s, "config_json", {})
+            if isinstance(scfg, str):
+                try:
+                    scfg = json.loads(scfg)
+                except Exception:
+                    scfg = {}
+            seat_entries.append({
+                "id": getattr(s, "id", s.get("id") if isinstance(s, dict) else ""),
+                "display_name": getattr(s, "display_name", s.get("display_name") if isinstance(s, dict) else ""),
+                "provider": getattr(s, "provider", s.get("provider", "") if isinstance(s, dict) else ""),
+                "model_id": getattr(s, "model_id", s.get("model_id") if isinstance(s, dict) else ""),
+                "state": getattr(s, "state", s.get("state", "PARKED") if isinstance(s, dict) else "PARKED"),
+                "status": getattr(s, "status", s.get("status", "ACTIVE") if isinstance(s, dict) else "ACTIVE"),
+                "thinking_level": scfg.get("thinking_level", "auto") if isinstance(scfg, dict) else "auto",
+                "cost_usd": getattr(s, "total_cost_usd", s.get("total_cost_usd", 0.0) if isinstance(s, dict) else 0.0),
+            })
+
+        out: Dict[str, Any] = {
             "session_id": session_id,
             "title": title,
             "status": status,
+            "thinking_level": sess_cfg.get("thinking_level", "auto") if isinstance(sess_cfg, dict) else "auto",
             "objective": objective,
             "budget_limit_usd": budget_usd,
             "total_cost_usd": total_cost,
-            "active_seats": [
-                {
-                    "id": getattr(s, "id", s.get("id") if isinstance(s, dict) else ""),
-                    "display_name": getattr(s, "display_name", s.get("display_name") if isinstance(s, dict) else ""),
-                    "model_id": getattr(s, "model_id", s.get("model_id") if isinstance(s, dict) else ""),
-                    "status": getattr(s, "status", s.get("status", "ACTIVE") if isinstance(s, dict) else "ACTIVE"),
-                    "cost_usd": getattr(s, "total_cost_usd", s.get("total_cost_usd", 0.0) if isinstance(s, dict) else 0.0),
-                }
-                for s in (seats or [])
-            ],
+            "active_seats": seat_entries,
             "shared_files": files,
             "recent_events": events_summary,
+            "pending_firewall": pending_firewall,
         }
+        if diagnostics:
+            out["private_diagnostics"] = diagnostics[-20:]
+        if seat_private_files:
+            out["seat_private_files"] = seat_private_files
+        if git_commits:
+            out["git_commits"] = git_commits
+        if file_preview is not None:
+            out["file_preview"] = file_preview
+        return out
 
     async def add_seat(
         self,
@@ -1823,6 +2016,7 @@ class ControlPlaneCoordinator:
         role_brief: str,
         config: Optional[Dict[str, Any]] = None,
         onboarding_mode: str = "full_public",
+        thinking_level: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Tool 5: Hot-add an epistemic seat. Validates brief through SovereigntyLinter."""
         # Enforce Sovereignty Linter
@@ -1836,13 +2030,17 @@ class ControlPlaneCoordinator:
         if not self.manager:
             raise RuntimeError("CouncilManager is not configured on Coordinator.")
 
+        merged_cfg = dict(config or {})
+        if thinking_level and str(thinking_level).strip():
+            merged_cfg["thinking_level"] = str(thinking_level).strip().lower()
+
         result = await self.manager.add_seat(
             session_id=session_id,
             display_name=display_name,
             provider=provider,
             model_id=model_id,
             role_brief=role_brief,
-            config=config or {},
+            config=merged_cfg,
             onboarding_mode=onboarding_mode,
         )
         return {"status": "seat_added", "result": result}
@@ -1911,42 +2109,95 @@ class ControlPlaneCoordinator:
         session_id: str,
         target_seat_id: str,
         message: str,
+        target_seats: Optional[List[str]] = None,
+        visibility: str = "private",
     ) -> Dict[str, Any]:
-        """Tool 10: Relay private off-board direct message to a seat."""
+        """Tool 10: Relay private DM(s) OR public Observer board broadcast/wakeup across the council."""
         if not self.manager:
             raise RuntimeError("CouncilManager is not configured on Coordinator.")
 
-        if hasattr(self.manager, "relay_user_dm"):
-            sent = await self.manager.relay_user_dm(session_id, target_seat_id, message)
-            if sent is False:
-                return {
-                    "status": "error",
-                    "error": f"Failed to relay DM to seat '{target_seat_id}' in council '{session_id}' (council or active seat not found).",
-                    "session_id": session_id,
-                    "target_seat_id": target_seat_id,
-                }
-        else:
-            runtime = self.manager.get_council(session_id)
-            if asyncio.iscoroutine(runtime):
-                runtime = await runtime
-            if not runtime and hasattr(self.manager, "ensure_runtime"):
-                runtime = await self.manager.ensure_runtime(session_id)
-            if not runtime:
-                raise ValueError(f"Council '{session_id}' not found.")
-            clean_target = target_seat_id.lstrip("@")
-            if hasattr(runtime.engine, "is_seat_removed") and runtime.engine.is_seat_removed(session_id, clean_target):
-                return {
-                    "status": "error",
-                    "error": f"Seat '{clean_target}' has been removed from council '{session_id}'.",
-                    "session_id": session_id,
-                    "target_seat_id": clean_target,
-                }
-            await runtime.engine.send_user_dm(session_id, target_seat_id, message)
+        clean_target = (target_seat_id or "").strip().lstrip("@")
+        vis_norm = (visibility or "private").strip().lower()
+
+        # Broadcast / wake entire council or specific peers publicly when requested
+        if clean_target.lower() in ("all", "board", "*") or vis_norm == "public":
+            mentions: List[str] = []
+            if target_seats:
+                mentions = [str(s).strip().lstrip("@") for s in target_seats if str(s).strip()]
+            elif clean_target.lower() not in ("all", "board", "*", ""):
+                mentions = [clean_target]
+
+            if hasattr(self.manager, "broadcast_message"):
+                ok = await self.manager.broadcast_message(session_id, message, mentions=mentions)
+                if not ok:
+                    return {
+                        "status": "error",
+                        "error": f"Council '{session_id}' not found for broadcast.",
+                        "session_id": session_id,
+                    }
+            else:
+                runtime = self.manager.get_council(session_id)
+                if asyncio.iscoroutine(runtime):
+                    runtime = await runtime
+                if not runtime:
+                    raise ValueError(f"Council '{session_id}' not found.")
+                await runtime.engine.broadcast_observer_post(session_id, message, mentions=mentions)
+
+            return {
+                "status": "broadcasted",
+                "visibility": "public",
+                "session_id": session_id,
+                "target_seats": mentions or ["all"],
+                "message": message,
+            }
+
+        # Multi-seat or comma-separated private DMs
+        targets = (
+            [str(s).strip().lstrip("@") for s in target_seats if str(s).strip()]
+            if target_seats
+            else [t.strip().lstrip("@") for t in clean_target.split(",") if t.strip()]
+        )
+        if not targets:
+            targets = [clean_target]
+
+        delivered: List[str] = []
+        failed: List[str] = []
+        for tgt in targets:
+            if hasattr(self.manager, "relay_user_dm"):
+                sent = await self.manager.relay_user_dm(session_id, tgt, message)
+                if sent is False:
+                    failed.append(tgt)
+                else:
+                    delivered.append(tgt)
+            else:
+                runtime = self.manager.get_council(session_id)
+                if asyncio.iscoroutine(runtime):
+                    runtime = await runtime
+                if not runtime and hasattr(self.manager, "ensure_runtime"):
+                    runtime = await self.manager.ensure_runtime(session_id)
+                if not runtime:
+                    raise ValueError(f"Council '{session_id}' not found.")
+                if hasattr(runtime.engine, "is_seat_removed") and runtime.engine.is_seat_removed(session_id, tgt):
+                    failed.append(tgt)
+                else:
+                    await runtime.engine.send_user_dm(session_id, tgt, message)
+                    delivered.append(tgt)
+
+        if not delivered:
+            return {
+                "status": "error",
+                "error": f"Failed to relay DM to seat(s) {failed} in council '{session_id}' (council or active seat not found).",
+                "session_id": session_id,
+                "target_seat_id": target_seat_id,
+            }
 
         return {
             "status": "relayed",
+            "visibility": "private",
             "session_id": session_id,
-            "target_seat_id": target_seat_id,
+            "target_seat_id": delivered[0] if len(delivered) == 1 else "multiple",
+            "delivered_seats": delivered,
+            "failed_seats": failed,
             "message": message,
         }
 
@@ -1979,6 +2230,7 @@ class ControlPlaneCoordinator:
                     auto_close_on_handoff=bool(args.get("auto_close_on_handoff", False)),
                     initial_files=args.get("initial_files"),
                     auto_sanitize_minor=True,
+                    thinking_level=args.get("thinking_level", "auto"),
                 )
 
             elif tool_name == "list_councils":
@@ -1988,6 +2240,9 @@ class ControlPlaneCoordinator:
                 return await self.inspect_council(
                     session_id=args["session_id"],
                     detail_level=args.get("detail_level", "compact"),
+                    seat_id=args.get("seat_id"),
+                    include_private_diagnostics=bool(args.get("include_private_diagnostics", False)),
+                    read_file=args.get("read_file"),
                 )
 
             elif tool_name == "add_seat":
@@ -1999,6 +2254,7 @@ class ControlPlaneCoordinator:
                     role_brief=args["role_brief"],
                     config=args.get("config"),
                     onboarding_mode=args.get("onboarding_mode", "full_public"),
+                    thinking_level=args.get("thinking_level"),
                 )
 
             elif tool_name == "remove_seat":
@@ -2034,6 +2290,8 @@ class ControlPlaneCoordinator:
                     session_id=args["session_id"],
                     target_seat_id=args["target_seat_id"],
                     message=args["message"],
+                    target_seats=args.get("target_seats"),
+                    visibility=args.get("visibility", "private"),
                 )
 
             else:
@@ -2107,12 +2365,17 @@ class ControlPlaneCoordinator:
             try:
                 snap = await self.inspect_council(active_session_id)
                 if isinstance(snap, dict) and "error" not in snap:
+                    seat_brief_lines = ", ".join(
+                        f"{s['id']}({s['display_name']}:{s.get('state', 'PARKED')}:{s.get('thinking_level', 'auto')})"
+                        for s in snap.get("active_seats", [])
+                        if s.get("status", "ACTIVE") == "ACTIVE"
+                    )
                     system_prompt += (
                         f"\n\n[Active Council Snapshot: {active_session_id}]\n"
-                        f"Status: {snap.get('status')}\n"
+                        f"Status: {snap.get('status')} | Thinking Level: {snap.get('thinking_level', 'auto')}\n"
                         f"Objective: {snap.get('objective')}\n"
                         f"Budget: ${snap.get('total_cost_usd', 0.0):.4f} / ${snap.get('budget_limit_usd', 10.0):.2f}\n"
-                        f"Active Seats: {len(snap.get('active_seats', []))}\n"
+                        f"Active Seats: {seat_brief_lines or len(snap.get('active_seats', []))}\n"
                     )
             except Exception:
                 pass
@@ -2146,7 +2409,7 @@ class ControlPlaneCoordinator:
                 system_prompt=system_prompt,
                 messages=messages_payload,
                 tools=CONTROL_PLANE_TOOLS,
-                config={"temperature": 0.25, "max_tokens": 4096},
+                config={"temperature": 0.25, "max_tokens": 16384},
             )
 
             total_cost_usd += float(getattr(response, "cost_usd", 0.0) or 0.0)

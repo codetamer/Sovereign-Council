@@ -84,7 +84,7 @@ No external build step, no `alert()` / `confirm()` dialogs, zero circular module
     - `actions.openSharedFileInDeck(path)`, `actions.reloadStageIframe()`
     - `actions.renderInteractionGraph()`, `actions.updateTimelineSlider()`, `actions.selectGitCommit(sha, obj)`
 - **`api.js`**:
-  - `import * as api from "./api.js"` (all REST calls are named exports: `getSessions`, `getSession`, `createSession`, `pauseSession`, `resumeSession`, `stepSession`, `forkSession`, `resolveHandoff`, `getSessionStats`, `getSeats`, `hotAddSeat`, `hotRemoveSeat`, `getSeatMind`, `getSeatFiles`, `getSeatFileContent`, `getSeatFilePreview`, `sendSeatDm`, `getEvents`, `broadcastMessage`, `getSharedTree`, `getSharedFile`, `getSharedFilePreview`, `getSharedTools`, `getGitLog`, `getGitDiff`, `getPendingFirewall`, `getFirewallAudit`, `decideFirewall`, `getArenas`, `launchArena`, `getModelsCatalog`, `getCoordinatorHistory`, `sendCoordinatorMessage`, `fetchFilePreview`).
+  - `import * as api from "./api.js"` (all REST calls are named exports: `getSessions`, `getSession`, `createSession`, `pauseSession`, `resumeSession`, `stepSession`, `forkSession`, `resolveHandoff`, `getSessionStats`, `getSeats`, `hotAddSeat`, `hotRemoveSeat`, `setThinkingLevel`, `getSeatMind`, `getSeatFiles`, `getSeatFileContent`, `getSeatFilePreview`, `sendSeatDm`, `getEvents`, `broadcastMessage`, `getSharedTree`, `getSharedFile`, `getSharedFilePreview`, `getSharedTools`, `getGitLog`, `getGitDiff`, `getPendingFirewall`, `getFirewallAudit`, `decideFirewall`, `getArenas`, `launchArena`, `getModelsCatalog`, `getCoordinatorHistory`, `sendCoordinatorMessage`, `fetchFilePreview`).
 - **`utils.js`**:
   - `escapeHtml(str)`, `stripAnsi(str)`, `formatTime(isoStr)`, `formatCurrency(usd, decimals)`
   - `getSeatColor(seatId)`, `getAvatarEmoji(text)`
@@ -101,7 +101,7 @@ No external build step, no `alert()` / `confirm()` dialogs, zero circular module
 - Toolbar: `#god-bar`, `#btn-brand-studio`, `#btn-council-switcher`, `#current-council-label`, `#council-switcher-menu`, `#switcher-active-list`, `#switcher-review-list`, `#switcher-paused-list`, `#switcher-archived-list`, `#btn-new-session`, `#btn-arenas-modal`, `#toolbar-council-group`, `#btn-play-pause`, `#btn-step`, `#btn-more-menu`, `#council-more-menu`, `#btn-fork-modal`, `#btn-more-hot-add`, `#btn-more-stage-popout`, `#btn-telemetry-popover`, `#bwrap-indicator`, `#live-spend-val`, `#budget-limit-val`, `#telemetry-popover`, `#session-status-pill`, `#session-status-text`, `#telemetry-sandbox-text`, `#telemetry-spend-detail`, `#spend-bar-fill`, `#telemetry-tokens-text`, `#telemetry-wave-text`, `#firewall-pill`, `#fw-pending-count`, `#fw-nav-badge`, `#btn-coordinator-toggle`, `#coord-status-dot`, `#god-coord-dormancy`, `#coord-badge`
 - Mind Drawer: `#mind-drawer-overlay`, `#mind-drawer`, `#drawer-seat-avatar`, `#drawer-seat-name`, `#drawer-seat-details`, `#btn-close-drawer`, `.drawer-tab[data-dtab]`, `#dtab-thoughts`, `#drawer-thoughts-list`, `#dtab-files`, `#btn-refresh-private-files`, `#private-files-list`, `#private-preview-path`, `#private-preview-content`, `#dtab-dm`, `#drawer-dm-history`, `#dm-input-text`, `#btn-send-dm`
 - Coordinator Drawer: `#coordinator-drawer-overlay`, `#coordinator-drawer`, `#coord-drawer-title`, `#coord-drawer-sub`, `#btn-coord-history-refresh`, `#btn-close-coordinator`, `#coord-drawer-dot`, `#coord-session-focus`, `#coord-drawer-dormancy-badge`, `#coordinator-chat-stream`, `#coordinator-petitions-container`, `#coordinator-input`, `#btn-send-coordinator`, `.quick-prompt-btn`
-- Modals: `#arenas-modal`, `#provider-readiness-banner`, `#arenas-cards-grid`, `#new-session-modal`, `#new-session-title`, `#new-session-objective`, `#new-session-budget`, `#btn-confirm-create-session`, `#fork-modal`, `#fork-target-seq`, `#fork-session-title`, `#btn-confirm-fork`, `#hot-add-seat-modal`, `#hot-add-name`, `#hot-add-provider`, `#hot-add-model`, `#hot-add-models-list`, `#hot-add-brief`, `#btn-confirm-hot-add-seat`, `#reopen-council-modal`, `#reopen-note-input`, `#btn-confirm-reopen`, `.modal-close-btn`
+- Modals: `#arenas-modal`, `#provider-readiness-banner`, `#arenas-cards-grid`, `#new-session-modal`, `#new-session-title`, `#new-session-objective`, `#new-session-budget`, `#btn-confirm-create-session`, `#fork-modal`, `#fork-target-seq`, `#fork-session-title`, `#btn-confirm-fork`, `#hot-add-seat-modal`, `#hot-add-name`, `#hot-add-provider`, `#hot-add-model`, `#hot-add-models-list`, `#hot-add-thinking`, `#hot-add-brief`, `#btn-confirm-hot-add-seat`, `#reopen-council-modal`, `#reopen-note-input`, `#btn-confirm-reopen`, `.modal-close-btn`
 
 **Required Exports (`js/chrome.js`):**
 ```js
@@ -132,7 +132,7 @@ export function closeAllModals()
 
 ### Track B: `studio` (`css/studio.css`, `js/studio.js`)
 **Owned DOM IDs:**
-- `#view-studio`, `#studio-coord-status-pill`, `#studio-coord-status-text`, `#studio-coord-model-text`, `#studio-budget-input`, `#studio-prompt-input`, `.studio-example-chip`, `#btn-studio-arenas`, `#btn-studio-manual`, `#btn-studio-drawer`, `#btn-studio-architect`, `#studio-cast-stage`, `#studio-sessions-section`, `#studio-sessions-count`, `#btn-studio-refresh-sessions`, `#studio-sessions-grid`
+- `#view-studio`, `#studio-coord-status-pill`, `#studio-coord-status-text`, `#studio-coord-model-text`, `#studio-thinking-select`, `#studio-budget-input`, `#studio-prompt-input`, `.studio-example-chip`, `#btn-studio-arenas`, `#btn-studio-manual`, `#btn-studio-drawer`, `#btn-studio-architect`, `#studio-cast-stage`, `#studio-sessions-section`, `#studio-sessions-count`, `#btn-studio-refresh-sessions`, `#studio-sessions-grid`
 
 **Required Exports (`js/studio.js`):**
 ```js
@@ -144,7 +144,7 @@ export function clearStudioAutoEnterTimer()
 
 ### Track C: `deck` (`css/deck.css`, `js/deck.js`)
 **Owned DOM IDs:**
-- `#view-deck`, `#left-roster`, `#roster-seat-count`, `#btn-hot-add-seat-trigger`, `#btn-refresh-roster`, `#seats-list`, `#current-wave-number`
+- `#view-deck`, `#left-roster`, `#roster-seat-count`, `#btn-hot-add-seat-trigger`, `#btn-refresh-roster`, `#seats-list`, `#council-thinking-select`, `#current-wave-number`
 - `#center-board`, `.filter-chip[data-filter]`, `#toggle-whisper-radar`, `#chk-autoscroll`, `#btn-clear-feed`, `#closing-banner`, `#closing-banner-icon`, `#closing-banner-title`, `#closing-banner-counter`, `#closing-banner-desc`, `#closing-banner-actions`, `#btn-banner-view-handoff`, `#btn-banner-accept`, `#btn-banner-reopen`, `#board-feed`, `#observer-broadcast-bar`, `#broadcast-mention-target`, `#broadcast-input`, `#btn-send-broadcast`
 - `#right-stage`, `.stage-tab[data-tab]`, `#stage-actions-bar`, `#btn-stage-reload`, `#btn-stage-popout`, `#tab-stage-view`, `#stage-iframe`, `#tab-files-view`, `#btn-refresh-tree`, `#shared-tree-list`, `#preview-filepath`, `#btn-copy-file`, `#preview-content`
 
