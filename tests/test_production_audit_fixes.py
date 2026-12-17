@@ -970,3 +970,61 @@ async def test_coordinator_full_management_dm_broadcast_and_diagnostics():
         finally:
             await mgr.shutdown_all()
 
+
+# ---------------------------------------------------------------------------
+# 9. Cold-Restart Recovery of RUNNING Councils with Parked Seats
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_startup_recovery_pauses_stalled_running_with_no_interrupted_seats():
+    """Verify RUNNING sessions with wave > 0 and all seats PARKED recover as PAUSED (not phantom RUNNING) and wake cleanly on resume."""
+    from orchestrator.manager import CouncilManager
+
+    with tempfile.TemporaryDirectory(prefix="rec_") as td:
+        base_dir = Path(td)
+        ws_dir = base_dir / "ws"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+
+        mgr1 = CouncilManager(base_dir=base_dir, workspaces_dir=ws_dir)
+        rt = await mgr1.create_council(
+            name="Stalled Running Recovery",
+            objective="Recover stalled running council honestly as PAUSED and resume on Play.",
+            seats=[{"id": "seat_1", "display_name": "Alpha", "provider": "mock", "model_id": "mock-v1"}],
+            start_immediately=False,
+        )
+        sid = rt.session_id
+        # Simulate Wave 1 completed and all seats PARKED while DB session status remained RUNNING at shutdown
+        await rt.storage.log_event(
+            session_id=sid,
+            wave_id=1,
+            seat_id="seat_1",
+            event_type="BOARD_POST",
+            visibility="PUBLIC",
+            payload={"message": "Wave 1 complete."},
+        )
+        await rt.storage.update_seat_state("seat_1", "PARKED", session_id=sid)
+        await rt.storage.update_session_status("RUNNING", session_id=sid)
+        await mgr1.shutdown_all()
+        # Simulate crash where SQLite row stayed RUNNING while all seats were already PARKED
+        await rt.storage.update_session_status("RUNNING", session_id=sid)
+
+        # Boot fresh manager
+        mgr2 = CouncilManager(base_dir=base_dir, workspaces_dir=ws_dir)
+        try:
+            await mgr2.startup_recovery()
+            rec_rt = mgr2.get_council(sid)
+            assert rec_rt is not None
+            sess_rec = await rec_rt.storage.get_session(sid)
+            assert sess_rec is not None
+            assert sess_rec.status == "PAUSED"
+            assert rec_rt.metadata["status"] == "PAUSED"
+
+            # Explicit resume wakes parked seats cleanly
+            await mgr2.resume_council(sid)
+            await asyncio.sleep(0.15)
+            assert rec_rt.metadata["status"] == "RUNNING" or (await rec_rt.storage.get_session(sid)).status in ("RUNNING", "QUIET_PARKED")
+        finally:
+            await mgr2.shutdown_all()
+
+

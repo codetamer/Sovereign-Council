@@ -1864,7 +1864,17 @@ class CouncilManager:
                         if status == "RUNNING":
                             if interrupted:
                                 runtime.engine.queue_seat_wake(sid, interrupted)
-                            await runtime.engine.start_session(sid)
+                                await runtime.engine.start_session(sid)
+                            elif runtime.engine._current_wave_ids.get(sid, 0) == 0:
+                                # Fresh Tick-0 council that never ran its initial blind opening yet
+                                await runtime.engine.start_session(sid)
+                            else:
+                                # All seats were idle/PARKED across restart: mark PAUSED so Play/Resume cleanly wakes them
+                                await runtime.storage.update_session_status("PAUSED", session_id=sid)
+                                runtime.metadata["status"] = "PAUSED"
+                                if sid in runtime.engine._pause_events:
+                                    runtime.engine._pause_events[sid].clear()
+                                status = "PAUSED"
                         elif status == "CLOSING_WINDOW":
                             if sid not in runtime.engine._pause_events:
                                 runtime.engine._pause_events[sid] = asyncio.Event()
@@ -2070,6 +2080,50 @@ class CouncilManager:
     # Graceful Shutdown
     # --------------------------------------------------------------------------
 
+    async def _suspend_council_on_shutdown(self, session_id: str) -> None:
+        """Suspend an active council runtime on server shutdown without marking it COMPLETED."""
+        runtime = self.get_council(session_id)
+        if not runtime:
+            return
+        runtime.is_shutting_down = True
+        try:
+            # Stop queuing new waves without clobbering AWAITING_REVIEW/COMPLETED/TERMINATED DB states
+            if session_id in runtime.engine._pause_events:
+                runtime.engine._pause_events[session_id].clear()
+            timer = runtime.engine._coalesce_timer_tasks.pop(session_id, None)
+            if timer and not timer.done():
+                timer.cancel()
+
+            wave_lock = runtime.engine._active_wave_locks.get(session_id)
+            if wave_lock and wave_lock.locked():
+                try:
+                    async with asyncio.timeout(5.0):
+                        async with wave_lock:
+                            pass
+                except (asyncio.TimeoutError, TimeoutError):
+                    logger.warning(f"Session {session_id} shutdown wait timed out after 5s.")
+                except Exception:
+                    pass
+
+            await self._cancel_and_await_session_tasks(runtime, session_id)
+            if hasattr(runtime.sandbox_runner, "kill_session_processes"):
+                try:
+                    await runtime.sandbox_runner.kill_session_processes(session_id)
+                except Exception:
+                    pass
+
+            # Only downgrade active RUNNING sessions to PAUSED on clean server shutdown;
+            # preserve PAUSED, AWAITING_REVIEW, CLOSING_WINDOW, BUDGET_PAUSED, COMPLETED, etc.
+            sess = await runtime.storage.get_session(session_id)
+            if sess and getattr(sess, "status", "") == "RUNNING":
+                await runtime.storage.update_session_status("PAUSED", session_id=session_id)
+                runtime.metadata["status"] = "PAUSED"
+        finally:
+            try:
+                await runtime.ipc_broker.close()
+            except Exception as e:
+                logger.warning(f"Error closing ipc_broker for {session_id} during shutdown: {e}")
+
     async def shutdown_all(self) -> None:
         """Graceful shutdown of all active councils and MCP servers on SIGINT/SIGTERM."""
         logger.info(
@@ -2077,7 +2131,7 @@ class CouncilManager:
         )
         try:
             tasks = [
-                self.end_council(sid, mode="graceful", generate_debrief=False)
+                self._suspend_council_on_shutdown(sid)
                 for sid in list(self.councils.keys())
             ]
             if tasks:
