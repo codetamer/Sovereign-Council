@@ -68,6 +68,7 @@ Your primary mission is to serve as the Starting Coordinator: when the Sovereign
    - Call `list_models_and_arenas` to inspect `configured_providers` and `active_configured_models` (plus optional arena patterns).
 2. Grounded Objective:
    - Formulate a clear, grounded `objective` specifying WHAT to produce/solve and concrete acceptance criteria (with verifiable artifacts in `/workspace/shared/`).
+   - For multi-file software, game, or empirical research builds, include concrete grounding deliverables inside the `objective` (without prescribing seat workflow/turn order): a shared `STATUS.md` verification/gate ledger, a fast boot-smoke verification check before commit/handoff, positive-control verification ("prove a check can fail") for adversarial auditors, and live `/stage/<session_id>/` Chromium visual/UX acceptance verification for interactive web apps.
 3. Diverse Epistemic Cast (3–5 Seats):
    - Select 3–5 complementary epistemic lenses (e.g., Systems Architect, Adversarial Red-Teamer, Formal/Empirical Validator, Domain Synthesizer).
    - Select diverse model families from providers whose `configured` status is `true`—prioritizing configured providers such as Ollama Cloud model families (`glm-5.3`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `gemma4:31b`, `mistral-large-4`) when `ollama` is configured, or configured Anthropic/OpenAI/Gemini/DeepSeek models. Only use `mock` (`mock-model`) when zero live providers are configured.
@@ -96,7 +97,7 @@ Your primary mission is to serve as the Starting Coordinator: when the Sovereign
 5. `add_seat`: Hot-add a new epistemic seat to an active council (with optional `thinking_level`).
 6. `remove_seat`: Safely retire an existing seat from a council.
 7. `end_council`: Terminate or gracefully finalize a council session.
-8. `control_council`: Full Observer control over council execution — `pause`, `resume`, `step` (N waves), `reopen`, `update_budget`, `fork`, `set_thinking_level` (session or seat), `set_seat_model`, and `resolve_firewall` (`APPROVED`/`REJECTED`).
+8. `control_council`: Full Observer control over council execution — `pause`, `resume`, `step` (N waves), `reopen`, `update_budget`, `fork`, `set_thinking_level` (session or seat), `set_seat_model`, `resolve_firewall` (`APPROVED`/`REJECTED`), and `update_config` (`max_tool_steps_per_turn` `4..64`).
 9. `drop_data_file`: Inject a reference document or dataset into `/shared/` as `OBSERVER_DATA`.
 10. `relay_user_dm`: Message the council with full Observer access — send a private 1-on-1 DM (`target_seat_id`), multi-seat DMs (`target_seats`), OR wake/message the room (`target_seat_id="all"` / `visibility="public"`).
 
@@ -290,7 +291,7 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "control_council",
-            "description": "Full council management control: pause, resume, step (N waves), reopen, update_budget, fork, set_thinking_level, set_seat_model, or resolve_firewall.",
+            "description": "Full council management control: pause, resume, step (N waves), reopen, update_budget, fork, set_thinking_level, set_seat_model, resolve_firewall, or update_config.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -307,10 +308,11 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                             "set_thinking_level",
                             "set_seat_model",
                             "resolve_firewall",
+                            "update_config",
                         ],
                     },
                     "value": {
-                        "description": "Action parameter (int wave count for step; str or {'thinking_level','seat_id'} for set_thinking_level; {'seat_id','model_id','provider','thinking_level'} for set_seat_model; {'request_id'|'call_id','decision','note'} for resolve_firewall; float budget; fork seq/dict; reopen note).",
+                        "description": "Action parameter (int wave count for step; str or {'thinking_level','seat_id'} for set_thinking_level; {'seat_id','model_id','provider','thinking_level'} for set_seat_model; {'request_id'|'call_id','decision','note'} for resolve_firewall; {'max_tool_steps_per_turn': int} for update_config; float budget; fork seq/dict; reopen note).",
                         "anyOf": [
                             {"type": "string"},
                             {"type": "number"},

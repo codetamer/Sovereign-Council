@@ -74,6 +74,19 @@ def _allocate_log_file(logs_dir: Path, seq_id: int) -> Path:
         return candidate
 
 
+def _sha256_matches(expected: str, actual: str) -> bool:
+    """Compare SHA-256 digests with safe >=8-char lowercase hex prefix matching."""
+    exp = (expected or "").strip().lower()
+    act = (actual or "").strip().lower()
+    if not exp or not act:
+        return exp == act
+    if exp == act:
+        return True
+    if len(exp) >= 8 and all(c in "0123456789abcdef" for c in exp):
+        return act.startswith(exp)
+    return False
+
+
 class SecurityError(Exception):
     """Raised when an operation attempts to breach filesystem boundaries."""
     pass
@@ -459,19 +472,19 @@ def _raw_tool_definitions() -> List[Dict[str, Any]]:
         },
         {
             "name": "post_board",
-            "concise_description": "Post public message to the council board. Empty mentions wakes whole council; specific mentions wake only those seats.",
-            "detailed_description": "Broadcasts a public message to the shared council board. Empty mentions or '@all' wakes the entire council. Populated mentions (e.g. ['seat_2']) wakes only the targeted seats immediately, though all seats still see the post in public history.",
+            "concise_description": "Post public message to the council board. Tag @observer/@coordinator for 0-peer-wake upward reports.",
+            "detailed_description": "Broadcasts a public message to the shared council board. Empty mentions or '@all' wakes the entire council. Populated mentions (e.g. ['seat_2']) wakes only the targeted seats. Tag '@observer' or '@coordinator' (without peer seats or '@all') to address the human/coordinator cleanly without waking any council members.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message": {
                         "type": "string",
-                        "description": "Public markdown message to post.",
+                        "description": "Public markdown message to post. Keep posts concise with decisions, SHAs, and repro commands; put verbose logs in files.",
                     },
                     "mentions": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Optional list of seat IDs (e.g. ['seat_2']) or '@all' to wake immediately. Empty wakes all seats.",
+                        "description": "Optional list of seat IDs (e.g. ['seat_2']), '@observer'/'@coordinator' (wakes 0 peers), or '@all'. Empty untargeted posts wake all peers.",
                         "default": [],
                     },
                 },
@@ -702,6 +715,11 @@ def _raw_tool_definitions() -> List[Dict[str, Any]]:
                         "type": "integer",
                         "description": "Maximum execution duration in seconds (default: 15, max: 60).",
                         "default": 15,
+                    },
+                    "exclusive_perf": {
+                        "type": "boolean",
+                        "description": "Acquire an exclusive host barrier pausing concurrent sandboxes during timing/perf benchmarks (default: false).",
+                        "default": False,
                     },
                 },
                 "required": ["cmd"],
@@ -1036,8 +1054,8 @@ def execute_write_file(
         # - If file does not exist and non-empty base_sha256 was provided, conflict!
         conflict = False
         if file_exists and not force:
-            conflict = (expected_sha != existing_sha)
-        elif expected_sha and expected_sha != existing_sha:
+            conflict = not _sha256_matches(expected_sha, existing_sha)
+        elif expected_sha and not _sha256_matches(expected_sha, existing_sha):
             conflict = True
 
         if conflict:
@@ -1123,7 +1141,7 @@ def execute_patch_file(
         current_sha256 = compute_text_sha256(current_content)
 
         # Conflict check
-        if expected_sha and expected_sha != current_sha256:
+        if expected_sha and not _sha256_matches(expected_sha, current_sha256):
             return make_error_payload(
                 "CONFLICT",
                 f"File '{rel_path}' hash mismatch. Expected {expected_sha}, found {current_sha256}.",
@@ -1305,7 +1323,7 @@ def execute_git_inspect(
         else:
             return make_error_payload("INVALID_ARGUMENT", "git blame requires a target file.")
     elif action == "show":
-        cmd.extend(["show"])
+        cmd.extend(["show", "--stat", "--patch"])
         if target_args:
             cmd.extend(target_args)
     elif action == "status":
@@ -1444,6 +1462,7 @@ def _build_runner_kwargs(
     timeout_sec: int,
     seq_id: int,
     session_id: Optional[str],
+    exclusive_perf: bool = False,
 ) -> Dict[str, Any]:
     run_kwargs: Dict[str, Any] = {
         "seat_id": seat_id,
@@ -1461,6 +1480,8 @@ def _build_runner_kwargs(
             run_kwargs["workspace_dir"] = workspace_dir
         if session_id is not None and (accepts_kwargs or "session_id" in sig.parameters):
             run_kwargs["session_id"] = session_id
+        if exclusive_perf and (accepts_kwargs or "exclusive_perf" in sig.parameters):
+            run_kwargs["exclusive_perf"] = True
     except (TypeError, ValueError):
         pass
     return run_kwargs
@@ -1475,6 +1496,7 @@ def execute_run_command(
     sandbox_runner: Optional[Any] = None,
     seq_id: int = 0,
     session_id: Optional[str] = None,
+    exclusive_perf: bool = False,
 ) -> Dict[str, Any]:
     """Execute command inside ephemeral sandbox runner with 140-line spillover."""
     if not cmd or not str(cmd).strip():
@@ -1489,7 +1511,15 @@ def execute_run_command(
     if sandbox_runner is not None and hasattr(sandbox_runner, "run"):
         try:
             run_kwargs = _build_runner_kwargs(
-                sandbox_runner.run, workspace_dir, seat_id, cmd, cwd_scope, timeout_sec, seq_id, session_id
+                sandbox_runner.run,
+                workspace_dir,
+                seat_id,
+                cmd,
+                cwd_scope,
+                timeout_sec,
+                seq_id,
+                session_id,
+                exclusive_perf=exclusive_perf,
             )
             res = sandbox_runner.run(**run_kwargs)
             return _normalize_runner_result(res)
@@ -1949,6 +1979,7 @@ def dispatch_tool(
                 sandbox_runner=sandbox_runner,
                 seq_id=seq_id,
                 session_id=session_id,
+                exclusive_perf=bool(args.get("exclusive_perf", False)),
             )
 
         elif tool_name == "inspect_image":

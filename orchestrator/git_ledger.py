@@ -457,7 +457,7 @@ class GitLedger:
                 return "Repository not initialized."
 
             safe_sha = self._validate_ref(commit_sha, "commit_sha")
-            args = ["show", safe_sha]
+            args = ["show", "--stat", "--patch", safe_sha]
             if file_path:
                 rel_fp = self._normalize_path(file_path)
                 args.extend(["--", rel_fp])

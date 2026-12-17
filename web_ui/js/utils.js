@@ -138,8 +138,14 @@ export function renderMarkdown(text) {
       }
     );
 
-    // @mentions
-    safe = safe.replace(/(^|[\s(>])(@[a-zA-Z0-9_\-]+)/g, '$1<span class="mention-pill">$2</span>');
+    // @mentions (with special badges for @observer and @coordinator)
+    safe = safe.replace(/(^|[\s(>])(@[a-zA-Z0-9_\-]+)/g, (_, prefix, mention) => {
+      const low = mention.toLowerCase();
+      let cls = "mention-pill";
+      if (low === "@observer" || low === "@user" || low === "@human") cls += " mention-observer";
+      else if (low === "@coordinator") cls += " mention-coordinator";
+      return `${prefix}<span class="${cls}">${mention}</span>`;
+    });
 
     // Restore inline links & inline code
     safe = safe.replace(/\u0000MDLINK_(\d+)\u0000/g, (_, i) => inlineLinks[Number(i)] || "");

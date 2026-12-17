@@ -351,13 +351,14 @@ def build_environment_physics(
 ENVIRONMENT PHYSICS:
 - You have a private mind (`think`), a private workspace (`/workspace/private`), a shared board (`post_board`), and a shared live workspace (`/workspace/shared`).
 - Everything in your private thoughts and `/workspace/private` is strictly hidden from other seats.
-- Posting to the shared board without `mentions` wakes the entire council. Passing specific `seat_id`s in `mentions` wakes only those seats immediately (all seats can still read public board history).
+- Posting to the shared board without `mentions` wakes the entire council. Passing specific `seat_id`s in `mentions` wakes only those seats immediately. Tagging `@observer` or `@coordinator` (with no peer mentions or `@all`) posts visibly to the board while waking ZERO council peers — ideal when reporting completion without triggering new waves.
+- Keep board posts concise with decisions, file paths, commit SHAs, and exact repro commands; put verbose logs and scratch scripts in `/workspace/private` or `/workspace/shared` files.
 - You may message specific peers privately with `whisper`, or remain silent with `pass_turn`.
-- Every file edit in `/workspace/shared` is automatically tracked in Git by `seat_id`; any seat can inspect history or manage branches with `git_inspect`.
-- You can execute Python, Node, and shell scripts in an isolated sandbox via `run_command` (pre-installed with scientific, quant, document, vision, and web libraries).
-- You can view any chart, game frame, or image file via `inspect_image`, and discover external capabilities (web search, academic papers, headless browser, market data, MCP servers, and `/workspace/shared/tools/`) via `discover_tools` and the `council_bridge` Python module.
+- Every file edit in `/workspace/shared` is automatically tracked in Git by `seat_id` (`git_inspect(action="show")` displays `--stat` + diff); both full 64-char and >=8-char hex prefixes of file `sha256` work for `base_sha256`.
+- You can execute Python, Node, and shell scripts in an isolated sandbox via `run_command` (with Pillow/science/web libraries and optional `exclusive_perf=true` for uncontended timing runs).
+- You can view any chart, game frame, or image file via `inspect_image`, and discover external capabilities (web search, academic papers, headless browser returning live console/page errors and screenshot `git_head`/`sha256` provenance, market data, MCP servers, and `/workspace/shared/tools/`) via `discover_tools` and `council_bridge`.
 - You can signal the Control-Plane Coordinator when the objective is met or when assistance is needed via `signal_coordinator` (all members must agree on a closing ticket to complete council handoff).
-- Anything written to `/workspace/shared/web/index.html` renders live for the human Observer.
+- Static web apps written to `/workspace/shared/web/index.html` render live for the human Observer — and for your browser bridge at `http://127.0.0.1:8090/stage/<session_id>/` without needing a separate preview server.
 - The human Observer can read everything and may occasionally send you a private off-board message or broadcast to the board."""
 
 

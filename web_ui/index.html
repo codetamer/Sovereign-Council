@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sovereign Council</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0c0f'/%3E%3Cpath d='M32 10 L51 21 V43 L32 54 L13 43 V21 Z' fill='none' stroke='%230a84ff' stroke-width='4.5'/%3E%3Ccircle cx='32' cy='32' r='7' fill='%2330d158'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/ui/css/tokens.css?v=5" />
-  <link rel="stylesheet" href="/ui/style.css?v=5" />
-  <link rel="stylesheet" href="/ui/css/chrome.css?v=5" />
-  <link rel="stylesheet" href="/ui/css/studio.css?v=5" />
-  <link rel="stylesheet" href="/ui/css/deck.css?v=5" />
-  <link rel="stylesheet" href="/ui/css/views.css?v=5" />
+  <link rel="stylesheet" href="/ui/css/tokens.css?v=6" />
+  <link rel="stylesheet" href="/ui/style.css?v=6" />
+  <link rel="stylesheet" href="/ui/css/chrome.css?v=6" />
+  <link rel="stylesheet" href="/ui/css/studio.css?v=6" />
+  <link rel="stylesheet" href="/ui/css/deck.css?v=6" />
+  <link rel="stylesheet" href="/ui/css/views.css?v=6" />
 </head>
 <body>
   <!-- ========================================================================= -->
@@ -119,6 +119,10 @@
             <div class="telemetry-pop-row">
               <span class="telemetry-pop-label">Current Wave</span>
               <span id="telemetry-wave-text" class="mono-num">#1</span>
+            </div>
+            <div class="telemetry-pop-row">
+              <label for="telemetry-tool-steps-input" class="telemetry-pop-label">Max Tool Steps / Turn</label>
+              <input id="telemetry-tool-steps-input" class="form-input telemetry-steps-input mono-num" type="number" min="4" max="64" step="1" value="32" title="Max tool steps a seat may run per wave turn (4–64)" />
             </div>
             <button id="firewall-pill" class="telemetry-fw-link" type="button">
               <span>Risk Firewall Approvals</span>
@@ -769,6 +773,6 @@
   <!-- Non-blocking Apple Toast Stack -->
   <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
 
-  <script type="module" src="/ui/js/main.js?v=5"></script>
+  <script type="module" src="/ui/js/main.js?v=6"></script>
 </body>
 </html>

@@ -344,7 +344,7 @@ class CouncilManager:
                 raise ValueError(f"Council session '{sid}' already exists.")
 
             session_cfg, fw_policy = normalize_session_config(config)
-            max_tool_steps = max(1, int(session_cfg.get("max_tool_steps_per_turn", 16) or 16))
+            max_tool_steps = max(4, min(64, int(session_cfg.get("max_tool_steps_per_turn", 32) or 32)))
             raw_debounce = session_cfg.get("debounce_ms", 2000.0)
             debounce_ms = float(raw_debounce if raw_debounce is not None else 2000.0)
 
@@ -1470,10 +1470,58 @@ class CouncilManager:
                 "resolved_in_memory": resolved,
             }
 
+        elif act in ("update_config", "set_tool_steps"):
+            updates = dict(value) if isinstance(value, dict) else {"max_tool_steps_per_turn": value}
+            return await self.update_session_config(session_id=session_id, updates=updates)
+
         else:
             raise ValueError(
-                f"Unknown control action: '{action}'. Allowed: pause, resume, step, reopen, update_budget, fork, set_thinking_level, set_seat_model, resolve_firewall."
+                f"Unknown control action: '{action}'. Allowed: pause, resume, step, reopen, update_budget, fork, set_thinking_level, set_seat_model, resolve_firewall, update_config."
             )
+
+    async def update_session_config(
+        self,
+        session_id: str,
+        updates: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Update mutable runtime session config (e.g. max_tool_steps_per_turn, thinking_level)."""
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+        sess = await runtime.storage.get_session(session_id)
+        raw_cfg = getattr(sess, "config", None) or getattr(sess, "config_json", {}) if sess else {}
+        if isinstance(raw_cfg, str):
+            try:
+                raw_cfg = json.loads(raw_cfg)
+            except Exception:
+                raw_cfg = {}
+        sess_cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+
+        if "max_tool_steps_per_turn" in updates and updates["max_tool_steps_per_turn"] is not None:
+            try:
+                steps_val = max(4, min(64, int(updates["max_tool_steps_per_turn"])))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("max_tool_steps_per_turn must be an integer between 4 and 64.") from exc
+            sess_cfg["max_tool_steps_per_turn"] = steps_val
+            runtime.engine.max_tool_steps_per_turn = steps_val
+
+        if "thinking_level" in updates and updates["thinking_level"] is not None:
+            sess_cfg["thinking_level"] = normalize_thinking_level(updates["thinking_level"])
+
+        await runtime.storage.update_session(session_id=session_id, config=sess_cfg)
+        runtime.metadata["config"] = sess_cfg
+        self._broadcast_event(session_id, {
+            "type": "SESSION_CONFIG_UPDATED",
+            "session_id": session_id,
+            "thinking_level": sess_cfg.get("thinking_level", "auto"),
+            "max_tool_steps_per_turn": sess_cfg.get("max_tool_steps_per_turn", runtime.engine.max_tool_steps_per_turn),
+            "config": sess_cfg,
+        })
+        return {
+            "status": "success",
+            "session_id": session_id,
+            "config": sess_cfg,
+        }
 
     async def update_thinking_level(
         self,
@@ -1928,7 +1976,7 @@ class CouncilManager:
             return None
 
         session_cfg, fw_policy = normalize_session_config(getattr(sess, "config", None))
-        max_tool_steps = max(1, int(session_cfg.get("max_tool_steps_per_turn", 16) or 16))
+        max_tool_steps = max(4, min(64, int(session_cfg.get("max_tool_steps_per_turn", 32) or 32)))
         raw_debounce = session_cfg.get("debounce_ms", 2000.0)
         debounce_ms = float(raw_debounce if raw_debounce is not None else 2000.0)
 

@@ -41,6 +41,7 @@ import asyncio
 import hashlib
 import datetime
 import ipaddress
+import posixpath
 import threading
 import xml.etree.ElementTree as ET
 from enum import Enum
@@ -119,6 +120,7 @@ async def _validate_public_url(
     url: str,
     allow_loopback: bool = False,
     allowed_loopback_ports: Optional[Set[int]] = None,
+    allowed_loopback_stage_session: Optional[str] = None,
     skip_dns_on_failure: bool = False,
 ) -> Optional[str]:
     """Validate URL scheme and resolved IPs against SSRF targets."""
@@ -136,9 +138,21 @@ async def _validate_public_url(
     if host in ("metadata.google.internal", "metadata", "169.254.169.254") or host.endswith(".internal") or host.endswith(".local"):
         return f"Blocked internal/metadata hostname '{host}'."
 
+    def _is_permitted_self_stage() -> bool:
+        if not allow_loopback or not allowed_loopback_stage_session:
+            return False
+        raw_path = unquote(parsed.path or "/")
+        if ".." in raw_path.split("/"):
+            return False
+        norm_path = posixpath.normpath(raw_path)
+        stage_prefix = f"/stage/{allowed_loopback_stage_session}"
+        return norm_path == stage_prefix or norm_path.startswith(stage_prefix + "/")
+
     if host == "localhost" or host.endswith(".localhost"):
         if not allow_loopback:
             return f"Blocked loopback hostname '{host}'."
+        if _is_permitted_self_stage():
+            return None
         if allowed_loopback_ports is not None and port not in allowed_loopback_ports:
             return f"Loopback port {port} is not an active permitted preview port."
         return None
@@ -148,8 +162,9 @@ async def _validate_public_url(
         err = _check_ip_ssrf(ip, allow_loopback=allow_loopback)
         if err:
             return err
-        if ip.is_loopback and allowed_loopback_ports is not None and port not in allowed_loopback_ports:
-            return f"Loopback port {port} is not an active permitted preview port."
+        if ip.is_loopback and not _is_permitted_self_stage():
+            if allowed_loopback_ports is not None and port not in allowed_loopback_ports:
+                return f"Loopback port {port} is not an active permitted preview port."
         return None
     except ValueError:
         pass
@@ -177,8 +192,9 @@ async def _validate_public_url(
         err = _check_ip_ssrf(ip, allow_loopback=allow_loopback)
         if err:
             return f"Hostname '{host}' resolves to blocked IP: {err}"
-        if ip.is_loopback and allowed_loopback_ports is not None and port not in allowed_loopback_ports:
-            return f"Loopback port {port} is not an active permitted preview port."
+        if ip.is_loopback and not _is_permitted_self_stage():
+            if allowed_loopback_ports is not None and port not in allowed_loopback_ports:
+                return f"Loopback port {port} is not an active permitted preview port."
 
     return None
 
@@ -1755,37 +1771,89 @@ class BrowserHandler:
         workspace_dir: Path,
         preview_handler: Optional["PreviewHandler"] = None,
         allow_local_preview: bool = True,
+        session_id: Optional[str] = None,
     ):
         self.workspace_dir = Path(workspace_dir)
         self.preview_handler = preview_handler
         self.allow_local_preview = allow_local_preview
+        self.session_id = session_id
         self._playwright = None
         self._browser = None
         self._context = None
         self._page = None
         self._initialized = False
         self._lock = asyncio.Lock()
+        self._console_errors: List[Dict[str, str]] = []
+        self._page_errors: List[str] = []
 
-    def _loopback_policy(self) -> Tuple[bool, Optional[Set[int]]]:
-        """Determine whether loopback URLs are permitted and on which ports."""
+    def _attach_page_listeners(self, page: Any) -> None:
+        """Capture browser console errors/warnings and uncaught page exceptions."""
+        def _on_console(msg: Any) -> None:
+            try:
+                mtype = str(getattr(msg, "type", "") or "").lower()
+                if mtype in ("error", "warning"):
+                    self._console_errors.append({
+                        "type": mtype,
+                        "text": str(getattr(msg, "text", "") or "")[:500],
+                    })
+                    if len(self._console_errors) > 50:
+                        self._console_errors = self._console_errors[-50:]
+            except Exception:
+                pass
+
+        def _on_pageerror(err: Any) -> None:
+            try:
+                self._page_errors.append(str(err)[:500])
+                if len(self._page_errors) > 50:
+                    self._page_errors = self._page_errors[-50:]
+            except Exception:
+                pass
+
+        try:
+            page.on("console", _on_console)
+            page.on("pageerror", _on_pageerror)
+        except Exception:
+            pass
+
+    def _read_shared_git_head(self) -> Optional[str]:
+        shared_dir = (self.workspace_dir / "shared").resolve()
+        if not (shared_dir / ".git").exists():
+            return None
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(shared_dir),
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.strip() or None
+        except Exception:
+            pass
+        return None
+
+    def _loopback_policy(self) -> Tuple[bool, Optional[Set[int]], Optional[str]]:
+        """Determine whether loopback URLs are permitted and on which ports / self-stage path."""
         if os.environ.get("PYTEST_CURRENT_TEST"):
-            return True, None
+            return True, None, self.session_id
         if not self.allow_local_preview:
-            return False, None
-        if self.preview_handler is not None:
-            ports = self.preview_handler.active_ports()
-            return bool(ports), ports
-        return False, None
+            return False, None, None
+        ports: Set[int] = self.preview_handler.active_ports() if self.preview_handler is not None else set()
+        if ports or self.session_id:
+            return True, ports, self.session_id
+        return False, None, None
 
     async def _validate_browser_url_async(self, url: str) -> Optional[str]:
         err = self._validate_browser_url(url)
         if err:
             return err
-        allow_loopback, allowed_ports = self._loopback_policy()
+        allow_loopback, allowed_ports, stage_sid = self._loopback_policy()
         return await _validate_public_url(
             url,
             allow_loopback=allow_loopback,
             allowed_loopback_ports=allowed_ports,
+            allowed_loopback_stage_session=stage_sid,
         )
 
     async def _route_ssrf_guard(self, route: Any) -> None:
@@ -1799,11 +1867,12 @@ class BrowserHandler:
         if scheme not in ("http", "https"):
             await route.abort("blockedbyclient")
             return
-        allow_loopback, allowed_ports = self._loopback_policy()
+        allow_loopback, allowed_ports, stage_sid = self._loopback_policy()
         err = await _validate_public_url(
             req_url,
             allow_loopback=allow_loopback,
             allowed_loopback_ports=allowed_ports,
+            allowed_loopback_stage_session=stage_sid,
         )
         if err:
             logger.warning("Playwright SSRF guard blocked %s: %s", req_url, err)
@@ -1846,6 +1915,7 @@ class BrowserHandler:
                         self._page = await self._context.new_page()
                     else:
                         self._page = await self._browser.new_page(viewport={"width": 1280, "height": 800})
+                    self._attach_page_listeners(self._page)
                 except Exception:
                     self._initialized = False
             if self._initialized:
@@ -1879,6 +1949,7 @@ class BrowserHandler:
             )
             await self._context.route("**/*", self._route_ssrf_guard)
             self._page = await self._context.new_page()
+            self._attach_page_listeners(self._page)
             self._initialized = True
         except Exception as e:
             logger.warning(f"Playwright browser initialization failed: {e}")
@@ -1898,6 +1969,8 @@ class BrowserHandler:
             return {"url": url, "status": 0, "title": "", "error": err}
 
         async with self._lock:
+            self._console_errors.clear()
+            self._page_errors.clear()
             await self._ensure_browser()
             if self._page:
                 try:
@@ -1909,6 +1982,8 @@ class BrowserHandler:
                         "status": status,
                         "title": title,
                         "engine": "playwright",
+                        "console_errors": list(self._console_errors[-20:]),
+                        "page_errors": list(self._page_errors[-20:]),
                     }
                 except Exception as e:
                     if os.environ.get("PYTEST_CURRENT_TEST") and not force_live:
@@ -2029,9 +2104,25 @@ class BrowserHandler:
                     "text": text,
                     "char_count": len(text),
                     "truncated": truncated,
+                    "console_errors": list(self._console_errors[-20:]),
+                    "page_errors": list(self._page_errors[-20:]),
                 }
             except Exception as e:
                 return {"url": self._page.url if self._page else "", "selector": selector, "text": "", "error": str(e)}
+
+    async def get_console(self, clear: bool = False) -> Dict[str, Any]:
+        """Return captured browser console error/warning entries and uncaught page errors."""
+        async with self._lock:
+            res = {
+                "url": self._page.url if self._page else "",
+                "console_errors": list(self._console_errors),
+                "page_errors": list(self._page_errors),
+                "error_count": len([c for c in self._console_errors if c.get("type") == "error"]) + len(self._page_errors),
+            }
+            if clear:
+                self._console_errors.clear()
+                self._page_errors.clear()
+            return res
 
     async def evaluate(self, expression: str) -> Dict[str, Any]:
         """Evaluate JavaScript expression on the currently loaded page."""
@@ -2091,14 +2182,34 @@ class BrowserHandler:
 
         async with self._lock:
             await self._ensure_browser()
+            git_head = await asyncio.to_thread(self._read_shared_git_head)
             if self._page:
                 try:
                     await self._page.screenshot(path=str(dest_path), full_page=full_page)
+                    page_url = self._page.url or ""
+                    # Embed Git/URL provenance cleanly into PNG tEXt metadata when Pillow is available
+                    try:
+                        from PIL import Image, PngImagePlugin
+                        meta = PngImagePlugin.PngInfo()
+                        if git_head:
+                            meta.add_text("council_git_head", git_head)
+                        if page_url:
+                            meta.add_text("council_url", page_url)
+                        with Image.open(dest_path) as im:
+                            im.save(dest_path, pnginfo=meta)
+                    except Exception:
+                        pass
+                    raw_bytes = dest_path.read_bytes()
                     return {
                         "path": str(dest_path),
                         "workspace_path": sandbox_path,
                         "scope": scope,
-                        "size_bytes": dest_path.stat().st_size,
+                        "size_bytes": len(raw_bytes),
+                        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                        "git_head": git_head,
+                        "url": page_url,
+                        "console_errors": list(self._console_errors[-20:]),
+                        "page_errors": list(self._page_errors[-20:]),
                         "engine": "playwright",
                     }
                 except Exception as e:
@@ -2112,6 +2223,11 @@ class BrowserHandler:
             "workspace_path": sandbox_path,
             "scope": scope,
             "size_bytes": len(png_1x1),
+            "sha256": hashlib.sha256(png_1x1).hexdigest(),
+            "git_head": git_head,
+            "url": "",
+            "console_errors": list(self._console_errors[-20:]),
+            "page_errors": list(self._page_errors[-20:]),
             "engine": "simulated_png",
         }
 
@@ -2399,8 +2515,9 @@ class MarketHandler:
 class PreviewHandler:
     """Managed local preview server manager (per-seat tracking, sterile env, shared cwd)."""
 
-    def __init__(self, workspace_dir: Optional[Path] = None):
+    def __init__(self, workspace_dir: Optional[Path] = None, session_id: Optional[str] = None):
         self.workspace_dir = Path(workspace_dir) if workspace_dir else None
+        self.session_id = session_id
         self.process: Optional[asyncio.subprocess.Process] = None
         self.cmd: str = ""
         self.port: int = 8765
@@ -2468,6 +2585,54 @@ class PreviewHandler:
             shared_dir = (self.workspace_dir / "shared").resolve()
             shared_dir.mkdir(parents=True, exist_ok=True)
             cwd_path = str(shared_dir)
+
+            # Translate container /workspace/shared/... or /shared/... path args cleanly to host shared_dir
+            def _map_container_path(raw_val: str) -> Optional[str]:
+                val = raw_val.strip()
+                if val.startswith(("/workspace/private", "/private")):
+                    raise ValueError("Private workspace paths cannot be served via preview server.")
+                rel: Optional[str] = None
+                if val in ("/workspace/shared", "/shared"):
+                    rel = "."
+                elif val.startswith("/workspace/shared/"):
+                    rel = val[len("/workspace/shared/"):] or "."
+                elif val.startswith("/shared/"):
+                    rel = val[len("/shared/"):] or "."
+                if rel is None:
+                    return None
+                candidate = (shared_dir / rel).resolve()
+                try:
+                    candidate.relative_to(shared_dir)
+                except ValueError as err:
+                    raise ValueError(f"Preview path '{val}' escapes /shared/ workspace.") from err
+                return str(candidate)
+
+            translated_tokens: List[str] = []
+            try:
+                for tok in tokens:
+                    if "=" in tok and tok.startswith("-"):
+                        flag, flag_val = tok.split("=", 1)
+                        mapped = _map_container_path(flag_val)
+                        translated_tokens.append(f"{flag}={mapped}" if mapped is not None else tok)
+                    else:
+                        mapped = _map_container_path(tok)
+                        translated_tokens.append(mapped if mapped is not None else tok)
+            except ValueError as ve:
+                return {"status": "ERROR", "error": str(ve)}
+            tokens = translated_tokens
+
+            # Safe default loopback bind for stdlib `python -m http.server`
+            if (
+                len(tokens) >= 3
+                and Path(tokens[0]).name.startswith("python")
+                and "-m" in tokens
+                and "http.server" in tokens
+                and "--bind" not in tokens
+                and "-b" not in tokens
+                and not any(t.startswith("--bind=") for t in tokens)
+            ):
+                tokens.extend(["--bind", "127.0.0.1"])
+
             if clean_seat != "default":
                 logs_dir = (self.workspace_dir / "private" / clean_seat / ".logs").resolve()
             else:
@@ -2506,15 +2671,18 @@ class PreviewHandler:
             self.cmd = cmd
             self.port = port
             self.start_time = now
-            return {
+            res_payload: Dict[str, Any] = {
                 "status": "RUNNING",
                 "seat_id": clean_seat,
                 "pid": proc.pid,
                 "port": port,
-                "url": f"http://localhost:{port}",
+                "url": f"http://127.0.0.1:{port}",
                 "cmd": cmd,
                 "log_path": str(log_path) if log_path else None,
             }
+            if self.session_id:
+                res_payload["stage_url"] = f"/stage/{self.session_id}/"
+            return res_payload
         except Exception as e:
             return {"status": "ERROR", "error": str(e)}
         finally:
@@ -2568,11 +2736,15 @@ class PreviewHandler:
     def status(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
         info: Optional[Dict[str, Any]] = None
         clean_seat: Optional[str] = None
+        stage_url = f"/stage/{self.session_id}/" if self.session_id else None
         if seat_id is not None:
             clean_seat = seat_id.strip().lstrip("@")
             info = self._seat_processes.get(clean_seat)
             if info is None:
-                return {"running": False, "seat_id": clean_seat, "port": self.port}
+                out = {"running": False, "seat_id": clean_seat, "port": self.port}
+                if stage_url:
+                    out["stage_url"] = stage_url
+                return out
         elif self._seat_processes:
             info = next(iter(self._seat_processes.values()))
 
@@ -2583,20 +2755,29 @@ class PreviewHandler:
         if proc:
             if proc.returncode is None:
                 uptime = round(time.time() - start_time, 1)
-                return {
+                out = {
                     "running": True,
                     "pid": proc.pid,
                     "port": port,
                     "uptime_sec": uptime,
-                    "url": f"http://localhost:{port}",
+                    "url": f"http://127.0.0.1:{port}",
                 }
-            return {
+                if stage_url:
+                    out["stage_url"] = stage_url
+                return out
+            out = {
                 "running": False,
                 "pid": proc.pid,
                 "port": port,
                 "exit_code": proc.returncode,
             }
-        return {"running": False, "port": port}
+            if stage_url:
+                out["stage_url"] = stage_url
+            return out
+        out = {"running": False, "port": port}
+        if stage_url:
+            out["stage_url"] = stage_url
+        return out
 
 
 # =====================================================================
@@ -2630,8 +2811,12 @@ class IPCBroker:
         self.firewall = ExecutionRiskFirewall(firewall_policy)
 
         # Handlers
-        self.preview_handler = PreviewHandler(self.workspace_dir)
-        self.browser_handler = BrowserHandler(self.workspace_dir, preview_handler=self.preview_handler)
+        self.preview_handler = PreviewHandler(self.workspace_dir, session_id=self.session_id)
+        self.browser_handler = BrowserHandler(
+            self.workspace_dir,
+            preview_handler=self.preview_handler,
+            session_id=self.session_id,
+        )
         self.search_handler = SearchHandler()
         self.fetch_handler = FetchHandler(browser_handler=self.browser_handler)
         self.papers_handler = PapersHandler(self.papers_dir)
@@ -3207,6 +3392,8 @@ class IPCBroker:
                 )
             elif action == "evaluate":
                 return await self.browser_handler.evaluate(expression=args.get("expression", "null"))
+            elif action == "get_console":
+                return await self.browser_handler.get_console(clear=bool(args.get("clear", False)))
 
         elif module == "market":
             if action == "get_ohlcv":

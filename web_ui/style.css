@@ -626,6 +626,16 @@ select.form-input option {
   background: var(--accent-blue-tint);
 }
 
+.mention-pill.mention-observer {
+  color: #5eead4;
+  background: rgba(48, 209, 88, 0.14);
+}
+
+.mention-pill.mention-coordinator {
+  color: #d896ff;
+  background: var(--accent-purple-tint);
+}
+
 /* Empty & Utility */
 .empty-state {
   padding: 24px 16px;

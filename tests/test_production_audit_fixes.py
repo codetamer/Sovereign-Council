@@ -1028,3 +1028,257 @@ async def test_startup_recovery_pauses_stalled_running_with_no_interrupted_seats
             await mgr2.shutdown_all()
 
 
+# ---------------------------------------------------------------------------
+# 10. Non-Waking @observer & @coordinator Mentions + Clean Stop Semantics
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_non_waking_observer_and_coordinator_mentions(tmp_path: Path):
+    """Verify @observer / @coordinator board posts wake 0 peers unless peer seats or @all are tagged."""
+    ws = tmp_path / "ws_obs"
+    (ws / "shared").mkdir(parents=True)
+    for s in ("seat_1", "seat_2", "seat_3"):
+        (ws / "private" / s).mkdir(parents=True)
+    st = AsyncStorage(str(ws / "council.db"), session_id="sess_obs")
+    await st.init_db()
+    await st.create_session(id="sess_obs", title="Mention Routing", objective="Route cleanly", budget_limit_usd=5.0)
+    await st.upsert_seat(SeatRecord("seat_1", "sess_obs", "Architect", "mock", "m1", "Role 1"))
+    await st.upsert_seat(SeatRecord("seat_2", "sess_obs", "Auditor", "mock", "m1", "Role 2"))
+    await st.upsert_seat(SeatRecord("seat_3", "sess_obs", "Stylist", "mock", "m1", "Role 3"))
+
+    broadcasts: List[Dict[str, Any]] = []
+
+    async def capture_bcast(ev: Dict[str, Any]) -> None:
+        broadcasts.append(ev)
+
+    engine = CouncilEngine(workspace_dir=ws, storage=st, event_broadcaster=capture_bcast)
+    seats = await st.list_seats("sess_obs")
+    seat_infos = [engine._to_seat_info(s) for s in seats]
+
+    # 1. queue_seat_wake drops non-seat control mentions while keeping real seats
+    engine.queue_seat_wake("sess_obs", ["@observer", "coordinator", "user", "human", "@all", "@seat_2"])
+    queued = engine._coalesce_queues.get("sess_obs", set())
+    assert queued == {"seat_2"}
+    engine._coalesce_queues.pop("sess_obs", None)
+    if "sess_obs" in engine._coalesce_timer_tasks:
+        engine._coalesce_timer_tasks.pop("sess_obs").cancel()
+
+    # 2. Explicit mentions=['@observer'] -> 0 peer wakes
+    bounce_t, posted = await engine._publish_board_post(
+        session_id="sess_obs",
+        wave_id=1,
+        seat_id="seat_1",
+        message="My review section is complete.",
+        raw_mentions=["@observer"],
+        seat_infos=seat_infos,
+        cost_kwargs={"charge_cost": False},
+    )
+    assert bounce_t is None and posted is True
+    assert engine._coalesce_queues.get("sess_obs", set()) == set()
+
+    # 3. Prose-only '@coordinator @observer' -> 0 peer wakes + emits COORDINATOR_MENTION badge
+    bounce_t2, posted2 = await engine._publish_board_post(
+        session_id="sess_obs",
+        wave_id=1,
+        seat_id="seat_1",
+        message="Reporting done to @coordinator and @observer cleanly.",
+        raw_mentions=[],
+        seat_infos=seat_infos,
+        cost_kwargs={"charge_cost": False},
+    )
+    assert bounce_t2 is None and posted2 is True
+    assert engine._coalesce_queues.get("sess_obs", set()) == set()
+    assert any(b.get("type") == "COORDINATOR_MENTION" for b in broadcasts)
+
+    # 4. Mixed '@observer @seat_2' -> wakes ONLY seat_2 (not seat_3!)
+    bounce_t3, posted3 = await engine._publish_board_post(
+        session_id="sess_obs",
+        wave_id=1,
+        seat_id="seat_1",
+        message="FYI @observer — please verify @seat_2.",
+        raw_mentions=[],
+        seat_infos=seat_infos,
+        cost_kwargs={"charge_cost": False},
+    )
+    assert bounce_t3 is None and posted3 is True
+    assert engine._coalesce_queues.get("sess_obs", set()) == {"seat_2"}
+    if "sess_obs" in engine._coalesce_timer_tasks:
+        engine._coalesce_timer_tasks.pop("sess_obs").cancel()
+
+
+# ---------------------------------------------------------------------------
+# 11. Self-Stage SSRF Guard, Preview Path Translation & Screenshot Provenance
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_self_stage_ssrf_scope_and_preview_translation_and_screenshot_provenance(monkeypatch):
+    """Verify BrowserHandler self-stage SSRF normalization, PreviewHandler path translation, and screenshot provenance."""
+    from orchestrator.ipc_broker import BrowserHandler, PreviewHandler, _validate_public_url
+    from bridge_sdk.council_bridge import CouncilBridge, PreviewClient
+
+    # Force production loopback behavior (override PYTEST_CURRENT_TEST permissive branch inside BrowserHandler)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    with tempfile.TemporaryDirectory(prefix="pv_") as td:
+        ws = Path(td)
+        shared_web = ws / "shared" / "web"
+        shared_web.mkdir(parents=True)
+        (shared_web / "index.html").write_text("<h1>Live</h1>", encoding="utf-8")
+
+        gl = GitLedger(ws / "shared")
+        gl.auto_init()
+        head_sha = gl.auto_commit(seat_id="seat_1", message="Init web stage")
+
+        preview = PreviewHandler(ws, session_id="sess_stage1")
+        browser = BrowserHandler(ws, preview_handler=preview, allow_local_preview=True, session_id="sess_stage1")
+
+        # 1. Self-stage URL permitted; traversal / api / foreign stage blocked cleanly
+        assert await browser._validate_browser_url_async("http://127.0.0.1:8090/stage/sess_stage1/index.html") is None
+        assert await browser._validate_browser_url_async("http://127.0.0.1:8090/stage/sess_stage1/../../api/sessions") is not None
+        assert await browser._validate_browser_url_async("http://127.0.0.1:8090/api/sessions") is not None
+        assert await browser._validate_browser_url_async("http://127.0.0.1:8090/stage/other_sess/index.html") is not None
+        # Direct _validate_public_url check with session scoping
+        assert await _validate_public_url(
+            "http://127.0.0.1:8090/stage/sess_stage1/game.js",
+            allow_loopback=True,
+            allowed_loopback_ports=set(),
+            allowed_loopback_stage_session="sess_stage1",
+        ) is None
+
+        # 2. PreviewHandler blocks private escape and translates /workspace/shared/web -> host shared/web + 127.0.0.1 bind
+        bad_priv = await preview.start("python3 -m http.server 8877 --directory /workspace/private/secret", port=8877, seat_id="seat_1")
+        assert bad_priv["status"] == "ERROR"
+
+        started = await preview.start("python3 -m http.server 8878 --directory /workspace/shared/web", port=8878, seat_id="seat_1")
+        try:
+            assert started["status"] == "RUNNING"
+            assert started.get("stage_url") == "/stage/sess_stage1/"
+            assert started.get("url") == "http://127.0.0.1:8878"
+            st_info = preview.status(seat_id="seat_1")
+            assert st_info.get("running") is True
+            assert st_info.get("stage_url") == "/stage/sess_stage1/"
+        finally:
+            await preview.stop(seat_id="seat_1")
+
+        # 3. Screenshot returns git_head, sha256, size_bytes, console_errors, page_errors
+        shot = await browser.screenshot(path="proof.png", seat_id="seat_1")
+        assert shot["git_head"] == head_sha
+        assert len(shot["sha256"]) == 64
+        assert shot["size_bytes"] > 0
+        assert isinstance(shot["console_errors"], list)
+        assert isinstance(shot["page_errors"], list)
+
+        # 4. PreviewClient.start bumps socket timeout >= 70.0s past 60s firewall wait
+        seen_timeouts: List[Any] = []
+        bridge = CouncilBridge(socket_path=str(ws / "run" / "dummy.sock"), timeout=60.0)
+        with patch.object(bridge, "send_request", side_effect=lambda *a, **kw: (seen_timeouts.append(kw.get("timeout")), {"status": "RUNNING"})[1]):
+            PreviewClient(bridge).start("python3 -m http.server 8879", port=8879)
+        assert seen_timeouts and seen_timeouts[0] >= 70.0
+        await browser.close()
+
+
+# ---------------------------------------------------------------------------
+# 12. SHA-256 Prefix Match, Exclusive Perf Lock, Live Tool Steps & Pillow
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_sha256_prefix_and_exclusive_perf_and_live_tool_steps_config(monkeypatch):
+    """Verify >=8-hex base_sha256 matching, Pillow + exclusive_perf barrier, git show --stat, and /config updates."""
+    import PIL
+    from orchestrator.main import get_council_manager
+
+    assert PIL.__version__
+
+    with tempfile.TemporaryDirectory(prefix="t12_") as td:
+        base_dir = Path(td)
+        ws_dir = base_dir / "ws"
+        ws_dir.mkdir(parents=True)
+        shared = ws_dir / "shared"
+        shared.mkdir()
+        (ws_dir / "private" / "seat_1").mkdir(parents=True)
+
+        gl = GitLedger(shared)
+        gl.auto_init()
+
+        # 1. >=8-hex base_sha256 prefix matching in write_file and patch_file; <8 rejected
+        w1 = dispatch_tool(
+            ws_dir, "seat_1", "write_file",
+            {"scope": "shared", "path": "notes.md", "content": "line 1\n", "base_sha256": ""},
+            git_ledger=gl,
+        )
+        assert w1["status"] == "success"
+        full_sha = w1["sha256"]
+
+        # Short (<8) prefix rejected as CONFLICT
+        bad_patch = dispatch_tool(
+            ws_dir, "seat_1", "patch_file",
+            {"scope": "shared", "path": "notes.md", "search": "line 1", "replace": "line 2", "base_sha256": full_sha[:6]},
+            git_ledger=gl,
+        )
+        assert bad_patch["status"] == "error" and bad_patch["code"] == "CONFLICT"
+
+        # 8-char prefix succeeds
+        ok_patch = dispatch_tool(
+            ws_dir, "seat_1", "patch_file",
+            {"scope": "shared", "path": "notes.md", "search": "line 1", "replace": "line 2", "base_sha256": full_sha[:8]},
+            git_ledger=gl,
+        )
+        assert ok_patch["status"] == "success"
+        new_sha = ok_patch["sha256"]
+
+        # 10-char prefix on write_file overwrite succeeds
+        ok_write = dispatch_tool(
+            ws_dir, "seat_1", "write_file",
+            {"scope": "shared", "path": "notes.md", "content": "line 3\n", "base_sha256": new_sha[:10]},
+            git_ledger=gl,
+        )
+        assert ok_write["status"] == "success"
+
+        # 2. git show --stat includes insertions/deletions line
+        show_out = gl.show("HEAD")
+        assert "notes.md" in show_out and ("insertion" in show_out or "deletion" in show_out)
+
+        # 3. exclusive_perf barrier executes cleanly via HybridSemaphore & tools dispatch
+        sr = SandboxRunner(ws_dir, force_fallback=True)
+        perf_res = dispatch_tool(
+            ws_dir, "seat_1", "run_command",
+            {"cmd": "python3 -c 'import PIL; print(123)'", "exclusive_perf": True},
+            sandbox_runner=sr,
+            session_id="sess_perf",
+        )
+        assert perf_res["status"] == "success"
+        assert "123" in perf_res["output"]
+        assert perf_res.get("exclusive_perf_lock") is True
+
+        # 4. POST /api/sessions/{sid}/config updates max_tool_steps_per_turn live
+        mgr = get_council_manager()
+        monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", ws_dir)
+        old_ws = mgr.workspaces_dir
+        mgr.workspaces_dir = ws_dir
+        try:
+            rt = await mgr.create_council(
+                name="Config Steps Council",
+                objective="Test live max_tool_steps_per_turn updates.",
+                seats=[{"id": "seat_1", "display_name": "Alpha", "provider": "mock", "model_id": "m1"}],
+                start_immediately=False,
+            )
+            sid = rt.session_id
+            assert rt.engine.max_tool_steps_per_turn == 32
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                r_cfg = await client.post(
+                    f"/api/sessions/{sid}/config",
+                    json={"max_tool_steps_per_turn": 48},
+                )
+                assert r_cfg.status_code == 200
+                assert r_cfg.json()["config"]["max_tool_steps_per_turn"] == 48
+            assert rt.engine.max_tool_steps_per_turn == 48
+        finally:
+            await mgr.shutdown_all()
+            mgr.workspaces_dir = old_ws
+
+
+

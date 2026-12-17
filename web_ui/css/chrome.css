@@ -492,6 +492,15 @@
   font-size: 12px;
 }
 
+.telemetry-steps-input {
+  width: 64px;
+  height: 24px;
+  padding: 2px 6px;
+  text-align: right;
+  font-size: 11.5px;
+  border-radius: var(--radius-xs);
+}
+
 .telemetry-pop-label {
   color: var(--text-secondary);
 }

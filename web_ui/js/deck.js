@@ -573,7 +573,19 @@ function buildBoardEventNode(ev) {
 
   const targetPills = targets
     .map((tid) => {
-      const tInfo = resolveSeatInfo(tid);
+      const raw = String(tid || "").trim();
+      const clean = raw.replace(/^@+/, "");
+      const low = clean.toLowerCase();
+      if (low === "observer" || low === "user" || low === "human") {
+        return `<span class="mention-pill mention-observer">@Observer</span>`;
+      }
+      if (low === "coordinator") {
+        return `<span class="mention-pill mention-coordinator">@Coordinator</span>`;
+      }
+      if (low === "all") {
+        return `<span class="mention-pill">@all</span>`;
+      }
+      const tInfo = resolveSeatInfo(clean);
       return `<span class="mention-pill">@${escapeHtml(tInfo.name)}</span>`;
     })
     .join(" ");

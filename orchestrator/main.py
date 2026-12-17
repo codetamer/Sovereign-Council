@@ -90,6 +90,11 @@ class SetThinkingLevelRequest(BaseModel):
     seat_id: Optional[str] = None
 
 
+class UpdateSessionConfigRequest(BaseModel):
+    max_tool_steps_per_turn: Optional[int] = Field(default=None, ge=4, le=64)
+    thinking_level: Optional[str] = None
+
+
 class ObserverBroadcastRequest(BaseModel):
     content: str
     mentions: List[str] = Field(default_factory=list)
@@ -837,6 +842,18 @@ async def handle_manager_event(event: Dict[str, Any]) -> None:
         return
 
     # 8. Coordinator-only cards/badges + fallback forwarding
+    if ev_type == "COORDINATOR_MENTION":
+        seat_lbl = str(event.get("seat_id") or "Seat")
+        await hub.broadcast_coordinator({
+            "type": "MUTATION_BADGE",
+            "type_name": "mention",
+            "text": f"@{seat_lbl} tagged @coordinator on board (seq #{event.get('seq_id', 0)})",
+            "session_id": session_id,
+            "seq_id": event.get("seq_id", 0),
+            "timestamp": now_iso,
+        })
+        return
+
     if ev_type in ("MUTATION_BADGE", "HANDOFF_CARD", "ASSISTANCE_PETITION", "LAUNCH_CARD", "COORDINATOR_MESSAGE"):
         await hub.broadcast_coordinator(event)
         return
@@ -1681,6 +1698,27 @@ async def set_session_thinking_level(session_id: str, req: SetThinkingLevelReque
         raise HTTPException(status_code=500, detail=f"Failed to update thinking level: {e}")
 
 
+@app.post("/api/sessions/{session_id}/config")
+async def update_session_config_endpoint(session_id: str, req: UpdateSessionConfigRequest) -> Dict[str, Any]:
+    """Update mutable council runtime config (e.g., max_tool_steps_per_turn, thinking_level)."""
+    db_path = get_db_path(session_id)
+    if not db_path.exists():
+        raise HTTPException(status_code=404, detail="Session not found")
+    mgr = get_council_manager()
+    runtime = await mgr.ensure_runtime(session_id)
+    if not runtime:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _ensure_runtime_event_wiring(mgr, runtime)
+    updates = {k: v for k, v in req.model_dump().items() if v is not None}
+    try:
+        res = await mgr.update_session_config(session_id=session_id, updates=updates)
+        return {"status": "ok", **res}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to update session config: {e}")
+
+
 @app.post("/api/sessions/{session_id}/seats/{seat_id}/hot-remove")
 async def hot_remove_seat(session_id: str, seat_id: str, req: HotRemoveSeatRequest = HotRemoveSeatRequest()) -> Dict[str, Any]:
     """Hot-remove (retire) a seat dynamically from an active council."""
@@ -1895,6 +1933,10 @@ async def list_arenas() -> List[Dict[str, Any]]:
     for p in sorted(ARENAS_DIR.glob("*.json")):
         try:
             data = json.loads(p.read_text())
+            raw_seats = data.get("seats", [])
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                seat_models = _adapt_arena_seats_to_configured_providers([SeatConfig(**s) for s in raw_seats])
+                raw_seats = [s.model_dump() for s in seat_models]
             arenas.append({
                 "id": data.get("id", p.stem),
                 "name": data.get("name", p.stem),
@@ -1902,8 +1944,9 @@ async def list_arenas() -> List[Dict[str, Any]]:
                 "description": data.get("description", ""),
                 "objective": data.get("objective", ""),
                 "budget_limit_usd": data.get("budget_limit_usd", 10.0),
-                "seat_count": len(data.get("seats", [])),
-                "seats": data.get("seats", []),
+                "config": data.get("config", {}),
+                "seat_count": len(raw_seats),
+                "seats": raw_seats,
             })
         except Exception as e:
             print(f"Error loading arena {p}: {e}")

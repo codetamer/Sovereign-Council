@@ -7,7 +7,7 @@
   "budget_limit_usd": 20.0,
   "config": {
     "debounce_ms": 1500,
-    "max_tool_steps_per_turn": 8,
+    "max_tool_steps_per_turn": 20,
     "firewall_policy": "strict_observer_approval",
     "quiet_period_rounds": 3
   },
@@ -19,8 +19,7 @@
       "model_id": "claude-3-7-sonnet-latest",
       "role_brief": "Quantitative alpha researcher. Mines cross-sectional and statistical arbitrage signals, runs vectorized backtests, and calibrates mean-reversion and momentum indicators.",
       "config": {
-        "temperature": 0.3,
-        "max_tokens": 4096
+        "temperature": 0.3
       }
     },
     {
@@ -30,8 +29,7 @@
       "model_id": "gpt-4o",
       "role_brief": "Chief Risk Officer & Invariant Auditor. Computes Value at Risk (VaR), maximum drawdown projections, tail risk under stress scenarios, and enforces strict position sizing before triggering order actions.",
       "config": {
-        "temperature": 0.2,
-        "max_tokens": 4096
+        "temperature": 0.2
       }
     },
     {
@@ -41,8 +39,7 @@
       "model_id": "deepseek-reasoner",
       "role_brief": "Market microstructure & execution specialist. Models limit order book dynamics, slippage, latency, and interfaces with bridge.market to execute paper and gated orders.",
       "config": {
-        "temperature": 0.2,
-        "max_tokens": 4096
+        "temperature": 0.2
       }
     }
   ]

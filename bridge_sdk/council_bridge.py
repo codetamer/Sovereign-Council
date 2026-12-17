@@ -252,6 +252,18 @@ class BrowserClient:
             "expression": expression,
         })
 
+    def get_console(self, clear: bool = False) -> Dict[str, Any]:
+        """Retrieve captured browser console errors and uncaught page errors."""
+        return self._bridge.send_request("browser", "get_console", {
+            "clear": bool(clear),
+        })
+
+    async def async_get_console(self, clear: bool = False) -> Dict[str, Any]:
+        """Asynchronously retrieve captured browser console and page errors."""
+        return await self._bridge.async_send_request("browser", "get_console", {
+            "clear": bool(clear),
+        })
+
     async def async_navigate(self, url: str, wait_until: str = "load") -> Dict[str, Any]:
         """Asynchronously navigate browser."""
         return await self._bridge.async_send_request("browser", "navigate", {
@@ -539,18 +551,19 @@ class PreviewClient:
     def __init__(self, bridge: "CouncilBridge"):
         self._bridge = bridge
 
-    def start(self, cmd: str, port: int = 8765) -> Dict[str, Any]:
+    def start(self, cmd: str, port: int = 8765, timeout: Optional[float] = None) -> Dict[str, Any]:
         """
         Start a managed local preview server.
         
         :param cmd: Shell command to start server (e.g. 'python3 -m http.server 8765').
         :param port: Local listening port to proxy into Observer Stage iframe.
-        :return: Dict containing status, pid, port, url.
+        :return: Dict containing status, pid, port, url, stage_url.
         """
+        req_timeout = max(float(timeout or self._bridge.default_timeout), 70.0)
         return self._bridge.send_request("preview", "start", {
             "cmd": cmd,
             "port": port
-        })
+        }, timeout=req_timeout)
 
     def stop(self) -> Dict[str, Any]:
         """Stop the currently active preview server."""
@@ -560,12 +573,13 @@ class PreviewClient:
         """Get status of the managed preview server."""
         return self._bridge.send_request("preview", "status", {})
 
-    async def async_start(self, cmd: str, port: int = 8765) -> Dict[str, Any]:
+    async def async_start(self, cmd: str, port: int = 8765, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Asynchronously start preview server."""
+        req_timeout = max(float(timeout or self._bridge.default_timeout), 70.0)
         return await self._bridge.async_send_request("preview", "start", {
             "cmd": cmd,
             "port": port
-        })
+        }, timeout=req_timeout)
 
     async def async_stop(self) -> Dict[str, Any]:
         """Asynchronously stop preview server."""

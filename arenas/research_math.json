@@ -3,11 +3,11 @@
   "name": "Math & Deep Research",
   "title": "Mathematical Conjectures & SMT Council",
   "description": "Rigorous research council exploring combinatorial conjectures, mining counterexamples via Z3/SymPy, downloading arXiv papers, and compiling formal LaTeX proofs.",
-  "objective": "Investigate open combinatorial and graph-theoretic conjectures (e.g. Hadwiger-Nelson chromatic bounds or Erdős-Szekeres variants), search for finite counterexamples using Z3/SMT and SymPy in isolated sandboxes, cross-verify all lemma deductions, and synthesize a rigorous paper in /workspace/shared/papers/conjecture_report.md.",
+  "objective": "Investigate open combinatorial and graph-theoretic conjectures (e.g. Hadwiger-Nelson chromatic bounds or Erd\u0151s-Szekeres variants), search for finite counterexamples using Z3/SMT and SymPy in isolated sandboxes, cross-verify all lemma deductions, and synthesize a rigorous paper in /workspace/shared/papers/conjecture_report.md.",
   "budget_limit_usd": 15.0,
   "config": {
     "debounce_ms": 2000,
-    "max_tool_steps_per_turn": 10,
+    "max_tool_steps_per_turn": 28,
     "firewall_policy": "observer_gated",
     "quiet_period_rounds": 4
   },
@@ -19,8 +19,7 @@
       "model_id": "claude-3-7-sonnet-latest",
       "role_brief": "Abstract mathematician and conjecturer. Formulates deductive proof skeletons, formalizes algebraic representations, queries academic papers via bridge.papers, and articulates core lemmas.",
       "config": {
-        "temperature": 0.4,
-        "max_tokens": 4096
+        "temperature": 0.4
       }
     },
     {
@@ -30,8 +29,7 @@
       "model_id": "deepseek-reasoner",
       "role_brief": "Computational experimenter and SMT specialist. Encodes conjectures into Z3 SMT formulas, writes parallel Python search scripts, mines counterexamples, and checks boundary cases.",
       "config": {
-        "temperature": 0.2,
-        "max_tokens": 4096
+        "temperature": 0.2
       }
     },
     {
@@ -41,8 +39,7 @@
       "model_id": "gpt-4o",
       "role_brief": "Relentless proof verifier and skeptic. Dissects every claim step-by-step, identifies logical leaps or unstated assumptions, checks lemma independence, and oversees the final synthesis.",
       "config": {
-        "temperature": 0.2,
-        "max_tokens": 4096
+        "temperature": 0.2
       }
     }
   ]

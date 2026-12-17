@@ -152,6 +152,11 @@ export const setThinkingLevel = (sid, payload) =>
     method: "POST",
     body: JSON.stringify(payload),
   });
+export const updateSessionConfig = (sid, payload) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/config`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 export const getSeatMind = (sid, seatId) =>
   api(`/api/sessions/${encodeURIComponent(sid)}/seats/${encodeURIComponent(seatId)}/mind`);
 export const getSeatFiles = (sid, seatId) =>

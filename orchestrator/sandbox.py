@@ -57,6 +57,7 @@ class ExecutionResult:
     timed_out: bool = False
     is_sandboxed: bool = True
     command: str = ""
+    exclusive_perf_lock: bool = False
 
     @property
     def status(self) -> str:
@@ -122,6 +123,7 @@ class ExecutionResult:
             "timed_out",
             "is_sandboxed",
             "command",
+            "exclusive_perf_lock",
         ]
 
     def items(self) -> List[Tuple[str, Any]]:
@@ -147,6 +149,7 @@ class ExecutionResult:
             "timed_out": self.timed_out,
             "is_sandboxed": self.is_sandboxed,
             "command": self.command,
+            "exclusive_perf_lock": self.exclusive_perf_lock,
         }
 
 
@@ -158,11 +161,13 @@ class HybridSemaphore:
     """Thread-safe and event-loop-safe concurrency semaphore.
     
     Prevents cross-thread deadlocks when run() or execute() is called
-    concurrently from different threads or event loops.
+    concurrently from different threads or event loops, and supports an
+    exclusive drain barrier for uncontended benchmark runs.
     """
     def __init__(self, value: int = 2):
         self._thread_sem = threading.Semaphore(value)
-        self._initial_value = value
+        self._exclusive_mutex = threading.Lock()
+        self._initial_value = max(1, int(value))
 
     async def acquire(self) -> bool:
         loop = asyncio.get_running_loop()
@@ -190,6 +195,62 @@ class HybridSemaphore:
 
     def release(self) -> None:
         self._thread_sem.release()
+
+    async def acquire_exclusive(self, timeout_sec: float = 90.0) -> bool:
+        """Drain all concurrent slots exclusively for uncontended perf runs."""
+        loop = asyncio.get_running_loop()
+        state_lock = threading.Lock()
+        state = {"cancelled": False, "acquired_mutex": False, "permits": 0}
+        deadline = time.monotonic() + max(5.0, float(timeout_sec))
+
+        def _acquire_all() -> bool:
+            remaining = max(1.0, deadline - time.monotonic())
+            if not self._exclusive_mutex.acquire(timeout=remaining):
+                raise TimeoutError("Timed out waiting for exclusive perf lock.")
+            with state_lock:
+                if state["cancelled"]:
+                    self._exclusive_mutex.release()
+                    return False
+                state["acquired_mutex"] = True
+
+            try:
+                for _ in range(self._initial_value):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or not self._thread_sem.acquire(timeout=rem):
+                        raise TimeoutError("Timed out draining concurrent sandboxes for exclusive_perf.")
+                    with state_lock:
+                        if state["cancelled"]:
+                            self._thread_sem.release()
+                            raise asyncio.CancelledError()
+                        state["permits"] += 1
+                return True
+            except BaseException:
+                with state_lock:
+                    for _ in range(state["permits"]):
+                        self._thread_sem.release()
+                    state["permits"] = 0
+                    if state["acquired_mutex"]:
+                        self._exclusive_mutex.release()
+                        state["acquired_mutex"] = False
+                raise
+
+        try:
+            return await loop.run_in_executor(None, _acquire_all)
+        except BaseException:
+            with state_lock:
+                state["cancelled"] = True
+                for _ in range(state["permits"]):
+                    self._thread_sem.release()
+                state["permits"] = 0
+                if state["acquired_mutex"]:
+                    self._exclusive_mutex.release()
+                    state["acquired_mutex"] = False
+            raise
+
+    def release_exclusive(self) -> None:
+        for _ in range(self._initial_value):
+            self._thread_sem.release()
+        self._exclusive_mutex.release()
 
     async def __aenter__(self):
         await self.acquire()
@@ -555,22 +616,20 @@ class SandboxRunner:
         timeout_sec: Optional[float] = None,
         seq_id: Optional[int] = None,
         workspace_dir: Optional[Union[str, Path]] = None,
+        exclusive_perf: bool = False,
         **kwargs: Any,
     ) -> ExecutionResult:
-        """Asynchronously execute a command inside the ephemeral sandbox.
-        
-        Enforces:
-        - asyncio.Semaphore(2) concurrency control
-        - Hard timeout with --kill-after cleanup
-        - Automatic output truncation & spillover to /private/<seat_id>/.logs/cmd_<seq_id>.log
-          when output exceeds 140 lines
-        """
+        """Asynchronously execute a command inside the ephemeral sandbox."""
         effective_timeout = timeout_sec if timeout_sec is not None else self.config.timeout_sec
         effective_timeout = max(1.0, float(effective_timeout))
         cmd_seq_id = seq_id if (seq_id is not None and seq_id > 0) else self._next_seq_id()
 
-        # Enforce asyncio.Semaphore(2) concurrency control
-        async with self._semaphore:
+        if exclusive_perf:
+            await self._semaphore.acquire_exclusive(timeout_sec=min(120.0, effective_timeout + 45.0))
+        else:
+            await self._semaphore.acquire()
+
+        try:
             start_time = time.perf_counter()
 
             # Determine whether to use bwrap or fallback
@@ -615,7 +674,13 @@ class SandboxRunner:
                 )
 
             result.duration_sec = round(time.perf_counter() - start_time, 3)
+            result.exclusive_perf_lock = bool(exclusive_perf)
             return result
+        finally:
+            if exclusive_perf:
+                self._semaphore.release_exclusive()
+            else:
+                self._semaphore.release()
 
     def _register_proc(self, session_id: str, seat_id: str, proc: asyncio.subprocess.Process) -> Tuple[str, str]:
         clean_session = self._validate_identifier(session_id, "session_id")

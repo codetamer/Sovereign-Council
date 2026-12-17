@@ -346,6 +346,31 @@ export function initChrome() {
     }
   });
 
+  // Live council max_tool_steps_per_turn control inside telemetry popover
+  document.getElementById("telemetry-tool-steps-input")?.addEventListener("change", async (e) => {
+    const sid = state.currentSessionId;
+    if (!sid) return;
+    const raw = Number(e.target.value || 32);
+    const steps = Math.max(4, Math.min(64, Math.round(raw)));
+    e.target.value = String(steps);
+    e.target.disabled = true;
+    try {
+      const res = await api.updateSessionConfig(sid, { max_tool_steps_per_turn: steps });
+      if (state.currentSession) {
+        state.currentSession.config = res?.config || {
+          ...(state.currentSession.config || {}),
+          max_tool_steps_per_turn: steps,
+        };
+      }
+      showToast(`Max tool steps/turn set to ${steps}`, "success");
+    } catch (err) {
+      showToast(`Failed to update max tool steps: ${err.message}`, "error");
+      updateHeaderTelemetry();
+    } finally {
+      e.target.disabled = false;
+    }
+  });
+
   // Global keyboard shortcuts: Cmd/Ctrl + K & Escape
   document.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -623,6 +648,14 @@ export function updateHeaderTelemetry() {
     const valid = ["auto", "off", "low", "medium", "high", "xhigh"].includes(lvl) ? lvl : "auto";
     thinkingSelect.value = valid;
     thinkingSelect.disabled = !session || ["COMPLETED", "ARCHIVED", "TERMINATED"].includes(status);
+  }
+
+  const stepsInput = document.getElementById("telemetry-tool-steps-input");
+  if (stepsInput) {
+    const rawSteps = Number(session?.config?.max_tool_steps_per_turn || 32);
+    const clampedSteps = Number.isFinite(rawSteps) ? Math.max(4, Math.min(64, Math.round(rawSteps))) : 32;
+    stepsInput.value = String(clampedSteps);
+    stepsInput.disabled = !session || ["COMPLETED", "ARCHIVED", "TERMINATED"].includes(status);
   }
 
   // Firewall pending badge counters
