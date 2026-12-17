@@ -54,27 +54,29 @@ class Watchdog:
             return True  # 0.0 or negative denotes unlimited budget
         return current_cost_usd < budget_limit_usd
 
+    QUIESCENT_SEAT_STATES = frozenset({"PARKED", "ERROR"})
+
     def is_quiet_room(
         self,
         seat_states: Sequence[str],
         session_status: str,
         pending_waves: int = 0,
     ) -> bool:
-        """Deterministic check for a completely quiet room.
+        """Deterministic check for a completely quiet / stalled room.
         
         True when:
-        1. Session status is RUNNING
-        2. There is at least 1 seat
-        3. Every seat is in PARKED state
+        1. Session status is RUNNING or CLOSING_WINDOW
+        2. There is at least 1 active seat
+        3. Every active seat is in a quiescent state (PARKED or ERROR)
         4. Zero pending waves or coalescing micro-batches
         """
-        if session_status != "RUNNING":
+        if session_status not in ("RUNNING", "CLOSING_WINDOW"):
             return False
         if not seat_states:
             return False
         if pending_waves > 0:
             return False
-        return all(state.upper() == "PARKED" for state in seat_states)
+        return all(str(state).upper() in self.QUIESCENT_SEAT_STATES for state in seat_states)
 
     async def evaluate(
         self,
@@ -125,6 +127,8 @@ class Watchdog:
         ]
         seat_states = [str(getattr(s, "state", "PARKED")) for s in active_seats]
         parked_count = sum(1 for s in seat_states if s.upper() == "PARKED")
+        error_count = sum(1 for s in seat_states if s.upper() == "ERROR")
+        quiescent_count = sum(1 for s in seat_states if s.upper() in self.QUIESCENT_SEAT_STATES)
         total_seats = len(active_seats)
 
         budget_exceeded = not self.check_budget_limit(current_cost, budget_limit)
@@ -158,10 +162,25 @@ class Watchdog:
                     },
                 )
 
-        # 3. Check Quiet Room
-        elif quiet_room and status_str == "RUNNING":
+        # 3. Check Quiet Room (including stalled CLOSING_WINDOW or ERROR-quiescent seats)
+        elif quiet_room and status_str in ("RUNNING", "CLOSING_WINDOW"):
             action_taken = "QUIET_PARKED"
-            msg = f"Deterministic quiet room detected: all {total_seats} seats have entered PARKED status. Pausing session to await input."
+            closing_stalled = (status_str == "CLOSING_WINDOW")
+            if closing_stalled:
+                msg = (
+                    f"Closing window stalled without unanimous agreement: all {total_seats} active seats "
+                    f"({parked_count} parked, {error_count} errored) are quiescent. Pausing session for Observer intervention."
+                )
+            elif error_count > 0:
+                msg = (
+                    f"Deterministic quiet room detected: {parked_count} parked, {error_count} errored "
+                    f"(all {total_seats} active seats quiescent). Pausing session to await input."
+                )
+            else:
+                msg = (
+                    f"Deterministic quiet room detected: all {total_seats} seats have entered PARKED status. "
+                    f"Pausing session to await input."
+                )
             logger.info(f"Watchdog: {msg} for session {session_id}")
             await self._transition_session(
                 storage=storage,
@@ -169,12 +188,18 @@ class Watchdog:
                 new_status="QUIET_PARKED",
                 system_payload={
                     "content": msg,
-                    "parked_seats": total_seats,
+                    "parked_seats": parked_count,
+                    "error_seats": error_count,
+                    "previous_status": status_str,
+                    "closing_stalled": closing_stalled,
                 },
                 callback_payload={
                     "event": "QUIET_PARKED",
                     "session_id": session_id,
                     "message": msg,
+                    "previous_status": status_str,
+                    "closing_stalled": closing_stalled,
+                    "error_seats": error_count,
                 },
             )
 
@@ -186,7 +211,7 @@ class Watchdog:
             is_budget_exceeded=budget_exceeded,
             is_quiet_room=quiet_room,
             all_seats_parked=all_parked,
-            active_seat_count=total_seats - parked_count,
+            active_seat_count=total_seats - quiescent_count,
             parked_seat_count=parked_count,
             action_taken=action_taken,
             message=msg,

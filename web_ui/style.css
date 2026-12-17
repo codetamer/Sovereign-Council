@@ -23,6 +23,11 @@ body {
   overflow: hidden;
 }
 
+body {
+  display: flex;
+  flex-direction: column;
+}
+
 /* Subtle Ambient Canvas Depth (No noisy grids or neon glows) */
 body::before {
   content: "";
@@ -77,7 +82,9 @@ button {
   position: relative;
   z-index: 1;
   display: none;
-  height: calc(100vh - var(--toolbar-height));
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
   width: 100%;
   overflow: hidden;
 }
@@ -443,7 +450,8 @@ select.form-input option {
 .toast-item {
   pointer-events: auto;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  justify-content: space-between;
   gap: 10px;
   padding: 11px 14px;
   background: var(--bg-glass-heavy);
@@ -456,6 +464,15 @@ select.form-input option {
   line-height: 1.4;
   color: var(--text-primary);
   animation: sheetRise var(--duration-normal) var(--ease-apple);
+}
+
+.toast-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.toast-action-btn {
+  flex-shrink: 0;
 }
 
 .toast-item.toast-success { border-left: 3px solid var(--accent-green); }
@@ -551,6 +568,52 @@ select.form-input option {
 .md-shared-link:hover {
   background: rgba(10, 132, 255, 0.24);
   text-decoration: underline;
+}
+
+.md-link {
+  color: #64b5ff;
+  text-decoration: none;
+}
+
+.md-link:hover {
+  text-decoration: underline;
+}
+
+.md-content hr {
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  margin: 10px 0;
+}
+
+.md-table-wrap {
+  margin: 8px 0;
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.md-content table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.md-content th,
+.md-content td {
+  padding: 6px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.md-content th {
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.md-content tr:last-child td {
+  border-bottom: none;
 }
 
 .mention-pill {

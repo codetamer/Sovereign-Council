@@ -146,6 +146,10 @@ function getStatusPresentation(rawStatus) {
       return { label: "Closing", badgeClass: "badge-review", dotClass: "review" };
     case "COMPLETED":
       return { label: "Completed", badgeClass: "badge-completed", dotClass: "completed" };
+    case "TERMINATED":
+      return { label: "Terminated", badgeClass: "badge-dim", dotClass: "paused" };
+    case "ARCHIVED":
+      return { label: "Archived", badgeClass: "badge-dim", dotClass: "completed" };
     case "BUDGET_PAUSED":
       return { label: "Budget Paused", badgeClass: "badge-paused", dotClass: "paused" };
     case "PAUSED":
@@ -324,7 +328,13 @@ function renderCastErrorCard(errorMessage) {
 
 async function ensureCouncilRunning(sessionId, reportedStatus) {
   const normalized = String(reportedStatus || "").toUpperCase();
-  if (normalized === "RUNNING" || normalized === "AWAITING_REVIEW" || normalized === "COMPLETED") {
+  if (
+    normalized === "RUNNING" ||
+    normalized === "AWAITING_REVIEW" ||
+    normalized === "COMPLETED" ||
+    normalized === "TERMINATED" ||
+    normalized === "ARCHIVED"
+  ) {
     return normalized;
   }
 
@@ -384,8 +394,12 @@ async function launchCouncilFromStudio() {
     });
 
     if (res?.response) {
-      state.lastCoordResponseKey = res.response.trim();
-      state.lastCoordResponseAt = Date.now();
+      actions.renderCoordMessage?.(
+        "coordinator",
+        res.response,
+        res.tool_calls || [],
+        new Date().toISOString()
+      );
     }
 
     const toolCreateResult =
@@ -394,11 +408,6 @@ async function launchCouncilFromStudio() {
     const createdSid = res?.created_session_id || launchCard?.session_id || null;
 
     if (createdSid) {
-      if (launchCard) {
-        state.lastLaunchCardKey = JSON.stringify(launchCard);
-        state.lastLaunchCardAt = Date.now();
-      }
-
       if (!launchCard || !Array.isArray(launchCard.seats) || launchCard.seats.length === 0) {
         try {
           const sessionDetail = await api.getSession(createdSid);
@@ -414,6 +423,8 @@ async function launchCouncilFromStudio() {
         launchCard.status || launchCard.council_status
       );
       launchCard.status = verifiedStatus;
+
+      actions.renderLaunchCard?.(launchCard, createdSid);
 
       await actions.loadSessions?.();
 
@@ -604,6 +615,7 @@ export function initStudio() {
   });
 
   drawerBtn?.addEventListener("click", () => {
+    clearStudioAutoEnterTimer();
     actions.openCoordinatorDrawer?.();
   });
 

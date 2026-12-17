@@ -17,12 +17,14 @@ import datetime
 import json
 import mimetypes
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 from fastapi import (
     FastAPI,
@@ -79,6 +81,7 @@ class CreateSessionRequest(BaseModel):
     budget_limit_usd: float = 10.0
     config: Dict[str, Any] = Field(default_factory=dict)
     seats: List[SeatConfig] = Field(default_factory=list)
+    initial_files: Dict[str, str] = Field(default_factory=dict)
 
 
 class ObserverBroadcastRequest(BaseModel):
@@ -140,8 +143,33 @@ def _safe_json_loads(raw: Any, default: Any) -> Any:
         return default
 
 
+def _validate_safe_id(value: str, label: str = "id") -> str:
+    """Validate an identifier strictly via manager.validate_safe_identifier, raising HTTP 400 on failure."""
+    from orchestrator.manager import validate_safe_identifier
+
+    try:
+        return validate_safe_identifier(value, label)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
+def _validate_ws_origin(websocket: WebSocket) -> bool:
+    """Allow missing Origin (non-browser/TestClient) or localhost/127.0.0.1/::1 http(s) origins."""
+    origin = websocket.headers.get("origin")
+    if origin is None or not origin.strip():
+        return True
+    try:
+        parsed = urlparse(origin.strip())
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
 def get_session_dir(session_id: str, create: bool = False) -> Path:
-    if not session_id or ".." in session_id or "/" in session_id or "\\" in session_id:
+    if not session_id or ".." in session_id or "/" in session_id or "\\" in session_id or "\x00" in session_id:
         raise HTTPException(status_code=400, detail="Invalid session ID")
     sdir = (WORKSPACES_DIR / session_id).resolve()
     try:
@@ -360,28 +388,90 @@ def _mark_and_check_duplicate_event(session_id: Optional[str], event_type: str, 
     return False
 
 
+_MUTATING_STAGE_TOOLS = frozenset({"write_file", "patch_file"})
+
+
+def _path_targets_shared_web(path_val: Any, scope_val: Any = None, default_shared: bool = False) -> bool:
+    """Return True if a path/scope pair targets /shared/web/."""
+    if not path_val:
+        return False
+    norm = str(path_val).strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm:
+        return False
+
+    scope_str = str(scope_val).strip().lower() if scope_val is not None else ""
+    clean = norm.lstrip("/")
+
+    if scope_str == "shared" or (default_shared and not scope_str):
+        if clean == "web" or clean.startswith("web/"):
+            return True
+    if (
+        clean == "shared/web"
+        or clean.startswith("shared/web/")
+        or "/shared/web/" in norm
+        or norm.endswith("/shared/web")
+    ):
+        return True
+    return False
+
+
 def _should_trigger_stage_reload(ev: Dict[str, Any]) -> bool:
-    """Return True if a tool/commit event modified content under /shared/web/."""
+    """Return True only if a mutating tool/file event targets /shared/web/."""
     etype = ev.get("event_type") or ev.get("type")
     if etype not in ("TOOL_RESULT", "TOOL_CALL", "GIT_COMMIT", "OBSERVER_FILE_DROP"):
         return False
+
     payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-    result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
-    args = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else (
+        ev.get("result") if isinstance(ev.get("result"), dict) else {}
+    )
+    args = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else (
+        ev.get("arguments") if isinstance(ev.get("arguments"), dict) else {}
+    )
 
     if etype == "TOOL_RESULT" and result.get("status") == "error":
         return False
 
-    for scope_obj in (result, args, payload):
-        scope = scope_obj.get("scope")
-        path = str(scope_obj.get("path") or scope_obj.get("filename") or "")
-        if scope == "shared" and (path.startswith("web/") or path.startswith("/web/") or path == "web"):
-            return True
-        if "/shared/web/" in path or path.startswith("shared/web/"):
-            return True
+    if etype in ("TOOL_CALL", "TOOL_RESULT"):
+        tool_name = str(
+            payload.get("tool_name")
+            or payload.get("tool")
+            or ev.get("tool_name")
+            or ev.get("tool")
+            or ""
+        ).strip()
+        if tool_name not in _MUTATING_STAGE_TOOLS:
+            return False
+        for scope_obj in (result, args, payload, ev):
+            if _path_targets_shared_web(
+                scope_obj.get("path") or scope_obj.get("filename") or scope_obj.get("rel_path"),
+                scope_obj.get("scope"),
+            ):
+                return True
+        return False
 
-    serialized = json.dumps(payload, default=str)
-    return "/shared/web/" in serialized or "web/index.html" in serialized
+    if etype == "OBSERVER_FILE_DROP":
+        return _path_targets_shared_web(
+            payload.get("filename") or payload.get("path") or ev.get("filename") or ev.get("path"),
+            payload.get("scope") or ev.get("scope"),
+            default_shared=True,
+        )
+
+    # GIT_COMMIT: check explicit changed file lists or path metadata
+    for container in (payload, ev):
+        for key in ("files", "files_changed"):
+            f_list = container.get(key)
+            if isinstance(f_list, list):
+                for entry in f_list:
+                    if _path_targets_shared_web(entry, default_shared=True):
+                        return True
+    return _path_targets_shared_web(
+        payload.get("path") or payload.get("filename") or ev.get("path") or ev.get("filename"),
+        payload.get("scope") or ev.get("scope"),
+        default_shared=True,
+    )
 
 
 def _normalize_feed_event(event: Dict[str, Any], ev_type: str) -> Dict[str, Any]:
@@ -722,6 +812,23 @@ async def handle_manager_event(event: Dict[str, Any]) -> None:
                 })
         return
 
+    # 7b. Real-time IPC Firewall pending push
+    if ev_type == "FIREWALL_PENDING":
+        if session_id:
+            await hub.broadcast_to_session(session_id, {
+                "type": "FIREWALL_PENDING",
+                "session_id": session_id,
+                "call_id": event.get("call_id"),
+                "request_id": event.get("request_id"),
+                "seat_id": event.get("seat_id"),
+                "bridge_module": event.get("bridge_module"),
+                "action": event.get("action"),
+                "reason": event.get("reason", ""),
+                "request_summary": event.get("request_summary", {}),
+                "timestamp": event.get("timestamp") or now_iso,
+            })
+        return
+
     # 8. Coordinator-only cards/badges + fallback forwarding
     if ev_type in ("MUTATION_BADGE", "HANDOFF_CARD", "ASSISTANCE_PETITION", "LAUNCH_CARD", "COORDINATOR_MESSAGE"):
         await hub.broadcast_coordinator(event)
@@ -729,6 +836,22 @@ async def handle_manager_event(event: Dict[str, Any]) -> None:
 
     if session_id:
         await hub.broadcast_to_session(session_id, event)
+
+
+def _ensure_runtime_event_wiring(mgr: Any, runtime: Any) -> None:
+    """Ensure runtime's IPCBroker and manager event_broadcaster are wired to handle_manager_event."""
+    if runtime is None:
+        return
+    if getattr(mgr, "event_broadcaster", None) is None:
+        mgr.event_broadcaster = handle_manager_event
+    sid = runtime.session_id
+    broker = getattr(runtime, "ipc_broker", None)
+    if broker is not None and getattr(broker, "event_callback", None) is None:
+        cb = lambda ev: mgr._broadcast_event(sid, ev)
+        if hasattr(broker, "set_event_callback"):
+            broker.set_event_callback(cb)
+        else:
+            broker.event_callback = cb
 
 
 def get_council_manager():
@@ -741,6 +864,8 @@ def get_council_manager():
             workspaces_dir=WORKSPACES_DIR,
             event_broadcaster=handle_manager_event,
         )
+    elif getattr(council_manager, "event_broadcaster", None) is None:
+        council_manager.event_broadcaster = handle_manager_event
     return council_manager
 
 
@@ -818,13 +943,18 @@ async def app_lifespan(app: FastAPI):
     except Exception as e:
         print(f"[Warning] CouncilManager startup recovery failed: {e}")
     yield
-    # Shutdown: graceful teardown of all active councils
+    # Shutdown: graceful teardown of all active councils & shared HTTP clients
     global council_manager
     if council_manager is not None:
         try:
             await council_manager.shutdown_all()
         except Exception as e:
             print(f"[Warning] CouncilManager shutdown failed: {e}")
+    try:
+        from orchestrator.providers import close_shared_async_clients
+        await close_shared_async_clients()
+    except Exception as e:
+        print(f"[Warning] Shared async HTTP clients shutdown failed: {e}")
 
 
 app = FastAPI(
@@ -836,8 +966,8 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -856,6 +986,7 @@ def execute_fork_session(parent_session_id: str, target_seq_id: int, new_session
         raise HTTPException(status_code=404, detail=f"Parent session {parent_session_id} not found")
 
     if new_session_id is not None:
+        new_session_id = _validate_safe_id(new_session_id, "session_id")
         get_session_dir(new_session_id, create=False)
 
     storage = Storage(str(parent_db_path), session_id=parent_session_id)
@@ -999,24 +1130,27 @@ def _build_session_summary(db_path: Path, session_id: str, include_extra: bool =
 @app.get("/api/sessions")
 async def list_sessions() -> List[Dict[str, Any]]:
     """List all created council sessions with high-level stats."""
-    sessions: List[Dict[str, Any]] = []
-    if not WORKSPACES_DIR.exists():
+    def _scan_sessions() -> List[Dict[str, Any]]:
+        sessions: List[Dict[str, Any]] = []
+        if not WORKSPACES_DIR.exists():
+            return sessions
+
+        for item in WORKSPACES_DIR.iterdir():
+            if item.is_dir():
+                db_path = item / "council.db"
+                if db_path.exists():
+                    try:
+                        summary = _build_session_summary(db_path, item.name, include_extra=False)
+                        if summary:
+                            sessions.append(summary)
+                    except Exception as e:
+                        print(f"Error reading session {item.name}: {e}")
+
+        # Sort newest first
+        sessions.sort(key=lambda x: x["created_at"], reverse=True)
         return sessions
 
-    for item in WORKSPACES_DIR.iterdir():
-        if item.is_dir():
-            db_path = item / "council.db"
-            if db_path.exists():
-                try:
-                    summary = _build_session_summary(db_path, item.name, include_extra=False)
-                    if summary:
-                        sessions.append(summary)
-                except Exception as e:
-                    print(f"Error reading session {item.name}: {e}")
-
-    # Sort newest first
-    sessions.sort(key=lambda x: x["created_at"], reverse=True)
-    return sessions
+    return await asyncio.to_thread(_scan_sessions)
 
 
 _OLLAMA_PERSONA_MODEL_MAP: Dict[str, str] = {
@@ -1094,80 +1228,168 @@ def _adapt_arena_seats_to_configured_providers(seats: List[SeatConfig]) -> List[
 
 @app.post("/api/sessions")
 async def create_session(req: CreateSessionRequest) -> Dict[str, Any]:
-    """Create a new session, initializing workspace and seats."""
-    session_id = f"council_{uuid.uuid4().hex[:8]}"
-    init_workspace_dirs(session_id)
-    init_session_db(session_id)
-    db_path = get_db_path(session_id)
+    """Create a new session, initializing workspace, Git commit, MCP stubs, and seats."""
+    from orchestrator.coordinator import SovereigntyLinter
+    from orchestrator.git_ledger import GitLedger
+    from orchestrator.manager import normalize_session_config
+    from orchestrator.mcp_gateway import mcp_gateway
 
-    seats_to_insert = req.seats
-    initial_files: Dict[str, str] = {}
+    seats_to_insert = list(req.seats)
+    arena_initial_files: Dict[str, str] = {}
+    arena_config: Dict[str, Any] = {}
 
-    # If arena_id specified, populate seats and initial files from arena if not explicitly provided
-    if req.arena_id:
-        arena_file = ARENAS_DIR / f"{req.arena_id}.json"
-        if arena_file.exists():
-            try:
-                arena_data = json.loads(arena_file.read_text())
-                if not seats_to_insert:
-                    seats_to_insert = [SeatConfig(**s) for s in arena_data.get("seats", [])]
-                if not req.title or req.title == "New Sovereign Council":
-                    req.title = arena_data.get("title", req.title)
-                if not req.objective or req.objective == "Collaborate and solve objectives autonomously.":
-                    req.objective = arena_data.get("objective", req.objective)
-                initial_files = arena_data.get("initial_files", {})
-            except Exception as e:
-                print(f"Failed to load arena {req.arena_id}: {e}")
+    # If arena_id specified, validate strictly and populate seats, config, and initial files
+    if req.arena_id is not None and str(req.arena_id).strip() != "":
+        clean_arena_id = _validate_safe_id(req.arena_id, "arena_id")
+        arenas_root = ARENAS_DIR.resolve()
+        arena_file = (arenas_root / f"{clean_arena_id}.json").resolve()
+        try:
+            arena_file.relative_to(arenas_root)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid arena ID")
+        if not arena_file.exists():
+            raise HTTPException(status_code=404, detail=f"Arena '{clean_arena_id}' not found")
+        try:
+            arena_data = await asyncio.to_thread(
+                lambda: json.loads(arena_file.read_text(encoding="utf-8"))
+            )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to parse arena config: {e}")
+
+        if not seats_to_insert:
+            seats_to_insert = [SeatConfig(**s) for s in arena_data.get("seats", [])]
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                seats_to_insert = _adapt_arena_seats_to_configured_providers(seats_to_insert)
+        if not req.title or req.title == "New Sovereign Council":
+            req.title = arena_data.get("title", req.title)
+        if not req.objective or req.objective == "Collaborate and solve objectives autonomously.":
+            req.objective = arena_data.get("objective", req.objective)
+        if isinstance(arena_data.get("initial_files"), dict):
+            arena_initial_files = arena_data["initial_files"]
+        if isinstance(arena_data.get("config"), dict):
+            arena_config = arena_data["config"]
 
     # Fallback default seats if still empty
     if not seats_to_insert:
         seats_to_insert = _default_seats_for_configured_providers()
 
-    # Write initial files into workspace
-    sdir = get_session_dir(session_id, create=True)
-    for rel_path, content in initial_files.items():
-        fpath = sdir / rel_path
-        fpath.parent.mkdir(parents=True, exist_ok=True)
-        fpath.write_text(content)
+    # Validate seat IDs and check duplicates
+    seen_seat_ids: Set[str] = set()
+    validated_seats: List[SeatConfig] = []
+    for seat in seats_to_insert:
+        clean_seat_id = _validate_safe_id(seat.id, "seat_id")
+        if clean_seat_id in seen_seat_ids:
+            raise HTTPException(status_code=400, detail=f"Duplicate seat_id '{clean_seat_id}'")
+        seen_seat_ids.add(clean_seat_id)
+        if clean_seat_id != seat.id:
+            seat = seat.model_copy(update={"id": clean_seat_id})
+        validated_seats.append(seat)
 
-    with open_db_conn(db_path) as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO sessions (id, title, objective, status, config_json, budget_limit_usd, total_cost_usd)
-            VALUES (?, ?, ?, 'PAUSED', ?, ?, 0.0)
-        """, (
-            session_id,
-            req.title,
-            req.objective,
-            json.dumps(req.config),
-            req.budget_limit_usd,
-        ))
+    # Enforce SovereigntyLinter on objective and seat briefs
+    valid_spec, lint_issues = SovereigntyLinter.lint_council_spec(
+        req.objective,
+        [s.model_dump() for s in validated_seats],
+    )
+    if not valid_spec:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Sovereignty violation: {'; '.join(lint_issues)}",
+        )
 
-        for seat in seats_to_insert:
-            # Create private workspace directory for this seat
-            (sdir / "private" / seat.id / ".logs").mkdir(parents=True, exist_ok=True)
+    # Merge & normalize arena + request config (including firewall_policy presets)
+    merged_raw_config = {**arena_config, **(req.config or {})}
+    session_cfg, _fw_policy = normalize_session_config(merged_raw_config)
+
+    # Validate all initial_files relative paths via .resolve().relative_to(...) before writing
+    session_id = f"council_{uuid.uuid4().hex[:8]}"
+    sdir = get_session_dir(session_id, create=False)
+    shared_dir = (sdir / "shared").resolve()
+    merged_initial_files = {**arena_initial_files, **(req.initial_files or {})}
+    validated_files: List[Tuple[Path, str]] = []
+    for rel_path, content in merged_initial_files.items():
+        if not isinstance(rel_path, str) or not rel_path.strip() or "\x00" in rel_path or "\\" in rel_path:
+            raise HTTPException(status_code=400, detail=f"Invalid initial file path: {rel_path}")
+        raw_rel = rel_path.strip()
+        if raw_rel.startswith("/"):
+            raise HTTPException(status_code=400, detail=f"Initial file path must be relative: {rel_path}")
+        sub_rel = raw_rel[len("shared/"):] if raw_rel.startswith("shared/") else raw_rel
+        if not sub_rel or sub_rel.startswith("/"):
+            raise HTTPException(status_code=400, detail=f"Invalid initial file path: {rel_path}")
+        target_path = (shared_dir / sub_rel).resolve()
+        try:
+            rel_to_shared = target_path.relative_to(shared_dir)
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Initial file path '{rel_path}' escapes shared directory",
+            )
+        if ".git" in rel_to_shared.parts:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Initial file path '{rel_path}' cannot target .git internals",
+            )
+        validated_files.append((target_path, str(content)))
+
+    def _provision_disk_and_db() -> None:
+        init_workspace_dirs(session_id)
+        init_session_db(session_id)
+        db_path = get_db_path(session_id)
+
+        if validated_files:
+            for fpath, content in validated_files:
+                fpath.parent.mkdir(parents=True, exist_ok=True)
+                fpath.write_text(content, encoding="utf-8")
+            try:
+                GitLedger(shared_dir).auto_commit(
+                    seat_id="OBSERVER_DATA",
+                    message="Initialize workspace with starter files",
+                )
+            except Exception as e:
+                print(f"[Warning] Git auto_commit for initial files skipped in {session_id}: {e}")
+
+        with open_db_conn(db_path) as conn:
+            cursor = conn.cursor()
             cursor.execute("""
-                INSERT INTO seats (id, session_id, display_name, provider, model_id, role_brief, state, config_json)
-                VALUES (?, ?, ?, ?, ?, ?, 'PARKED', ?)
+                INSERT INTO sessions (id, title, objective, status, config_json, budget_limit_usd, total_cost_usd)
+                VALUES (?, ?, ?, 'PAUSED', ?, ?, 0.0)
             """, (
-                seat.id,
                 session_id,
-                seat.display_name,
-                seat.provider,
-                seat.model_id,
-                seat.role_brief,
-                json.dumps(seat.config),
+                req.title,
+                req.objective,
+                json.dumps(session_cfg),
+                req.budget_limit_usd,
             ))
 
-        # Log initial SYSTEM_NOTE event
-        cursor.execute("""
-            INSERT INTO events (session_id, wave_id, seat_id, event_type, visibility, target_seats_json, payload_json)
-            VALUES (?, 1, NULL, 'SYSTEM_NOTE', 'PUBLIC', '[]', ?)
-        """, (
-            session_id,
-            json.dumps({"message": f"Council session initialized with objective: {req.objective}"}),
-        ))
-        conn.commit()
+            for seat in validated_seats:
+                (sdir / "private" / seat.id / ".logs").mkdir(parents=True, exist_ok=True)
+                cursor.execute("""
+                    INSERT INTO seats (id, session_id, display_name, provider, model_id, role_brief, state, config_json)
+                    VALUES (?, ?, ?, ?, ?, ?, 'PARKED', ?)
+                """, (
+                    seat.id,
+                    session_id,
+                    seat.display_name,
+                    seat.provider,
+                    seat.model_id,
+                    seat.role_brief,
+                    json.dumps(seat.config),
+                ))
+
+            cursor.execute("""
+                INSERT INTO events (session_id, wave_id, seat_id, event_type, visibility, target_seats_json, payload_json)
+                VALUES (?, 1, NULL, 'SYSTEM_NOTE', 'PUBLIC', '[]', ?)
+            """, (
+                session_id,
+                json.dumps({"message": f"Council session initialized with objective: {req.objective}"}),
+            ))
+            conn.commit()
+
+    await asyncio.to_thread(_provision_disk_and_db)
+
+    try:
+        await mcp_gateway.compile_all_stubs(sdir / "bridge_stubs")
+    except Exception as e:
+        print(f"[Warning] MCP stub compilation skipped for {session_id}: {e}")
 
     return {"status": "ok", "session_id": session_id, "title": req.title}
 
@@ -1179,7 +1401,7 @@ async def get_session(session_id: str) -> Dict[str, Any]:
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    summary = _build_session_summary(db_path, session_id, include_extra=True)
+    summary = await asyncio.to_thread(_build_session_summary, db_path, session_id, True)
     if not summary:
         raise HTTPException(status_code=404, detail="Session not found")
     return summary
@@ -1195,23 +1417,25 @@ async def pause_session(session_id: str) -> Dict[str, Any]:
     mgr = get_council_manager()
     runtime = await mgr.ensure_runtime(session_id)
     if runtime:
+        _ensure_runtime_event_wiring(mgr, runtime)
         await mgr.pause_council(session_id)
     else:
-        with open_db_conn(db_path) as conn:
-            conn.execute("UPDATE sessions SET status = 'PAUSED' WHERE id = ?", (session_id,))
-            conn.commit()
-
-    await hub.broadcast_to_session(session_id, {
-        "type": "SESSION_STATE",
-        "session_id": session_id,
-        "status": "PAUSED",
-    })
+        def _mark_paused() -> None:
+            with open_db_conn(db_path) as conn:
+                conn.execute("UPDATE sessions SET status = 'PAUSED' WHERE id = ?", (session_id,))
+                conn.commit()
+        await asyncio.to_thread(_mark_paused)
+        await hub.broadcast_to_session(session_id, {
+            "type": "SESSION_STATE",
+            "session_id": session_id,
+            "status": "PAUSED",
+        })
     return {"status": "ok", "session_status": "PAUSED"}
 
 
 @app.post("/api/sessions/{session_id}/resume")
 async def resume_session(session_id: str) -> Dict[str, Any]:
-    """Resume session autonomous event loop."""
+    """Resume session autonomous event loop without immediate false QUIET_PARKED re-park."""
     db_path = get_db_path(session_id)
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
@@ -1220,18 +1444,57 @@ async def resume_session(session_id: str) -> Dict[str, Any]:
     runtime = await mgr.ensure_runtime(session_id)
     actual_status = "RUNNING"
     if runtime:
-        resumed = await mgr.resume_council(session_id)
-        actual_status = runtime.status if not resumed else "RUNNING"
-    else:
-        with open_db_conn(db_path) as conn:
-            conn.execute("UPDATE sessions SET status = 'RUNNING' WHERE id = ?", (session_id,))
-            conn.commit()
+        _ensure_runtime_event_wiring(mgr, runtime)
+        sess = await runtime.storage.get_session(session_id)
+        pre_status = getattr(sess, "status", "PAUSED") if sess else "PAUSED"
+        budget_ok = not (
+            sess and getattr(sess, "budget_limit_usd", 0.0) > 0
+            and getattr(sess, "total_cost_usd", 0.0) >= getattr(sess, "budget_limit_usd", 0.0)
+        )
+        # Wake active parked seats before start_session if resuming an established session
+        # with no queued waves, preventing instant QUIET_PARKED re-park.
+        if (
+            budget_ok
+            and pre_status in ("PAUSED", "QUIET_PARKED", "RUNNING")
+            and runtime.engine._pending_waves_count(session_id) == 0
+        ):
+            events = await runtime.storage.get_events(session_id=session_id)
+            has_activity = any(
+                getattr(e, "event_type", "") in ("BOARD_POST", "WHISPER", "THOUGHT", "TOOL_CALL")
+                for e in events
+            )
+            if has_activity or runtime.engine._current_wave_ids.get(session_id, 0) > 0:
+                seats = await runtime.storage.list_seats(session_id=session_id)
+                active_ids = [
+                    getattr(s, "id", "")
+                    for s in seats
+                    if getattr(s, "id", "")
+                    and getattr(s, "status", "ACTIVE") != "REMOVED"
+                    and not runtime.engine.is_seat_removed(session_id, getattr(s, "id", ""))
+                ]
+                if active_ids:
+                    runtime.engine.queue_seat_wake(session_id, active_ids)
 
-    await hub.broadcast_to_session(session_id, {
-        "type": "SESSION_STATE",
-        "session_id": session_id,
-        "status": actual_status,
-    })
+        resumed = await mgr.resume_council(session_id)
+        actual_status = await runtime.get_status()
+        if not resumed:
+            await hub.broadcast_to_session(session_id, {
+                "type": "SESSION_STATE",
+                "session_id": session_id,
+                "status": actual_status,
+            })
+    else:
+        def _mark_running() -> None:
+            with open_db_conn(db_path) as conn:
+                conn.execute("UPDATE sessions SET status = 'RUNNING' WHERE id = ?", (session_id,))
+                conn.commit()
+        await asyncio.to_thread(_mark_running)
+        await hub.broadcast_to_session(session_id, {
+            "type": "SESSION_STATE",
+            "session_id": session_id,
+            "status": actual_status,
+        })
+
     return {"status": "ok", "session_status": actual_status}
 
 
@@ -1246,30 +1509,66 @@ async def step_session(session_id: str) -> Dict[str, Any]:
     runtime = await mgr.ensure_runtime(session_id)
     post_status = "PAUSED"
     if runtime:
+        _ensure_runtime_event_wiring(mgr, runtime)
         await mgr.step_council(session_id)
-        post_status = runtime.status
+        post_status = await runtime.get_status()
+    else:
+        await hub.broadcast_to_session(session_id, {
+            "type": "SESSION_STATE",
+            "session_id": session_id,
+            "status": post_status,
+        })
 
     await hub.broadcast_to_session(session_id, {
         "type": "SESSION_STEP",
         "session_id": session_id,
-    })
-    await hub.broadcast_to_session(session_id, {
-        "type": "SESSION_STATE",
-        "session_id": session_id,
-        "status": post_status,
     })
     return {"status": "ok", "message": "Step triggered", "session_status": post_status}
 
 
 @app.post("/api/sessions/{session_id}/fork")
 async def fork_session(session_id: str, req: ForkSessionRequest) -> Dict[str, Any]:
-    """Time-travel fork at target_seq_id."""
-    new_sid = execute_fork_session(
-        parent_session_id=session_id,
-        target_seq_id=req.target_seq_id,
-        new_session_id=req.new_session_id,
-        title=req.title,
-    )
+    """Time-travel fork at target_seq_id, synchronizing active wave locks and registering the forked runtime."""
+    parent_db_path = get_db_path(session_id)
+    if not parent_db_path.exists():
+        raise HTTPException(status_code=404, detail=f"Parent session {session_id} not found")
+
+    clean_new_sid = _validate_safe_id(req.new_session_id, "session_id") if req.new_session_id is not None else None
+    mgr = get_council_manager()
+    parent_rt = await mgr.ensure_runtime(session_id)
+
+    if parent_rt is not None:
+        async with parent_rt.roster_lock:
+            wave_lock = parent_rt.engine._active_wave_locks.get(session_id)
+            if wave_lock is not None:
+                async with wave_lock:
+                    new_sid = await asyncio.to_thread(
+                        execute_fork_session,
+                        session_id,
+                        req.target_seq_id,
+                        clean_new_sid,
+                        req.title,
+                    )
+            else:
+                new_sid = await asyncio.to_thread(
+                    execute_fork_session,
+                    session_id,
+                    req.target_seq_id,
+                    clean_new_sid,
+                    req.title,
+                )
+    else:
+        new_sid = await asyncio.to_thread(
+            execute_fork_session,
+            session_id,
+            req.target_seq_id,
+            clean_new_sid,
+            req.title,
+        )
+
+    forked_rt = await mgr.ensure_runtime(new_sid)
+    _ensure_runtime_event_wiring(mgr, forked_rt)
+
     return {
         "status": "ok",
         "parent_session_id": session_id,
@@ -1289,36 +1588,34 @@ async def resolve_handoff(session_id: str, req: HandoffResolveRequest) -> Dict[s
     runtime = await mgr.ensure_runtime(session_id)
     if not runtime:
         raise HTTPException(status_code=404, detail="Session not found")
+    _ensure_runtime_event_wiring(mgr, runtime)
+
     if req.action == "accept":
         res = await mgr.end_council(session_id, mode="graceful", generate_debrief=True)
-        await hub.broadcast_to_session(session_id, {
-            "type": "SESSION_STATE",
-            "session_id": session_id,
-            "status": "COMPLETED",
-        })
-        await hub.broadcast_coordinator({
-            "type": "MUTATION_BADGE",
-            "type_name": "control",
-            "text": f"Council {session_id} accepted & archived (COMPLETED).",
-            "session_id": session_id,
-        })
         return {"status": "ok", "session_status": "COMPLETED", "debrief": res}
     elif req.action == "reopen":
-        await mgr.control_council(session_id, "reopen")
-        if req.note:
-            await mgr.broadcast_message(session_id, f"[OBSERVER NOTE] Council reopened: {req.note}")
-        await hub.broadcast_to_session(session_id, {
-            "type": "SESSION_STATE",
-            "session_id": session_id,
-            "status": "RUNNING",
-        })
+        note_str = (req.note or "").strip()
+        if not note_str:
+            seats = await runtime.storage.list_seats(session_id=session_id)
+            active_ids = [
+                getattr(s, "id", "")
+                for s in seats
+                if getattr(s, "id", "")
+                and getattr(s, "status", "ACTIVE") != "REMOVED"
+                and not runtime.engine.is_seat_removed(session_id, getattr(s, "id", ""))
+            ]
+            if active_ids:
+                runtime.engine.queue_seat_wake(session_id, active_ids)
+
+        await mgr.control_council(session_id, "reopen", value=req.note)
+        actual_status = await runtime.get_status()
         await hub.broadcast_coordinator({
             "type": "MUTATION_BADGE",
             "type_name": "control",
             "text": f"Council {session_id} reopened with note: {req.note or 'No note'}",
             "session_id": session_id,
         })
-        return {"status": "ok", "session_status": "RUNNING", "note": req.note}
+        return {"status": "ok", "session_status": actual_status, "note": req.note}
     else:
         raise HTTPException(status_code=400, detail="Action must be 'accept' or 'reopen'")
 
@@ -1327,8 +1624,11 @@ async def resolve_handoff(session_id: str, req: HandoffResolveRequest) -> Dict[s
 async def hot_add_seat(session_id: str, req: HotAddSeatRequest) -> Dict[str, Any]:
     """Hot-add a seat dynamically to a running or active council."""
     mgr = get_council_manager()
+    runtime = await mgr.ensure_runtime(session_id)
+    if not runtime:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _ensure_runtime_event_wiring(mgr, runtime)
     try:
-        await mgr.ensure_runtime(session_id)
         seat_info = await mgr.add_seat(
             session_id=session_id,
             display_name=req.display_name,
@@ -1338,13 +1638,6 @@ async def hot_add_seat(session_id: str, req: HotAddSeatRequest) -> Dict[str, Any
             config=req.config,
             onboarding_mode=req.onboarding_mode,
         )
-        await hub.broadcast_coordinator({
-            "type": "MUTATION_BADGE",
-            "type_name": "add",
-            "text": f"Hot-added Seat '{req.display_name}' ({seat_info.get('seat_id', '')}) to council {session_id}",
-            "seat_id": seat_info.get("seat_id"),
-            "session_id": session_id,
-        })
         return {"status": "ok", "seat": seat_info}
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
@@ -1355,16 +1648,14 @@ async def hot_add_seat(session_id: str, req: HotAddSeatRequest) -> Dict[str, Any
 @app.post("/api/sessions/{session_id}/seats/{seat_id}/hot-remove")
 async def hot_remove_seat(session_id: str, seat_id: str, req: HotRemoveSeatRequest = HotRemoveSeatRequest()) -> Dict[str, Any]:
     """Hot-remove (retire) a seat dynamically from an active council."""
+    clean_seat_id = _validate_safe_id(seat_id, "seat_id")
     mgr = get_council_manager()
+    runtime = await mgr.ensure_runtime(session_id)
+    if not runtime:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _ensure_runtime_event_wiring(mgr, runtime)
     try:
-        res = await mgr.remove_seat(session_id=session_id, seat_id=seat_id, reason=req.reason or "")
-        await hub.broadcast_coordinator({
-            "type": "MUTATION_BADGE",
-            "type_name": "remove",
-            "text": f"Retired Seat '{seat_id}' from council {session_id}",
-            "seat_id": seat_id,
-            "session_id": session_id,
-        })
+        res = await mgr.remove_seat(session_id=session_id, seat_id=clean_seat_id, reason=req.reason or "")
         return {"status": "ok", "result": res}
     except ValueError as ve:
         raise HTTPException(status_code=404, detail=str(ve))
@@ -1475,25 +1766,28 @@ async def _run_coordinator_turn(message: str, active_session_id: Optional[str]) 
     for tc in result.get("tool_calls", []):
         tname = tc.get("name")
         targs = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+        tc_res = tc.get("result") if isinstance(tc.get("result"), dict) else {}
         if tname == "create_council":
             rich_card = await _build_launch_card_from_tool_call(tc, mgr, new_sids)
             launch_cards.append(rich_card)
             if rich_card.get("session_id"):
                 created_session_ids.append(rich_card["session_id"])
-        elif tname in ("add_seat", "remove_seat", "control_council", "end_council"):
+        elif tname == "control_council" and tc_res.get("status") != "error":
+            action_name = targs.get("action") or "control"
             mutation_badges.append({
                 "type": "MUTATION_BADGE",
-                "type_name": "add" if tname == "add_seat" else ("remove" if tname == "remove_seat" else "control"),
-                "text": f"Executed tool: {tname}",
+                "type_name": "control",
+                "text": f"Executed tool: control_council ({action_name})",
                 "session_id": targs.get("session_id") or active_session_id,
                 "details": targs,
-                "result": tc.get("result"),
+                "result": tc_res,
                 "timestamp": now_iso,
             })
 
-    created_sid = created_session_ids[-1] if created_session_ids else None
+    created_sid = created_session_ids[-1] if created_session_ids else result.get("created_session_id")
     result["created_session_id"] = created_sid
     result["launch_cards"] = launch_cards
+    resolved_active_sid = created_sid or active_session_id
 
     # Broadcast coordinator message to WebSocket listeners
     await hub.broadcast_coordinator({
@@ -1502,7 +1796,7 @@ async def _run_coordinator_turn(message: str, active_session_id: Optional[str]) 
         "content": result.get("response", ""),
         "tool_calls": result.get("tool_calls", []),
         "cost_usd": result.get("cost_usd", 0.0),
-        "active_session_id": active_session_id,
+        "active_session_id": resolved_active_sid,
         "created_session_id": created_sid,
         "launch_cards": launch_cards,
         "timestamp": now_iso,
@@ -1572,11 +1866,17 @@ async def list_arenas() -> List[Dict[str, Any]]:
 @app.get("/api/arenas/{arena_id}")
 async def get_arena(arena_id: str) -> Dict[str, Any]:
     """Get full arena configuration by id."""
-    arena_file = ARENAS_DIR / f"{arena_id}.json"
+    clean_arena_id = _validate_safe_id(arena_id, "arena_id")
+    arenas_root = ARENAS_DIR.resolve()
+    arena_file = (arenas_root / f"{clean_arena_id}.json").resolve()
+    try:
+        arena_file.relative_to(arenas_root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid arena ID")
     if not arena_file.exists():
         raise HTTPException(status_code=404, detail="Arena not found")
     try:
-        return json.loads(arena_file.read_text())
+        return await asyncio.to_thread(lambda: json.loads(arena_file.read_text(encoding="utf-8")))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to parse arena config: {e}")
 
@@ -1584,17 +1884,18 @@ async def get_arena(arena_id: str) -> Dict[str, Any]:
 @app.get("/api/models")
 async def list_models_endpoint() -> Dict[str, Any]:
     """Return configured providers, available models (including Ollama Cloud), and coordinator target."""
-    from orchestrator.coordinator import list_available_models
+    from orchestrator.coordinator import list_available_models_async
     from orchestrator.providers import get_configured_providers
 
     coord = get_coordinator()
+    models = await list_available_models_async()
     return {
         "configured_providers": get_configured_providers(),
         "coordinator": {
             "provider": coord.provider_name,
             "model_id": coord.model_id,
         },
-        "models": list_available_models(),
+        "models": models,
     }
 
 
@@ -1626,143 +1927,117 @@ async def get_events(
     since_seq: int = Query(0, ge=0),
     limit: int = Query(200, ge=1, le=1000),
     include_thoughts: bool = Query(True),
+    tail: bool = Query(False),
 ) -> List[Dict[str, Any]]:
-    """Query events with visibility projection."""
+    """Query events with visibility projection. When tail=True, returns newest `limit` events in ascending order."""
     db_path = get_db_path(session_id)
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    with open_db_conn(db_path) as conn:
-        cur = conn.cursor()
-        query = "SELECT * FROM events WHERE session_id = ? AND seq_id > ?"
-        params: List[Any] = [session_id, since_seq]
+    def _query_events() -> List[Dict[str, Any]]:
+        with open_db_conn(db_path) as conn:
+            cur = conn.cursor()
+            query = "SELECT * FROM events WHERE session_id = ? AND seq_id > ?"
+            params: List[Any] = [session_id, since_seq]
 
-        if not include_thoughts:
-            query += " AND event_type != 'THOUGHT'"
+            if not include_thoughts:
+                query += " AND event_type != 'THOUGHT'"
 
-        query += " ORDER BY seq_id ASC LIMIT ?"
-        params.append(limit)
+            order_dir = "DESC" if tail else "ASC"
+            query += f" ORDER BY seq_id {order_dir} LIMIT ?"
+            params.append(limit)
 
-        rows = cur.execute(query, params).fetchall()
-        events = []
-        for r in rows:
-            events.append({
-                "seq_id": r["seq_id"],
-                "session_id": r["session_id"],
-                "wave_id": r["wave_id"],
-                "seat_id": r["seat_id"],
-                "event_type": r["event_type"],
-                "visibility": r["visibility"],
-                "target_seats": _safe_json_loads(r["target_seats_json"], []),
-                "payload": _safe_json_loads(r["payload_json"], {}),
-                "git_commit_sha": r["git_commit_sha"],
-                "input_tokens": r["input_tokens"],
-                "cached_tokens": r["cached_tokens"],
-                "output_tokens": r["output_tokens"],
-                "cost_usd": r["cost_usd"],
-                "created_at": r["created_at"],
-            })
-        return events
+            rows = cur.execute(query, params).fetchall()
+            if tail:
+                rows = list(reversed(rows))
+            events = []
+            for r in rows:
+                events.append({
+                    "seq_id": r["seq_id"],
+                    "session_id": r["session_id"],
+                    "wave_id": r["wave_id"],
+                    "seat_id": r["seat_id"],
+                    "event_type": r["event_type"],
+                    "visibility": r["visibility"],
+                    "target_seats": _safe_json_loads(r["target_seats_json"], []),
+                    "payload": _safe_json_loads(r["payload_json"], {}),
+                    "git_commit_sha": r["git_commit_sha"],
+                    "input_tokens": r["input_tokens"],
+                    "cached_tokens": r["cached_tokens"],
+                    "output_tokens": r["output_tokens"],
+                    "cost_usd": r["cost_usd"],
+                    "created_at": r["created_at"],
+                })
+            return events
+
+    return await asyncio.to_thread(_query_events)
+
+
+async def _unpark_quiet_session_if_needed(runtime: Any, session_id: str) -> None:
+    """Transition QUIET_PARKED session back to RUNNING when Observer sends new input."""
+    current_status = await runtime.get_status()
+    if current_status == "QUIET_PARKED":
+        await runtime.storage.update_session(session_id=session_id, status="RUNNING")
+        runtime.metadata["status"] = "RUNNING"
+        pause_ev = runtime.engine._pause_events.setdefault(session_id, asyncio.Event())
+        pause_ev.set()
+        await hub.broadcast_to_session(session_id, {
+            "type": "SESSION_STATE",
+            "session_id": session_id,
+            "status": "RUNNING",
+        })
 
 
 @app.post("/api/sessions/{session_id}/broadcast")
 async def post_observer_broadcast(session_id: str, req: ObserverBroadcastRequest) -> Dict[str, Any]:
-    """Post an Observer message to the shared board (waking all or @mentioned seats)."""
+    """Post an Observer message to the shared board via CouncilManager (waking all or @mentioned active seats)."""
     db_path = get_db_path(session_id)
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    payload = {"content": req.content, "message": req.content, "mentions": req.mentions}
-    with open_db_conn(db_path) as conn:
-        cur = conn.cursor()
-        # Find current wave_id
-        last_wave = cur.execute("SELECT MAX(wave_id) FROM events WHERE session_id = ?", (session_id,)).fetchone()[0] or 1
-        cur.execute("""
-            INSERT INTO events (session_id, wave_id, seat_id, event_type, visibility, target_seats_json, payload_json)
-            VALUES (?, ?, NULL, 'OBSERVER_POST', 'PUBLIC', ?, ?)
-        """, (
-            session_id,
-            last_wave,
-            json.dumps(req.mentions),
-            json.dumps(payload),
-        ))
-        seq_id = cur.lastrowid
-        conn.commit()
-
-    # Wake engine seats if council runtime is actively managed
     mgr = get_council_manager()
-    runtime = mgr.get_council(session_id)
-    if runtime and hasattr(runtime, "engine") and runtime.engine:
-        runtime.engine.queue_seat_wake(session_id, req.mentions if req.mentions else None)
+    runtime = await mgr.ensure_runtime(session_id)
+    if not runtime:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _ensure_runtime_event_wiring(mgr, runtime)
 
-    event_payload = {
-        "type": "EVENT",
-        "session_id": session_id,
-        "event": {
-            "seq_id": seq_id,
-            "wave_id": last_wave,
-            "seat_id": None,
-            "event_type": "OBSERVER_POST",
-            "visibility": "PUBLIC",
-            "target_seats": req.mentions,
-            "payload": payload,
-            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        }
-    }
-    await hub.broadcast_to_session(session_id, event_payload)
+    await _unpark_quiet_session_if_needed(runtime, session_id)
+
+    ok = await mgr.broadcast_message(session_id, req.content, mentions=req.mentions)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    seq_id = await runtime.storage.get_latest_seq_id(session_id)
     return {"status": "ok", "seq_id": seq_id}
 
 
 @app.post("/api/sessions/{session_id}/dm")
 async def post_user_dm(session_id: str, req: UserDMRequest) -> Dict[str, Any]:
-    """Send a private 1-on-1 off-board DM to a specific seat without posting to the public board."""
+    """Send a private 1-on-1 off-board DM to a specific active seat via CouncilManager & Bounce Guard."""
     db_path = get_db_path(session_id)
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    clean_seat_id = req.seat_id.lstrip("@")
-    with open_db_conn(db_path) as conn:
-        cur = conn.cursor()
-        # Verify seat exists
-        seat = cur.execute("SELECT id FROM seats WHERE session_id = ? AND id = ?", (session_id, clean_seat_id)).fetchone()
-        if not seat:
-            raise HTTPException(status_code=404, detail=f"Seat {req.seat_id} not found in session")
-
-        last_wave = cur.execute("SELECT MAX(wave_id) FROM events WHERE session_id = ?", (session_id,)).fetchone()[0] or 1
-        dm_payload = {"seat_id": clean_seat_id, "content": req.content, "message": req.content, "from": "Observer"}
-        cur.execute("""
-            INSERT INTO events (session_id, wave_id, seat_id, event_type, visibility, target_seats_json, payload_json)
-            VALUES (?, ?, NULL, 'USER_DM', 'USER_DM', ?, ?)
-        """, (
-            session_id,
-            last_wave,
-            json.dumps([clean_seat_id]),
-            json.dumps(dm_payload),
-        ))
-        seq_id = cur.lastrowid
-        conn.commit()
-
-    # Wake target seat in engine if runtime is active
+    clean_seat_id = _validate_safe_id(req.seat_id, "seat_id")
     mgr = get_council_manager()
-    runtime = mgr.get_council(session_id)
-    if runtime and hasattr(runtime, "engine") and runtime.engine:
-        runtime.engine.queue_seat_wake(session_id, [clean_seat_id])
+    runtime = await mgr.ensure_runtime(session_id)
+    if not runtime:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _ensure_runtime_event_wiring(mgr, runtime)
 
-    event_payload = {
-        "type": "EVENT",
-        "session_id": session_id,
-        "event": {
-            "seq_id": seq_id,
-            "wave_id": last_wave,
-            "seat_id": None,
-            "event_type": "USER_DM",
-            "visibility": "USER_DM",
-            "target_seats": [clean_seat_id],
-            "payload": dm_payload,
-            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        }
-    }
-    await hub.broadcast_to_session(session_id, event_payload)
+    seat = await runtime.storage.get_seat(clean_seat_id, session_id=session_id)
+    if not seat:
+        raise HTTPException(status_code=404, detail=f"Seat {req.seat_id} not found in session")
+    if runtime.engine.is_seat_removed(session_id, clean_seat_id) or getattr(seat, "status", "ACTIVE") != "ACTIVE":
+        raise HTTPException(status_code=400, detail=f"Seat {clean_seat_id} has been removed and cannot receive DMs")
+
+    await _unpark_quiet_session_if_needed(runtime, session_id)
+
+    ok = await mgr.relay_user_dm(session_id, clean_seat_id, req.content)
+    if not ok:
+        raise HTTPException(status_code=400, detail=f"Failed to deliver DM to seat {clean_seat_id}")
+
+    seq_id = await runtime.storage.get_latest_seq_id(session_id)
     return {"status": "ok", "seq_id": seq_id}
 
 
@@ -1802,86 +2077,122 @@ async def list_seats(session_id: str, include_removed: bool = Query(False)) -> L
 @app.get("/api/sessions/{session_id}/seats/{seat_id}/mind")
 async def get_seat_mind(session_id: str, seat_id: str) -> Dict[str, Any]:
     """Retrieve unfiltered thoughts, private scratchpad outputs, and DMs for a seat."""
+    clean_seat_id = _validate_safe_id(seat_id, "seat_id")
     db_path = get_db_path(session_id)
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    with open_db_conn(db_path) as conn:
-        cur = conn.cursor()
-        seat = cur.execute("SELECT * FROM seats WHERE session_id = ? AND id = ?", (session_id, seat_id)).fetchone()
-        if not seat:
-            raise HTTPException(status_code=404, detail=f"Seat {seat_id} not found")
+    def _query_mind() -> Dict[str, Any]:
+        with open_db_conn(db_path) as conn:
+            cur = conn.cursor()
+            seat = cur.execute(
+                "SELECT * FROM seats WHERE session_id = ? AND id = ?",
+                (session_id, clean_seat_id),
+            ).fetchone()
+            if not seat:
+                raise HTTPException(status_code=404, detail=f"Seat {seat_id} not found")
 
-        # Thoughts by this seat
-        thought_rows = cur.execute("""
-            SELECT seq_id, wave_id, payload_json, created_at
-            FROM events
-            WHERE session_id = ? AND seat_id = ? AND event_type = 'THOUGHT'
-            ORDER BY seq_id DESC LIMIT 50
-        """, (session_id, seat_id)).fetchall()
+            # Thoughts by this seat
+            thought_rows = cur.execute("""
+                SELECT seq_id, wave_id, payload_json, created_at
+                FROM events
+                WHERE session_id = ? AND seat_id = ? AND event_type = 'THOUGHT'
+                ORDER BY seq_id DESC LIMIT 50
+            """, (session_id, clean_seat_id)).fetchall()
 
-        # DMs targeting this seat
-        dm_rows = cur.execute("""
-            SELECT seq_id, wave_id, payload_json, created_at
-            FROM events
-            WHERE session_id = ? AND event_type = 'USER_DM' AND target_seats_json LIKE ?
-            ORDER BY seq_id DESC LIMIT 50
-        """, (session_id, f'%"{seat_id}"%')).fetchall()
+            # DMs targeting this seat (escape LIKE wildcards \, %, _)
+            escaped_seat = (
+                clean_seat_id
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            dm_rows = cur.execute("""
+                SELECT seq_id, wave_id, payload_json, created_at
+                FROM events
+                WHERE session_id = ? AND event_type = 'USER_DM' AND target_seats_json LIKE ? ESCAPE '\\'
+                ORDER BY seq_id DESC LIMIT 50
+            """, (session_id, f'%"{escaped_seat}"%')).fetchall()
 
-    return {
-        "seat_id": seat_id,
-        "display_name": seat["display_name"],
-        "model_id": seat["model_id"],
-        "state": seat["state"],
-        "thoughts": [
-            {
+        thoughts_out = []
+        for r in thought_rows:
+            p = _safe_json_loads(r["payload_json"], {})
+            if not isinstance(p, dict):
+                p = {}
+            thoughts_out.append({
                 "seq_id": r["seq_id"],
                 "wave_id": r["wave_id"],
-                "content": json.loads(r["payload_json"] or "{}").get("thought") or json.loads(r["payload_json"] or "{}").get("content", ""),
+                "content": p.get("thought") or p.get("content", ""),
                 "created_at": r["created_at"],
-            }
-            for r in thought_rows
-        ],
-        "dms": [
-            {
+            })
+
+        dms_out = []
+        for r in dm_rows:
+            p = _safe_json_loads(r["payload_json"], {})
+            if not isinstance(p, dict):
+                p = {}
+            dms_out.append({
                 "seq_id": r["seq_id"],
                 "wave_id": r["wave_id"],
-                "content": json.loads(r["payload_json"] or "{}").get("content") or json.loads(r["payload_json"] or "{}").get("message", ""),
+                "content": p.get("content") or p.get("message", ""),
                 "created_at": r["created_at"],
-            }
-            for r in dm_rows
-        ],
-    }
+            })
+
+        return {
+            "seat_id": clean_seat_id,
+            "display_name": seat["display_name"],
+            "model_id": seat["model_id"],
+            "state": seat["state"],
+            "thoughts": thoughts_out,
+            "dms": dms_out,
+        }
+
+    return await asyncio.to_thread(_query_mind)
 
 
 @app.get("/api/sessions/{session_id}/seats/{seat_id}/files")
 async def list_seat_private_files(session_id: str, seat_id: str) -> Dict[str, Any]:
-    """List private files in /private/<seat_id>/."""
-    seat_private_dir = get_session_dir(session_id) / "private" / seat_id
-    if not seat_private_dir.exists():
-        return {"seat_id": seat_id, "files": []}
+    """List private files in /private/<seat_id>/ with traversal protection."""
+    clean_seat_id = _validate_safe_id(seat_id, "seat_id")
+    private_root = (get_session_dir(session_id) / "private").resolve()
+    seat_private_dir = (private_root / clean_seat_id).resolve()
+    try:
+        seat_private_dir.relative_to(private_root)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Directory traversal forbidden")
 
-    files = []
-    for root, _, filenames in os.walk(seat_private_dir):
-        for fn in filenames:
-            full_p = Path(root) / fn
-            rel_p = str(full_p.relative_to(seat_private_dir))
-            files.append({
-                "path": rel_p,
-                "size_bytes": full_p.stat().st_size,
-                "modified_at": datetime.datetime.fromtimestamp(full_p.stat().st_mtime, datetime.timezone.utc).isoformat(),
-            })
-    return {"seat_id": seat_id, "files": sorted(files, key=lambda x: x["path"])}
+    if not seat_private_dir.exists():
+        return {"seat_id": clean_seat_id, "files": []}
+
+    def _walk_private() -> List[Dict[str, Any]]:
+        files = []
+        for root, _, filenames in os.walk(seat_private_dir):
+            for fn in filenames:
+                full_p = Path(root) / fn
+                rel_p = str(full_p.relative_to(seat_private_dir))
+                st = full_p.stat()
+                files.append({
+                    "path": rel_p,
+                    "size_bytes": st.st_size,
+                    "modified_at": datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc).isoformat(),
+                })
+        return sorted(files, key=lambda x: x["path"])
+
+    return {"seat_id": clean_seat_id, "files": await asyncio.to_thread(_walk_private)}
 
 
 @app.get("/api/sessions/{session_id}/seats/{seat_id}/files/{file_path:path}")
 async def read_seat_private_file(session_id: str, seat_id: str, file_path: str) -> Response:
     """Read contents of a private file inside /private/<seat_id>/ with directory traversal protection."""
-    if not seat_id or ".." in seat_id or "/" in seat_id or "\\" in seat_id:
-        raise HTTPException(status_code=400, detail="Invalid seat ID")
-    seat_private_dir = (get_session_dir(session_id) / "private" / seat_id).resolve()
-    target_path = (seat_private_dir / file_path).resolve()
+    clean_seat_id = _validate_safe_id(seat_id, "seat_id")
+    private_root = (get_session_dir(session_id) / "private").resolve()
+    seat_private_dir = (private_root / clean_seat_id).resolve()
+    try:
+        seat_private_dir.relative_to(private_root)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Directory traversal forbidden")
 
+    target_path = (seat_private_dir / file_path).resolve()
     try:
         target_path.relative_to(seat_private_dir)
     except ValueError:
@@ -1893,7 +2204,7 @@ async def read_seat_private_file(session_id: str, seat_id: str, file_path: str) 
     content_type = content_type or "text/plain"
 
     try:
-        data = target_path.read_bytes()
+        data = await asyncio.to_thread(target_path.read_bytes)
         return Response(content=data, media_type=content_type)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to read file: {e}")
@@ -1910,38 +2221,44 @@ async def list_shared_tree(session_id: str) -> List[Dict[str, Any]]:
     if not shared_dir.exists():
         return []
 
-    tree: List[Dict[str, Any]] = []
-    for root, dirs, files in os.walk(shared_dir):
-        if ".git" in dirs:
-            dirs.remove(".git")  # Skip git internal metadata
-        for fn in files:
-            full_p = Path(root) / fn
-            rel_p = str(full_p.relative_to(shared_dir))
-            tree.append({
-                "path": rel_p,
-                "size_bytes": full_p.stat().st_size,
-                "modified_at": datetime.datetime.fromtimestamp(full_p.stat().st_mtime, datetime.timezone.utc).isoformat(),
-            })
-    return sorted(tree, key=lambda x: x["path"])
+    def _walk_shared() -> List[Dict[str, Any]]:
+        tree: List[Dict[str, Any]] = []
+        for root, dirs, files in os.walk(shared_dir):
+            if ".git" in dirs:
+                dirs.remove(".git")  # Skip git internal metadata
+            for fn in files:
+                full_p = Path(root) / fn
+                rel_p = str(full_p.relative_to(shared_dir))
+                st = full_p.stat()
+                tree.append({
+                    "path": rel_p,
+                    "size_bytes": st.st_size,
+                    "modified_at": datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc).isoformat(),
+                })
+        return sorted(tree, key=lambda x: x["path"])
+
+    return await asyncio.to_thread(_walk_shared)
 
 
 @app.get("/api/sessions/{session_id}/shared/file")
 async def read_shared_file(session_id: str, path: str = Query(...)) -> Response:
-    """Read contents of a file in /shared/."""
+    """Read contents of a file in /shared/ (blocking .git internals and traversal)."""
     shared_dir = (get_session_dir(session_id) / "shared").resolve()
     target_path = (shared_dir / path).resolve()
 
     try:
-        target_path.relative_to(shared_dir)
+        rel_path = target_path.relative_to(shared_dir)
     except ValueError:
         raise HTTPException(status_code=403, detail="Directory traversal forbidden")
+    if ".git" in rel_path.parts:
+        raise HTTPException(status_code=403, detail="Access to .git internals forbidden")
     if not target_path.exists() or not target_path.is_file():
         raise HTTPException(status_code=404, detail="File not found")
 
     content_type, _ = mimetypes.guess_type(str(target_path))
     content_type = content_type or "text/plain"
     try:
-        data = target_path.read_bytes()
+        data = await asyncio.to_thread(target_path.read_bytes)
         return Response(content=data, media_type=content_type)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to read file: {e}")
@@ -1983,62 +2300,73 @@ async def get_git_log(session_id: str, limit: int = Query(30, ge=1, le=100)) -> 
     if not (shared_dir / ".git").exists():
         return []
 
-    try:
-        res = subprocess.run(
-            ["git", "log", f"-n{limit}", "--pretty=format:%H%x09%an%x09%at%x09%s"],
-            cwd=shared_dir,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        commits = []
-        for line in res.stdout.strip().split("\n"):
-            if not line:
-                continue
-            parts = line.split("\t")
-            if len(parts) >= 4:
-                sha, author, ts, msg = parts[0], parts[1], parts[2], parts[3]
-                commits.append({
-                    "sha": sha,
-                    "author": author,
-                    "timestamp": datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).isoformat(),
-                    "message": msg,
-                })
-        return commits
-    except Exception as e:
-        print(f"Git log failed: {e}")
-        return []
+    def _run_git_log() -> List[Dict[str, Any]]:
+        try:
+            res = subprocess.run(
+                ["git", "log", f"-n{limit}", "--pretty=format:%H%x09%an%x09%at%x09%s"],
+                cwd=shared_dir,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            commits = []
+            for line in res.stdout.strip().split("\n"):
+                if not line:
+                    continue
+                parts = line.split("\t")
+                if len(parts) >= 4:
+                    sha, author, ts, msg = parts[0], parts[1], parts[2], parts[3]
+                    commits.append({
+                        "sha": sha,
+                        "author": author,
+                        "timestamp": datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).isoformat(),
+                        "message": msg,
+                    })
+            return commits
+        except Exception as e:
+            print(f"Git log failed: {e}")
+            return []
+
+    return await asyncio.to_thread(_run_git_log)
 
 
 @app.get("/api/sessions/{session_id}/git/diff")
 async def get_git_diff(session_id: str, commit_sha: Optional[str] = None) -> Dict[str, Any]:
-    """Retrieve git diff for a commit or uncommitted working tree."""
+    """Retrieve git diff for a validated hex commit SHA or uncommitted working tree."""
+    if commit_sha is not None:
+        clean_sha = commit_sha.strip()
+        if not clean_sha or not re.fullmatch(r"[0-9a-fA-F]{4,64}", clean_sha):
+            raise HTTPException(status_code=400, detail="Invalid commit SHA")
+        commit_sha = clean_sha
+
     shared_dir = get_session_dir(session_id) / "shared"
     if not (shared_dir / ".git").exists():
         return {"diff": "", "files_changed": []}
 
-    try:
-        if commit_sha:
-            cmd = ["git", "show", "--patch", commit_sha]
-        else:
-            head_check = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=shared_dir, capture_output=True)
-            if head_check.returncode == 0:
-                cmd = ["git", "diff", "HEAD"]
+    def _run_git_diff() -> Dict[str, Any]:
+        try:
+            if commit_sha:
+                cmd = ["git", "show", "--patch", commit_sha]
             else:
-                cmd = ["git", "diff"]
+                head_check = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=shared_dir, capture_output=True)
+                if head_check.returncode == 0:
+                    cmd = ["git", "diff", "HEAD"]
+                else:
+                    cmd = ["git", "diff"]
 
-        res = subprocess.run(cmd, cwd=shared_dir, capture_output=True, text=True)
-        diff_text = res.stdout
+            res = subprocess.run(cmd, cwd=shared_dir, capture_output=True, text=True)
+            diff_text = res.stdout
 
-        # Extract file names changed
-        files_changed = []
-        for line in diff_text.split("\n"):
-            if line.startswith("+++ b/"):
-                files_changed.append(line.replace("+++ b/", ""))
+            files_changed = []
+            for line in diff_text.split("\n"):
+                if line.startswith("+++ b/"):
+                    files_changed.append(line.replace("+++ b/", ""))
 
-        return {"diff": diff_text, "files_changed": files_changed}
-    except Exception as e:
-        return {"diff": f"Failed to generate diff: {e}", "files_changed": []}
+            return {"diff": diff_text, "files_changed": files_changed}
+        except Exception as e:
+            return {"diff": f"Failed to generate diff: {e}", "files_changed": []}
+
+    return await asyncio.to_thread(_run_git_diff)
 
 
 # ==============================================================================
@@ -2101,7 +2429,9 @@ async def resolve_firewall_decision(session_id: str, call_id: int, req: Firewall
     runtime = mgr.get_council(session_id)
     if runtime and hasattr(runtime, "ipc_broker") and runtime.ipc_broker and hasattr(runtime.ipc_broker, "firewall"):
         fw = runtime.ipc_broker.firewall
-        req_summary = json.loads(row["request_summary_json"] or "{}")
+        req_summary = _safe_json_loads(row["request_summary_json"], {})
+        if not isinstance(req_summary, dict):
+            req_summary = {}
         target_req_id = req_summary.get("request_id") or req_summary.get("id") or str(call_id)
         if target_req_id in fw.pending_futures:
             if req.decision == "APPROVED":
@@ -2123,8 +2453,9 @@ async def resolve_firewall_decision(session_id: str, call_id: int, req: Firewall
         "session_id": session_id,
         "call_id": call_id,
         "decision": req.decision,
+        "reason": req.reason or "",
     })
-    return {"status": "ok", "call_id": call_id, "decision": req.decision}
+    return {"status": "ok", "call_id": call_id, "decision": req.decision, "reason": req.reason}
 
 
 @app.get("/api/sessions/{session_id}/firewall/audit")
@@ -2208,11 +2539,21 @@ async def get_session_stats(session_id: str) -> Dict[str, Any]:
 # Live Playground Stage Proxy (/stage/<session_id>/)
 # ==============================================================================
 
+_STAGE_CSP = "sandbox allow-scripts allow-forms allow-modals allow-popups; frame-ancestors 'self'"
+
+
+def _apply_stage_headers(response: Response) -> Response:
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Content-Security-Policy"] = _STAGE_CSP
+    return response
+
+
 @app.get("/stage/{session_id}")
 @app.get("/stage/{session_id}/")
 @app.get("/stage/{session_id}/{filepath:path}")
 async def serve_live_stage(session_id: str, filepath: str = "") -> Response:
-    """Live Playground Stage proxy serving /shared/web/index.html and assets."""
+    """Live Playground Stage proxy serving /shared/web/index.html and assets in a sandboxed CSP."""
     shared_web_dir = (get_session_dir(session_id) / "shared" / "web").resolve()
 
     if not filepath or filepath == "/":
@@ -2224,9 +2565,11 @@ async def serve_live_stage(session_id: str, filepath: str = "") -> Response:
 
     # Directory traversal prevention
     try:
-        target_file.relative_to(shared_web_dir)
+        rel_stage = target_file.relative_to(shared_web_dir)
     except ValueError:
         raise HTTPException(status_code=403, detail="Directory traversal forbidden")
+    if ".git" in rel_stage.parts:
+        raise HTTPException(status_code=403, detail="Access to .git internals forbidden")
 
     if not target_file.exists():
         if filepath == "index.html":
@@ -2281,12 +2624,12 @@ async def serve_live_stage(session_id: str, filepath: str = "") -> Response:
     </div>
 </body>
 </html>"""
-            return HTMLResponse(content=fallback_html, status_code=200)
+            return _apply_stage_headers(HTMLResponse(content=fallback_html, status_code=200))
         raise HTTPException(status_code=404, detail="File not found")
 
     content_type, _ = mimetypes.guess_type(str(target_file))
     content_type = content_type or "text/plain"
-    return FileResponse(path=str(target_file), media_type=content_type)
+    return _apply_stage_headers(FileResponse(path=str(target_file), media_type=content_type))
 
 
 # ==============================================================================
@@ -2296,6 +2639,9 @@ async def serve_live_stage(session_id: str, filepath: str = "") -> Response:
 @app.websocket("/ws/coordinator")
 async def coordinator_websocket_endpoint(websocket: WebSocket) -> None:
     """Real-time WebSocket for streaming Coordinator messages, Launch Cards, mutation badges, non-blocking petitions, and Handoff Cards."""
+    if not _validate_ws_origin(websocket):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
     await hub.connect_coordinator(websocket)
     try:
         await websocket.send_text(json.dumps({
@@ -2317,7 +2663,7 @@ async def coordinator_websocket_endpoint(websocket: WebSocket) -> None:
                     active_sid = msg.get("active_session_id")
                     await _run_coordinator_turn(user_msg, active_sid)
             except Exception as e:
-                await websocket.send_text(json.dumps({"type": "ERROR", "message": str(e)}))
+                await websocket.send_text(json.dumps({"type": "ERROR", "message": getattr(e, "detail", None) or str(e)}))
     except WebSocketDisconnect:
         await hub.disconnect_coordinator(websocket)
     except Exception:
@@ -2327,6 +2673,9 @@ async def coordinator_websocket_endpoint(websocket: WebSocket) -> None:
 @app.websocket("/ws")
 async def global_websocket_endpoint(websocket: WebSocket) -> None:
     """Global WebSocket connection for overall session list monitoring."""
+    if not _validate_ws_origin(websocket):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
     await hub.connect(websocket, None)
     try:
         await websocket.send_text(json.dumps({
@@ -2354,6 +2703,15 @@ async def global_websocket_endpoint(websocket: WebSocket) -> None:
 @app.websocket("/ws/sessions/{session_id}")
 async def session_websocket_endpoint(websocket: WebSocket, session_id: str) -> None:
     """WebSocket stream for real-time events, chat, thoughts, and approvals."""
+    if not _validate_ws_origin(websocket):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+    try:
+        get_session_dir(session_id, create=False)
+    except HTTPException:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     await hub.connect(websocket, session_id)
     try:
         # Send initial connection ack
@@ -2392,7 +2750,7 @@ async def session_websocket_endpoint(websocket: WebSocket, session_id: str) -> N
                 elif action == "firewall_decision":
                     call_id = int(msg.get("call_id", 0))
                     decision = msg.get("decision", "REJECTED")
-                    req = FirewallDecisionRequest(decision=decision)
+                    req = FirewallDecisionRequest(decision=decision, reason=msg.get("reason"))
                     await resolve_firewall_decision(session_id, call_id, req)
 
                 elif action == "pause":
@@ -2405,11 +2763,11 @@ async def session_websocket_endpoint(websocket: WebSocket, session_id: str) -> N
                     await step_session(session_id)
 
             except Exception as e:
-                await websocket.send_text(json.dumps({"type": "ERROR", "message": str(e)}))
+                await websocket.send_text(json.dumps({"type": "ERROR", "message": getattr(e, "detail", None) or str(e)}))
 
     except WebSocketDisconnect:
         await hub.disconnect(websocket, session_id)
-    except Exception as e:
+    except Exception:
         await hub.disconnect(websocket, session_id)
 
 
@@ -2428,6 +2786,8 @@ async def add_ui_no_cache_headers(request: Request, call_next):
     if path == "/" or path.startswith("/ui/"):
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         response.headers["Pragma"] = "no-cache"
+    elif path == "/stage" or path.startswith("/stage/"):
+        _apply_stage_headers(response)
     return response
 
 

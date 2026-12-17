@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import inspect
 import json
 import logging
 import os
@@ -46,6 +47,7 @@ from orchestrator.providers import (
     ProviderAdapter,
     ToolCall,
     fetch_ollama_models,
+    fetch_ollama_models_async,
     get_configured_providers,
     get_provider_adapter,
 )
@@ -264,7 +266,15 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                 "properties": {
                     "session_id": {"type": "string", "description": "The council session ID."},
                     "action": {"type": "string", "enum": ["pause", "resume", "reopen", "update_budget", "fork"]},
-                    "value": {"description": "Action parameter (e.g. float budget amount, fork target_seq_id, reopen note)."},
+                    "value": {
+                        "description": "Action parameter (e.g. float budget amount, fork target_seq_id or config object, reopen note).",
+                        "anyOf": [
+                            {"type": "string"},
+                            {"type": "number"},
+                            {"type": "integer"},
+                            {"type": "object"},
+                        ],
+                    },
                 },
                 "required": ["session_id", "action"],
             },
@@ -339,19 +349,23 @@ class SovereigntyLinter:
          "Rigid step sequencing (e.g., 'first do ... then do ...')"),
         (re.compile(r"(?i)\bfollow\s+these\s+(?:exact\s+)?steps\s*:\s*\d+[\.\)]", re.DOTALL),
          "Prescribed multi-step procedural sequence"),
-        (re.compile(r"(?i)(?:^|\n)\s*1[\.\)]\s+.*?\n\s*2[\.\)]\s+.*?\n\s*3[\.\)]", re.DOTALL),
+        (re.compile(
+            r"(?i)(?:in\s+(?:this|exact)\s+order\s*:\s*(?:\n\s*)?1[\.\)]\s+[^\n]+\n\s*2[\.\)]"
+            r"|(?:^|\n)\s*1[\.\)]\s+[^\n]*(?:\bfirst\b|\bstep\b|\bdiscuss\b|\bseat\b|\bvote\b|\breport\b|\bsubmit\b|\bwait\b)[^\n]*\n\s*2[\.\)]\s+[^\n]*(?:\bthen\b|\bnext\b|\bafter\b|\bsecond\b|\bseat\b|\bvote\b|\bapprove\b|\bagree\b|\breport\b|\bsubmit\b)[^\n]*\n\s*3[\.\)]\s+)",
+            re.DOTALL,
+        ),
          "Numbered step-by-step procedural list"),
 
         # Hierarchical reporting & Seat-to-Seat command chains
-        (re.compile(r"(?i)\breport\s+(?:(?:your|directly|all|findings|progress|work|results)\s+)*to\s+(?:@\w+|\bseat(?:\s*[\w\d]+)?)\b"),
+        (re.compile(r"(?i)\breport\s+(?:(?:your|directly|all|findings|progress|work|results)\s+)*to\s+(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)"),
          "Hierarchical reporting requirement (e.g., 'report to Seat X')"),
-        (re.compile(r"(?i)\bsubmit\s+(?:(?:your|directly|all|their|findings|progress|work|results)\s+)*(?:to|for\s+approval\s+to)\s+(?:@\w+|\bseat(?:\s*[\w\d]+)?)\b"),
+        (re.compile(r"(?i)\bsubmit\s+(?:(?:your|directly|all|their|findings|progress|work|results)\s+)*(?:to|for\s+approval\s+to)\s+(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)"),
          "Subservient reporting to another seat (e.g., 'submit to Seat X')"),
-        (re.compile(r"(?i)(?:@\w+|\bseat(?:\s*[\w\d]+)?)\s+is\s+the\s+(?:boss|leader|manager|director|moderator|orchestrator|controller|master)\b"),
+        (re.compile(r"(?i)(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)\s+is\s+the\s+(?:boss|leader|manager|director|moderator|orchestrator|controller|master)\b"),
          "Artificial hierarchy / designated seat master (e.g., 'Seat X is the leader/moderator')"),
-        (re.compile(r"(?i)\bawait\s+(?:orders|approval|instructions|permission)\s+from\s+(?:@\w+|\bseat(?:\s*[\w\d]+)?)\b"),
+        (re.compile(r"(?i)\bawait\s+(?:orders|approval|instructions|permission)\s+from\s+(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)"),
          "Command-and-control hierarchy (e.g., 'await orders/permission from Seat X')"),
-        (re.compile(r"(?i)\bdo\s+not\s+(?:act|proceed|speak|write)\s+without\s+(?:permission|approval)\s+from\s+(?:@\w+|\bseat(?:\s*[\w\d]+)?)\b"),
+        (re.compile(r"(?i)\bdo\s+not\s+(?:act|proceed|speak|write)\s+without\s+(?:permission|approval)\s+from\s+(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)"),
          "Gated permission dependency on another seat"),
 
         # Forced consensus & voting scripts
@@ -371,9 +385,9 @@ class SovereigntyLinter:
          "Forced round-robin order"),
         (re.compile(r"(?i)\beach\s+seat\s+(?:must|will|shall|should)?\s*(?:speak|vote|post|speaks|votes|posts)\s+in\s+turn\b"),
          "Rigid seat turn-taking script"),
-        (re.compile(r"(?i)\bdo\s+not\s+speak\s+until\s+(?:@\w+|\bseat(?:\s*[\w\d]+)?)\b"),
+        (re.compile(r"(?i)\bdo\s+not\s+speak\s+until\s+(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)"),
          "Inter-seat speaking lockout (e.g., 'do not speak until Seat X')"),
-        (re.compile(r"(?i)\bonly\s+respond\s+after\s+(?:@\w+|\bseat(?:\s*[\w\d]+)?)\b"),
+        (re.compile(r"(?i)\bonly\s+respond\s+after\s+(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)"),
          "Rigid turn sequencing (e.g., 'only respond after Seat X')"),
     ]
 
@@ -597,28 +611,38 @@ class ExecutiveHandoffGenerator:
     4. Telemetry metrics: wave count, execution duration, and USD cost vs budget.
     """
 
-    async def generate_handoff(
-        self,
-        session_id: str,
-        workspace_dir: Union[str, Path],
-        storage: Optional[Any] = None,
-        git_ledger: Optional[GitLedger] = None,
-        objective: str = "",
-        budget_usd: float = 10.0,
-        status: str = "AWAITING_REVIEW",
-    ) -> ExecutiveHandoffCard:
-        """Perform a read-only pass and generate the Executive Handoff Card."""
-        ws_path = Path(workspace_dir)
-        shared_dir = ws_path / "shared"
-        if ws_path.name == "shared" and not shared_dir.exists():
-            shared_dir = ws_path
+    _DISSENT_PATTERNS: Tuple[re.Pattern, ...] = (
+        re.compile(r"\[(?:DISSENT|OBJECTION|VETO|RESERVATION)\]", re.IGNORECASE),
+        re.compile(r"(?i)\b(?:i|we|seat)\s+(?:strongly\s+|formally\s+)?(?:object|dissent|disagree|veto)\b"),
+        re.compile(r"(?i)\bobject\s+to\s+(?:clos(?:e|ing)|the\s+proposed|this|handoff)\b"),
+        re.compile(r"(?i)\b(?:formal\s+)?(?:dissent(?:ing)?|objection|veto|minority\s+(?:opinion|report|note))\b"),
+        re.compile(r"(?i)\b(?:do\s+not\s+close|not\s+ready\s+to\s+close|cannot\s+sign\s+off|unresolved\s+(?:blocker|disagreement|objection))\b"),
+    )
+    _NEGATED_DISSENT_RE: re.Pattern = re.compile(
+        r"(?i)\b(?:no|zero|without|none)\s+(?:outstanding\s+)?(?:objections?|dissents?|vetoes?|reservations?|disagreements?)\b"
+    )
 
-        # 1. Deliverables Inspection
+    @classmethod
+    def _is_dissent_message(cls, body: str) -> bool:
+        """Detect explicit dissent/objection signals without false positives on normal prose."""
+        if not body:
+            return False
+        cleaned = cls._NEGATED_DISSENT_RE.sub("", body)
+        return any(p.search(cleaned) for p in cls._DISSENT_PATTERNS)
+
+    @staticmethod
+    def _inspect_workspace_sync(
+        shared_dir: Path,
+        git_ledger: Optional[GitLedger],
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+        """Inspect /shared/ deliverables and Git commit ledger synchronously (intended for asyncio.to_thread)."""
         deliverables: List[Dict[str, Any]] = []
         if shared_dir.exists() and shared_dir.is_dir():
             for root, dirs, files in os.walk(shared_dir):
-                # Skip .git, hidden, and cache directories
-                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", ".pytest_cache")]
+                dirs[:] = [
+                    d for d in dirs
+                    if not d.startswith(".") and d not in ("__pycache__", ".pytest_cache")
+                ]
                 for f in sorted(files):
                     if f.startswith("."):
                         continue
@@ -638,26 +662,69 @@ class ExecutiveHandoffGenerator:
                         "clickable_link": f"file://{abs_path_str}",
                     })
 
-        # 2. Git Ledger Log Inspection
+        has_git_repo = (shared_dir / ".git").exists()
         git_commits: List[Dict[str, Any]] = []
-        try:
-            gl = git_ledger or GitLedger(shared_dir)
-            if hasattr(gl, "log"):
-                log_entries = gl.log(max_count=20)
-            elif hasattr(gl, "get_log"):
-                log_entries = gl.get_log(limit=20)
-            else:
-                log_entries = []
+        if has_git_repo or git_ledger is not None:
+            try:
+                gl = git_ledger or GitLedger(shared_dir)
+                if hasattr(gl, "log"):
+                    log_entries = gl.log(max_count=20)
+                elif hasattr(gl, "get_log"):
+                    log_entries = gl.get_log(limit=20)
+                else:
+                    log_entries = []
 
-            for entry in log_entries:
-                git_commits.append({
-                    "commit_sha": entry.get("sha", entry.get("commit_sha", "")),
-                    "author": entry.get("author", "unknown"),
-                    "message": entry.get("message", ""),
-                    "timestamp": entry.get("date", entry.get("timestamp", "")),
-                })
-        except Exception as e:
-            logger.debug(f"Git inspection note for {session_id}: {e}")
+                for entry in log_entries or []:
+                    git_commits.append({
+                        "commit_sha": entry.get("sha", entry.get("commit_sha", "")),
+                        "author": entry.get("author", "unknown"),
+                        "message": entry.get("message", ""),
+                        "timestamp": entry.get("date", entry.get("timestamp", "")),
+                    })
+            except Exception as e:
+                logger.debug(f"Git inspection note for {shared_dir}: {e}")
+
+        return deliverables, git_commits, has_git_repo
+
+    @staticmethod
+    async def _call_storage_method(storage: Any, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        """Invoke a storage method without blocking the event loop."""
+        if hasattr(storage, method_name):
+            fn = getattr(storage, method_name)
+            if inspect.iscoroutinefunction(fn):
+                return await fn(*args, **kwargs)
+            res = await asyncio.to_thread(fn, *args, **kwargs)
+            if inspect.isawaitable(res):
+                return await res
+            return res
+        sync_storage = getattr(storage, "sync", None)
+        if sync_storage and hasattr(sync_storage, method_name):
+            fn = getattr(sync_storage, method_name)
+            if inspect.iscoroutinefunction(fn):
+                return await fn(*args, **kwargs)
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        return None
+
+    async def generate_handoff(
+        self,
+        session_id: str,
+        workspace_dir: Union[str, Path],
+        storage: Optional[Any] = None,
+        git_ledger: Optional[GitLedger] = None,
+        objective: str = "",
+        budget_usd: float = 10.0,
+        status: str = "AWAITING_REVIEW",
+    ) -> ExecutiveHandoffCard:
+        """Perform a non-blocking read-only pass and generate the Executive Handoff Card."""
+        ws_path = Path(workspace_dir)
+        shared_dir = ws_path / "shared"
+        if ws_path.name == "shared" and not shared_dir.exists():
+            shared_dir = ws_path
+
+        # 1 & 2. Deliverables + Git Ledger Inspection off the event loop
+        deliverables, git_commits, has_git_repo = await asyncio.to_thread(
+            self._inspect_workspace_sync, shared_dir, git_ledger
+        )
 
         # 3. Storage Telemetry, Events & Minority Notes
         minority_notes: List[str] = []
@@ -671,46 +738,41 @@ class ExecutiveHandoffGenerator:
 
         if storage:
             try:
-                sync_storage = getattr(storage, "sync", storage)
-                # Load session record
-                if hasattr(sync_storage, "get_session"):
-                    res = sync_storage.get_session(session_id)
-                    sess = await res if asyncio.iscoroutine(res) else res
-                    if sess:
-                        session_obj = getattr(sess, "objective", session_obj) or session_obj
-                        session_budget = getattr(sess, "budget_limit_usd", session_budget)
-                        total_cost_usd = getattr(sess, "total_cost_usd", 0.0)
-                        if hasattr(sess, "created_at") and sess.created_at:
-                            try:
-                                if isinstance(sess.created_at, datetime):
-                                    created_dt = sess.created_at
-                                else:
-                                    created_dt = datetime.fromisoformat(str(sess.created_at))
-                                if created_dt.tzinfo is None:
-                                    created_dt = created_dt.replace(tzinfo=timezone.utc)
-                                elapsed_seconds = max(
-                                    0.0,
-                                    (datetime.now(timezone.utc) - created_dt).total_seconds(),
-                                )
-                            except Exception:
-                                elapsed_seconds = 0.0
+                # Load session record (async-safe)
+                sess = await self._call_storage_method(storage, "get_session", session_id)
+                if sess:
+                    session_obj = getattr(sess, "objective", session_obj) or session_obj
+                    session_budget = getattr(sess, "budget_limit_usd", session_budget)
+                    total_cost_usd = getattr(sess, "total_cost_usd", 0.0)
+                    if hasattr(sess, "created_at") and sess.created_at:
+                        try:
+                            if isinstance(sess.created_at, datetime):
+                                created_dt = sess.created_at
+                            else:
+                                created_dt = datetime.fromisoformat(str(sess.created_at))
+                            if created_dt.tzinfo is None:
+                                created_dt = created_dt.replace(tzinfo=timezone.utc)
+                            elapsed_seconds = max(
+                                0.0,
+                                (datetime.now(timezone.utc) - created_dt).total_seconds(),
+                            )
+                        except Exception:
+                            elapsed_seconds = 0.0
 
                 # Load seat contributions
-                if hasattr(sync_storage, "list_seats"):
-                    res = sync_storage.list_seats(session_id)
-                    seats = await res if asyncio.iscoroutine(res) else res
-                    for s in (seats or []):
-                        seat_stats.append({
-                            "id": getattr(s, "id", s.get("id") if isinstance(s, dict) else ""),
-                            "display_name": getattr(s, "display_name", s.get("display_name") if isinstance(s, dict) else ""),
-                            "model_id": getattr(s, "model_id", s.get("model_id") if isinstance(s, dict) else ""),
-                            "cost_usd": getattr(s, "total_cost_usd", s.get("total_cost_usd", 0.0) if isinstance(s, dict) else 0.0),
-                            "status": getattr(s, "status", s.get("status", "ACTIVE") if isinstance(s, dict) else "ACTIVE"),
-                        })
+                seats = await self._call_storage_method(storage, "list_seats", session_id)
+                for s in (seats or []):
+                    seat_stats.append({
+                        "id": getattr(s, "id", s.get("id") if isinstance(s, dict) else ""),
+                        "display_name": getattr(s, "display_name", s.get("display_name") if isinstance(s, dict) else ""),
+                        "model_id": getattr(s, "model_id", s.get("model_id") if isinstance(s, dict) else ""),
+                        "cost_usd": getattr(s, "total_cost_usd", s.get("total_cost_usd", 0.0) if isinstance(s, dict) else 0.0),
+                        "status": getattr(s, "status", s.get("status", "ACTIVE") if isinstance(s, dict) else "ACTIVE"),
+                        "state": getattr(s, "state", s.get("state", "PARKED") if isinstance(s, dict) else "PARKED"),
+                    })
 
-                if total_cost_usd == 0.0 and hasattr(sync_storage, "get_cost_summary"):
-                    cost_res = sync_storage.get_cost_summary(session_id)
-                    cost_dict = await cost_res if asyncio.iscoroutine(cost_res) else cost_res
+                if total_cost_usd == 0.0:
+                    cost_dict = await self._call_storage_method(storage, "get_cost_summary", session_id)
                     if isinstance(cost_dict, dict) and "total_cost_usd" in cost_dict:
                         total_cost_usd = float(cost_dict["total_cost_usd"])
 
@@ -718,71 +780,89 @@ class ExecutiveHandoffGenerator:
                     total_cost_usd = sum(s["cost_usd"] for s in seat_stats)
 
                 # Load closing events to scan for minority notes / objections
-                if hasattr(sync_storage, "get_events"):
-                    res = sync_storage.get_events(session_id)
-                    events = await res if asyncio.iscoroutine(res) else res
-                    if events:
-                        waves = max([getattr(e, "wave_id", 1) for e in events], default=1)
-                        # Inspect last 25 events for objections or dissent
-                        closing_events = events[-25:]
-                        dissent_keywords = [
-                            "object", "dissent", "disagree", "concern", "caveat",
-                            "unresolved", "risk", "reservation", "limitation", "warning",
-                        ]
-                        for ev in closing_events:
-                            etype = getattr(ev, "event_type", "")
-                            raw_payload = getattr(ev, "payload", {})
-                            if isinstance(raw_payload, str):
-                                try:
-                                    payload = json.loads(raw_payload)
-                                except Exception:
-                                    payload = {"message": raw_payload}
-                            elif isinstance(raw_payload, dict):
-                                payload = raw_payload
-                            else:
-                                payload = {}
-                            seat_name = getattr(ev, "seat_id", "Seat")
+                events = await self._call_storage_method(storage, "get_events", session_id) or []
+                if events:
+                    waves = max([getattr(e, "wave_id", 1) for e in events], default=1)
+                    closing_events = events[-25:]
+                    for ev in closing_events:
+                        etype = getattr(ev, "event_type", "")
+                        raw_payload = getattr(ev, "payload", {})
+                        if isinstance(raw_payload, str):
+                            try:
+                                payload = json.loads(raw_payload)
+                            except Exception:
+                                payload = {"message": raw_payload}
+                        elif isinstance(raw_payload, dict):
+                            payload = raw_payload
+                        else:
+                            payload = {}
+                        seat_name = getattr(ev, "seat_id", "Seat")
 
-                            if etype == "SIGNAL_COORDINATOR":
-                                sig_type = payload.get("signal_type", "")
-                                summary = payload.get("summary", "")
-                                if sig_type == "OBJECT_TO_CLOSE":
-                                    minority_notes.append(f"Seat '{seat_name}' formally objected to closing: {summary}")
-                                elif sig_type == "REQUEST_ASSISTANCE":
-                                    minority_notes.append(f"Seat '{seat_name}' petitioned for assistance: {summary}")
+                        if etype == "SIGNAL_COORDINATOR":
+                            sig_type = payload.get("signal_type", "")
+                            summary = payload.get("summary", "")
+                            if sig_type == "OBJECT_TO_CLOSE":
+                                minority_notes.append(f"Seat '{seat_name}' formally objected to closing: {summary}")
+                            elif sig_type == "REQUEST_ASSISTANCE":
+                                minority_notes.append(f"Seat '{seat_name}' petitioned for assistance: {summary}")
 
-                            elif etype in ("BOARD_POST", "WHISPER"):
-                                body = (
-                                    payload.get("message", "")
-                                    or payload.get("text", "")
-                                    or payload.get("content", "")
-                                )
-                                body_lower = str(body).lower()
-                                if any(k in body_lower for k in dissent_keywords):
-                                    snippet = str(body).strip().split("\n")[0][:160]
-                                    minority_notes.append(f"Seat '{seat_name}': {snippet}")
+                        elif etype in ("BOARD_POST", "WHISPER"):
+                            body = (
+                                payload.get("message", "")
+                                or payload.get("text", "")
+                                or payload.get("content", "")
+                            )
+                            if self._is_dissent_message(str(body)):
+                                snippet = str(body).strip().split("\n")[0][:160]
+                                minority_notes.append(f"Seat '{seat_name}': {snippet}")
             except Exception as e:
                 logger.warning(f"Storage telemetry extraction failed for {session_id}: {e}")
 
         # Deduplicate minority notes
         minority_notes = list(dict.fromkeys(minority_notes))
-        has_dissent_or_caveats = not (
-            len(minority_notes) == 1 and minority_notes[0].startswith("Uncontested consensus")
-        )
+        has_dissent_or_caveats = bool(minority_notes)
         if not minority_notes:
             minority_notes = ["Uncontested consensus: No dissenting objections recorded during closing window."]
-            has_dissent_or_caveats = False
 
-        # 4. Verification Status Synthesis
-        verification_status = "Self-Verified: Clean execution, Git-tracked deliverables, zero unhandled errors."
-        if git_commits:
-            commit_count = len(git_commits)
+        # 4. Verification Status Synthesis (never claim verified when .git or deliverables missing)
+        has_commits = len(git_commits) > 0
+        has_deliverables = len(deliverables) > 0
+        errored_seats = [
+            (s.get("display_name") or s.get("id"))
+            for s in seat_stats
+            if s.get("status") == "ERROR" or s.get("state") == "ERROR"
+        ]
+        is_verified = bool(has_commits and has_deliverables and not errored_seats and not has_dissent_or_caveats)
+
+        if not has_deliverables and not has_commits:
+            repo_note = "" if has_git_repo else " (.git repository not initialized)"
             verification_status = (
-                f"Verified: {commit_count} Git commit(s) recorded in ledger. "
-                f"All deliverables in /shared/ intact and accounted for."
+                f"Unverified: No deliverables created in /shared/ and no Git commits recorded{repo_note}."
+            )
+        elif has_deliverables and not has_commits:
+            if has_git_repo:
+                verification_status = (
+                    "Unverified: Deliverables present in /shared/, but 0 Git commits recorded in ledger."
+                )
+            else:
+                verification_status = (
+                    "Unverified: Deliverables present in /shared/, but Git repository is not initialized."
+                )
+        elif has_commits and not has_deliverables:
+            verification_status = (
+                f"Unverified: {len(git_commits)} Git commit(s) recorded in ledger, "
+                f"but no deliverables present in /shared/."
+            )
+        elif errored_seats:
+            verification_status = (
+                f"Partial: {len(git_commits)} Git commit(s) and {len(deliverables)} deliverable(s) in /shared/, "
+                f"but seat(s) entered ERROR state: {', '.join(errored_seats)}."
             )
         else:
-            verification_status = "Deliverables present in /shared/. Git repository initialized."
+            verification_status = (
+                f"Verified: {len(git_commits)} Git commit(s) recorded in ledger. "
+                f"All deliverables in /shared/ intact and accounted for."
+            )
 
         if has_dissent_or_caveats:
             verification_status += " Caveats/objections raised by council seats (see Minority Notes)."
@@ -804,6 +884,10 @@ class ExecutiveHandoffGenerator:
             "seat_stats": seat_stats,
             "total_commits": len(git_commits),
             "total_deliverables": len(deliverables),
+            "git_initialized": has_git_repo,
+            "has_dissent": has_dissent_or_caveats,
+            "errored_seats": errored_seats,
+            "verified": is_verified,
         }
 
         # 5. Format Executive Markdown
@@ -933,14 +1017,12 @@ def list_available_arenas(arenas_dir: Union[str, Path] = "arenas") -> List[Dict[
     return arenas
 
 
-def list_available_models() -> List[Dict[str, Any]]:
-    """List supported model providers, pricing, capabilities, and active configuration status."""
+def _build_models_catalog(ollama_entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Build unified model catalog from Ollama entries and pricing table."""
     configured = get_configured_providers()
     models: List[Dict[str, Any]] = []
 
-    # Discover Ollama Cloud / local models first when configured (or include fallback catalog)
-    ollama_entries = fetch_ollama_models() or OLLAMA_CLOUD_MODELS_FALLBACK
-    for entry in ollama_entries:
+    for entry in (ollama_entries or OLLAMA_CLOUD_MODELS_FALLBACK):
         mid = entry.get("model_id", "")
         if not mid:
             continue
@@ -959,7 +1041,7 @@ def list_available_models() -> List[Dict[str, Any]]:
     for model_id, rates in PRICING_TABLE_PER_MILLION.items():
         if "claude" in model_id:
             provider = "anthropic"
-        elif "gpt" in model_id or model_id.startswith("o1") or model_id.startswith("o3"):
+        elif "gpt" in model_id or model_id.startswith(("o1", "o3", "o4")):
             provider = "openai"
         elif "deepseek" in model_id:
             provider = "deepseek"
@@ -979,6 +1061,18 @@ def list_available_models() -> List[Dict[str, Any]]:
             },
         })
     return models
+
+
+def list_available_models() -> List[Dict[str, Any]]:
+    """List supported model providers, pricing, capabilities, and active configuration status."""
+    ollama_entries = fetch_ollama_models() or OLLAMA_CLOUD_MODELS_FALLBACK
+    return _build_models_catalog(ollama_entries)
+
+
+async def list_available_models_async() -> List[Dict[str, Any]]:
+    """Non-blocking async variant of list_available_models for FastAPI routes and async tools."""
+    ollama_entries = await fetch_ollama_models_async() or OLLAMA_CLOUD_MODELS_FALLBACK
+    return _build_models_catalog(ollama_entries)
 
 
 # =====================================================================
@@ -1003,12 +1097,17 @@ class ControlPlaneCoordinator:
         model_id: str = "claude-3-7-sonnet-latest",
         arenas_dir: Optional[Union[str, Path]] = None,
         storage: Optional[Any] = None,
+        db_path: Optional[Union[str, Path]] = None,
     ):
         self.manager = manager
         self.provider_name = provider_name
         self.model_id = model_id
         self.arenas_dir = Path(arenas_dir) if arenas_dir else Path("arenas")
         self.storage = storage
+        self.db_path: Optional[Path] = Path(db_path) if db_path else None
+        self._coord_storage: Optional[Any] = None
+        self._coord_db_path: Optional[Path] = None
+        self._turn_lock = asyncio.Lock()
         self.provider_adapter: ProviderAdapter = get_provider_adapter(provider_name)
         self.linter = SovereigntyLinter()
         self.handoff_generator = ExecutiveHandoffGenerator()
@@ -1031,6 +1130,185 @@ class ControlPlaneCoordinator:
     # Persistence Helpers (coordinator_messages table)
     # -----------------------------------------------------------------
 
+    def _get_coord_storage(self) -> Optional[Any]:
+        """Return durable coordinator.db AsyncStorage when no explicit storage was injected."""
+        if self.storage is not None:
+            return self.storage
+
+        target_path: Optional[Path] = self.db_path
+        if target_path is None and self.manager is not None:
+            ws_dir = getattr(self.manager, "workspaces_dir", None)
+            if ws_dir:
+                target_path = Path(ws_dir) / "coordinator.db"
+
+        if target_path is None:
+            return None
+
+        if self._coord_storage is not None and self._coord_db_path == target_path:
+            return self._coord_storage
+
+        try:
+            from orchestrator.storage import AsyncStorage
+
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            self._coord_storage = AsyncStorage(str(target_path), session_id=None)
+            self._coord_db_path = target_path
+            return self._coord_storage
+        except Exception as e:
+            logger.warning(f"Failed initializing durable coordinator storage at {target_path}: {e}")
+            return None
+
+    async def _get_session_storage(self, session_id: Optional[str]) -> Optional[Any]:
+        """Resolve per-session runtime storage if available."""
+        if not session_id or not self.manager:
+            return None
+        rt = self.manager.get_council(session_id)
+        if asyncio.iscoroutine(rt):
+            rt = await rt
+        if not rt and hasattr(self.manager, "ensure_runtime"):
+            try:
+                rt = await self.manager.ensure_runtime(session_id)
+            except Exception:
+                rt = None
+        if rt and hasattr(rt, "storage"):
+            return rt.storage
+        return None
+
+    @staticmethod
+    async def _write_record_to_storage(
+        target_storage: Any,
+        role: str,
+        content: str,
+        active_session_id: Optional[str],
+        tool_calls_json: str,
+        cost_usd: float,
+    ) -> Optional[int]:
+        """Write a coordinator message record into a Storage/AsyncStorage instance."""
+        if hasattr(target_storage, "record_coordinator_message"):
+            fn = target_storage.record_coordinator_message
+            if inspect.iscoroutinefunction(fn):
+                rec = await fn(
+                    role=role,
+                    content=content,
+                    active_session_id=active_session_id,
+                    tool_calls=tool_calls_json,
+                    cost_usd=cost_usd,
+                )
+            else:
+                rec = await asyncio.to_thread(
+                    fn,
+                    role=role,
+                    content=content,
+                    active_session_id=active_session_id,
+                    tool_calls=tool_calls_json,
+                    cost_usd=cost_usd,
+                )
+                if inspect.isawaitable(rec):
+                    rec = await rec
+            return getattr(rec, "id", None)
+
+        if hasattr(target_storage, "get_connection"):
+            def _insert_sync() -> Optional[int]:
+                with target_storage.get_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        """
+                        INSERT INTO coordinator_messages (role, active_session_id, content, tool_calls_json, cost_usd)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (role, active_session_id, content, tool_calls_json, cost_usd),
+                    )
+                    conn.commit()
+                    return cursor.lastrowid
+
+            return await asyncio.to_thread(_insert_sync)
+        return None
+
+    @staticmethod
+    async def _read_records_from_storage(
+        target_storage: Any,
+        active_session_id: Optional[str],
+        limit: int,
+        all_sessions: bool,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Read newest `limit` coordinator messages in chronological order from storage."""
+        if hasattr(target_storage, "get_coordinator_messages"):
+            fn = target_storage.get_coordinator_messages
+            if inspect.iscoroutinefunction(fn):
+                recs = await fn(
+                    active_session_id=active_session_id,
+                    limit=limit,
+                    all_sessions=all_sessions,
+                )
+            else:
+                recs = await asyncio.to_thread(
+                    fn,
+                    active_session_id=active_session_id,
+                    limit=limit,
+                    all_sessions=all_sessions,
+                )
+                if inspect.isawaitable(recs):
+                    recs = await recs
+            results = []
+            for r in recs:
+                results.append({
+                    "id": getattr(r, "id", None),
+                    "role": r.role,
+                    "active_session_id": r.active_session_id,
+                    "content": r.content,
+                    "tool_calls": r.tool_calls if hasattr(r, "tool_calls") else [],
+                    "cost_usd": getattr(r, "cost_usd", 0.0),
+                    "created_at": getattr(r, "created_at", None),
+                })
+            return results
+
+        if hasattr(target_storage, "get_connection"):
+            def _query_sync() -> List[Dict[str, Any]]:
+                with target_storage.get_connection() as conn:
+                    cursor = conn.cursor()
+                    if active_session_id and not all_sessions:
+                        cursor.execute(
+                            """
+                            SELECT id, role, active_session_id, content, tool_calls_json, cost_usd, created_at
+                            FROM coordinator_messages
+                            WHERE active_session_id = ?
+                            ORDER BY id DESC LIMIT ?
+                            """,
+                            (active_session_id, limit),
+                        )
+                    else:
+                        cursor.execute(
+                            """
+                            SELECT id, role, active_session_id, content, tool_calls_json, cost_usd, created_at
+                            FROM coordinator_messages
+                            ORDER BY id DESC LIMIT ?
+                            """,
+                            (limit,),
+                        )
+                    rows = list(cursor.fetchall())
+                    rows.reverse()
+                    out: List[Dict[str, Any]] = []
+                    for row in rows:
+                        tc = []
+                        if row[4]:
+                            try:
+                                tc = json.loads(row[4])
+                            except Exception:
+                                tc = []
+                        out.append({
+                            "id": row[0],
+                            "role": row[1],
+                            "active_session_id": row[2],
+                            "content": row[3],
+                            "tool_calls": tc,
+                            "cost_usd": row[5],
+                            "created_at": row[6],
+                        })
+                    return out
+
+            return await asyncio.to_thread(_query_sync)
+        return None
+
     async def record_message(
         self,
         role: str,
@@ -1039,7 +1317,7 @@ class ControlPlaneCoordinator:
         tool_calls: Optional[List[Dict[str, Any]]] = None,
         cost_usd: float = 0.0,
     ) -> Dict[str, Any]:
-        """Record a message in storage (or memory buffer) and return dict record."""
+        """Record a message in durable storage (and session DB when applicable) and return dict record."""
         tool_calls_json = json.dumps(tool_calls or [])
         msg_record = {
             "role": role,
@@ -1051,48 +1329,45 @@ class ControlPlaneCoordinator:
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
-        effective_storage = self.storage
-        if not effective_storage and self.manager and active_session_id:
-            rt = self.manager.get_council(active_session_id)
-            if rt and hasattr(rt, "storage"):
-                effective_storage = rt.storage
-
-        # 1. Use StorageManager method if available
-        if effective_storage and hasattr(effective_storage, "record_coordinator_message"):
+        if self.storage is not None:
             try:
-                rec = effective_storage.record_coordinator_message(
-                    role=role,
-                    content=content,
-                    active_session_id=active_session_id,
-                    tool_calls=tool_calls_json,
-                    cost_usd=cost_usd,
+                rec_id = await self._write_record_to_storage(
+                    self.storage, role, content, active_session_id, tool_calls_json, cost_usd
                 )
-                if asyncio.iscoroutine(rec):
-                    rec = await rec
-                msg_record["id"] = getattr(rec, "id", None)
+                msg_record["id"] = rec_id
                 return msg_record
             except Exception as e:
                 logger.warning(f"Storage record_coordinator_message error: {e}")
 
-        # 2. Direct SQLite fallback if connection available
-        if effective_storage and hasattr(effective_storage, "get_connection"):
-            try:
-                with effective_storage.get_connection() as conn:
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        """
-                        INSERT INTO coordinator_messages (role, active_session_id, content, tool_calls_json, cost_usd)
-                        VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (role, active_session_id, content, tool_calls_json, cost_usd),
-                    )
-                    conn.commit()
-                    msg_record["id"] = cursor.lastrowid
-                    return msg_record
-            except Exception as e:
-                logger.warning(f"Direct SQLite coordinator message insert error: {e}")
+        coord_store = self._get_coord_storage()
+        sess_store = await self._get_session_storage(active_session_id)
 
-        # 3. In-memory buffer fallback
+        persisted = False
+        if coord_store is not None:
+            try:
+                rec_id = await self._write_record_to_storage(
+                    coord_store, role, content, active_session_id, tool_calls_json, cost_usd
+                )
+                msg_record["id"] = rec_id
+                persisted = True
+            except Exception as e:
+                logger.warning(f"Coordinator DB record_coordinator_message error: {e}")
+
+        if sess_store is not None and sess_store is not coord_store:
+            try:
+                sess_rec_id = await self._write_record_to_storage(
+                    sess_store, role, content, active_session_id, tool_calls_json, cost_usd
+                )
+                if msg_record.get("id") is None:
+                    msg_record["id"] = sess_rec_id
+                persisted = True
+            except Exception as e:
+                logger.warning(f"Session DB record_coordinator_message mirror error: {e}")
+
+        if persisted:
+            return msg_record
+
+        # In-memory buffer fallback when no manager/storage is configured
         self._memory_messages.append(msg_record)
         return msg_record
 
@@ -1102,85 +1377,41 @@ class ControlPlaneCoordinator:
         limit: int = 50,
         all_sessions: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Retrieve coordinator chat history."""
-        effective_storage = self.storage
-        if not effective_storage and self.manager and active_session_id:
-            rt = self.manager.get_council(active_session_id)
-            if rt and hasattr(rt, "storage"):
-                effective_storage = rt.storage
-
-        # 1. Use StorageManager method if available
-        if effective_storage and hasattr(effective_storage, "get_coordinator_messages"):
+        """Retrieve newest `limit` coordinator chat history messages in chronological order."""
+        if self.storage is not None:
             try:
-                recs = effective_storage.get_coordinator_messages(
-                    active_session_id=active_session_id,
-                    limit=limit,
-                    all_sessions=all_sessions,
+                res = await self._read_records_from_storage(
+                    self.storage, active_session_id, limit, all_sessions
                 )
-                if asyncio.iscoroutine(recs):
-                    recs = await recs
-                results = []
-                for r in recs:
-                    results.append({
-                        "id": getattr(r, "id", None),
-                        "role": r.role,
-                        "active_session_id": r.active_session_id,
-                        "content": r.content,
-                        "tool_calls": r.tool_calls if hasattr(r, "tool_calls") else [],
-                        "cost_usd": getattr(r, "cost_usd", 0.0),
-                        "created_at": getattr(r, "created_at", None),
-                    })
-                return results
+                if res is not None:
+                    return res
             except Exception as e:
                 logger.warning(f"Storage get_coordinator_messages error: {e}")
 
-        # 2. Direct SQLite fallback if connection available
-        if effective_storage and hasattr(effective_storage, "get_connection"):
-            try:
-                with effective_storage.get_connection() as conn:
-                    cursor = conn.cursor()
-                    if active_session_id and not all_sessions:
-                        cursor.execute(
-                            """
-                            SELECT id, role, active_session_id, content, tool_calls_json, cost_usd, created_at
-                            FROM coordinator_messages
-                            WHERE active_session_id = ?
-                            ORDER BY id ASC LIMIT ?
-                            """,
-                            (active_session_id, limit),
-                        )
-                    else:
-                        cursor.execute(
-                            """
-                            SELECT id, role, active_session_id, content, tool_calls_json, cost_usd, created_at
-                            FROM coordinator_messages
-                            ORDER BY id ASC LIMIT ?
-                            """,
-                            (limit,),
-                        )
-                    rows = cursor.fetchall()
-                    results = []
-                    for row in rows:
-                        tc = []
-                        if row[4]:
-                            try:
-                                tc = json.loads(row[4])
-                            except Exception:
-                                tc = []
-                        results.append({
-                            "id": row[0],
-                            "role": row[1],
-                            "active_session_id": row[2],
-                            "content": row[3],
-                            "tool_calls": tc,
-                            "cost_usd": row[5],
-                            "created_at": row[6],
-                        })
-                    return results
-            except Exception as e:
-                logger.warning(f"Direct SQLite coordinator message retrieval error: {e}")
+        if active_session_id and not all_sessions:
+            sess_store = await self._get_session_storage(active_session_id)
+            if sess_store is not None:
+                try:
+                    res = await self._read_records_from_storage(
+                        sess_store, active_session_id, limit, False
+                    )
+                    if res:
+                        return res
+                except Exception as e:
+                    logger.warning(f"Session DB get_coordinator_messages error: {e}")
 
-        # 3. In-memory buffer fallback
+        coord_store = self._get_coord_storage()
+        if coord_store is not None:
+            try:
+                res = await self._read_records_from_storage(
+                    coord_store, active_session_id, limit, all_sessions
+                )
+                if res is not None:
+                    return res
+            except Exception as e:
+                logger.warning(f"Coordinator DB get_coordinator_messages error: {e}")
+
+        # In-memory buffer fallback
         filtered = self._memory_messages
         if active_session_id and not all_sessions:
             filtered = [m for m in self._memory_messages if m.get("active_session_id") == active_session_id]
@@ -1404,6 +1635,28 @@ class ControlPlaneCoordinator:
             result["arenas"] = list_available_arenas(self.arenas_dir)
         return result
 
+    async def list_models_and_arenas_async(self, category: str = "all") -> Dict[str, Any]:
+        """Non-blocking async variant of list_models_and_arenas."""
+        configured = get_configured_providers()
+        result: Dict[str, Any] = {
+            "configured_providers": configured,
+        }
+        if category in ("all", "models"):
+            models = await list_available_models_async()
+            result["models"] = models
+            result["active_configured_models"] = [
+                {
+                    "provider": m["provider"],
+                    "model_id": m["model_id"],
+                    "capabilities": m.get("capabilities", []),
+                }
+                for m in models
+                if m.get("configured")
+            ]
+        if category in ("all", "arenas"):
+            result["arenas"] = await asyncio.to_thread(list_available_arenas, self.arenas_dir)
+        return result
+
     async def create_council(
         self,
         name: str,
@@ -1493,38 +1746,37 @@ class ControlPlaneCoordinator:
         runtime = self.manager.get_council(session_id)
         if asyncio.iscoroutine(runtime):
             runtime = await runtime
+        if not runtime and hasattr(self.manager, "ensure_runtime"):
+            runtime = await self.manager.ensure_runtime(session_id)
         if not runtime:
             return {"error": f"Council '{session_id}' not found"}
 
         storage = getattr(runtime, "storage", None)
-        sync_storage = getattr(storage, "sync", storage)
-
         sess = None
         seats = []
-        if sync_storage and hasattr(sync_storage, "get_session"):
-            res = sync_storage.get_session(session_id)
-            sess = await res if asyncio.iscoroutine(res) else res
+        if storage:
+            sess = await ExecutiveHandoffGenerator._call_storage_method(storage, "get_session", session_id)
+            seats = await ExecutiveHandoffGenerator._call_storage_method(storage, "list_seats", session_id) or []
 
-        if sync_storage and hasattr(sync_storage, "list_seats"):
-            res = sync_storage.list_seats(session_id)
-            seats = await res if asyncio.iscoroutine(res) else res
-
-        # Deliverables check
+        # Deliverables check off the event loop
         ws_dir = getattr(runtime, "workspace_dir", Path("workspaces") / session_id)
         shared_dir = ws_dir / "shared"
-        files: List[str] = []
-        if shared_dir.exists():
-            for root, _, fs in os.walk(shared_dir):
-                if ".git" in root:
-                    continue
-                for f in fs:
-                    files.append(str(Path(root).relative_to(shared_dir) / f))
+
+        def _scan_shared_files() -> List[str]:
+            found: List[str] = []
+            if shared_dir.exists():
+                for root, dirs, fs in os.walk(shared_dir):
+                    dirs[:] = [d for d in dirs if d != ".git"]
+                    for f in fs:
+                        found.append(str(Path(root).relative_to(shared_dir) / f))
+            return sorted(found)
+
+        files = await asyncio.to_thread(_scan_shared_files)
 
         # Recent events
         events_summary: List[Dict[str, Any]] = []
-        if sync_storage and detail_level == "full":
-            evs_res = sync_storage.get_events(session_id)
-            evs = await evs_res if asyncio.iscoroutine(evs_res) else evs_res
+        if storage and detail_level == "full":
+            evs = await ExecutiveHandoffGenerator._call_storage_method(storage, "get_events", session_id)
             for e in (evs or [])[-20:]:
                 events_summary.append({
                     "seq_id": getattr(e, "seq_id", 0),
@@ -1534,9 +1786,11 @@ class ControlPlaneCoordinator:
                 })
 
         title = getattr(runtime, "name", session_id)
-        status = getattr(runtime, "status", getattr(sess, "status", "UNKNOWN"))
+        status = getattr(sess, "status", None) or getattr(runtime, "status", "UNKNOWN")
         objective = getattr(runtime, "objective", getattr(sess, "objective", ""))
-        budget_usd = getattr(runtime, "budget_usd", getattr(sess, "budget_limit_usd", 10.0))
+        budget_usd = getattr(sess, "budget_limit_usd", None)
+        if budget_usd is None:
+            budget_usd = getattr(runtime, "budget_usd", 10.0)
         total_cost = getattr(sess, "total_cost_usd", 0.0) if sess else 0.0
 
         return {
@@ -1556,7 +1810,7 @@ class ControlPlaneCoordinator:
                 }
                 for s in (seats or [])
             ],
-            "shared_files": sorted(files),
+            "shared_files": files,
             "recent_events": events_summary,
         }
 
@@ -1663,11 +1917,30 @@ class ControlPlaneCoordinator:
             raise RuntimeError("CouncilManager is not configured on Coordinator.")
 
         if hasattr(self.manager, "relay_user_dm"):
-            await self.manager.relay_user_dm(session_id, target_seat_id, message)
+            sent = await self.manager.relay_user_dm(session_id, target_seat_id, message)
+            if sent is False:
+                return {
+                    "status": "error",
+                    "error": f"Failed to relay DM to seat '{target_seat_id}' in council '{session_id}' (council or active seat not found).",
+                    "session_id": session_id,
+                    "target_seat_id": target_seat_id,
+                }
         else:
             runtime = self.manager.get_council(session_id)
+            if asyncio.iscoroutine(runtime):
+                runtime = await runtime
+            if not runtime and hasattr(self.manager, "ensure_runtime"):
+                runtime = await self.manager.ensure_runtime(session_id)
             if not runtime:
                 raise ValueError(f"Council '{session_id}' not found.")
+            clean_target = target_seat_id.lstrip("@")
+            if hasattr(runtime.engine, "is_seat_removed") and runtime.engine.is_seat_removed(session_id, clean_target):
+                return {
+                    "status": "error",
+                    "error": f"Seat '{clean_target}' has been removed from council '{session_id}'.",
+                    "session_id": session_id,
+                    "target_seat_id": clean_target,
+                }
             await runtime.engine.send_user_dm(session_id, target_seat_id, message)
 
         return {
@@ -1686,7 +1959,7 @@ class ControlPlaneCoordinator:
         args = self._coerce_tool_arguments(arguments)
         try:
             if tool_name == "list_models_and_arenas":
-                return self.list_models_and_arenas(category=args.get("category", "all"))
+                return await self.list_models_and_arenas_async(category=args.get("category", "all"))
 
             elif tool_name == "create_council":
                 raw_seats = args.get("seats")
@@ -1802,9 +2075,19 @@ class ControlPlaneCoordinator:
     ) -> Dict[str, Any]:
         """Process incoming user prompt through Coordinator LLM.
 
-        Persists turn into coordinator_messages table, runs on-demand tool calls,
-        and returns immediately to zero-token idle dormancy.
+        Serialized per coordinator instance to prevent history interleaving or
+        session creation races. Persists turn into durable storage and returns
+        immediately to zero-token idle dormancy.
         """
+        async with self._turn_lock:
+            return await self._process_user_message_locked(message, active_session_id)
+
+    async def _process_user_message_locked(
+        self,
+        message: str,
+        active_session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Internal serialized implementation of process_user_message."""
         # 1. Record incoming user message
         await self.record_message(
             role="user",
@@ -1948,23 +2231,57 @@ class ControlPlaneCoordinator:
             if created_council_result:
                 final_content = self._format_launch_summary(created_council_result)
             elif accumulated_tool_calls:
-                final_content = "Action(s) completed successfully."
+                failed_calls = [
+                    tc for tc in accumulated_tool_calls
+                    if isinstance(tc.get("result"), dict)
+                    and (tc["result"].get("status") == "error" or "error" in tc["result"])
+                ]
+                if len(failed_calls) == len(accumulated_tool_calls):
+                    err_summary = "; ".join(
+                        f"{tc['name']}: {tc['result'].get('error', 'failed')}"
+                        for tc in failed_calls
+                    )
+                    final_content = f"Unable to complete action(s) due to tool error(s): {err_summary}"
+                elif failed_calls:
+                    ok_count = len(accumulated_tool_calls) - len(failed_calls)
+                    err_summary = "; ".join(
+                        f"{tc['name']}: {tc['result'].get('error', 'failed')}"
+                        for tc in failed_calls
+                    )
+                    final_content = (
+                        f"Completed {ok_count} action(s), but {len(failed_calls)} failed: {err_summary}"
+                    )
+                else:
+                    final_content = "Action(s) completed successfully."
 
-        # 3. Record assistant's response using the same session key as the incoming user turn
+        created_sid = created_council_result.get("session_id") if created_council_result else None
+        effective_session_id = created_sid or active_session_id
+
+        # If a council was created from a pre-launch turn, mirror the prompt into its DB too
+        if created_sid and not active_session_id and self.storage is None:
+            try:
+                sess_store = await self._get_session_storage(created_sid)
+                if sess_store is not None:
+                    await self._write_record_to_storage(
+                        sess_store, "user", message, created_sid, "[]", 0.0
+                    )
+            except Exception as e:
+                logger.debug(f"Failed mirroring pre-launch prompt to session {created_sid}: {e}")
+
+        # 3. Record assistant's response (linked to created_sid if launched during this turn)
         await self.record_message(
             role="assistant",
             content=final_content,
-            active_session_id=active_session_id,
+            active_session_id=effective_session_id,
             tool_calls=accumulated_tool_calls,
             cost_usd=total_cost_usd,
         )
 
-        created_sid = created_council_result.get("session_id") if created_council_result else None
         result_payload: Dict[str, Any] = {
             "response": final_content,
             "tool_calls": accumulated_tool_calls,
             "cost_usd": total_cost_usd,
-            "active_session_id": created_sid or active_session_id,
+            "active_session_id": effective_session_id,
         }
         if created_sid:
             result_payload["created_session_id"] = created_sid
@@ -1983,6 +2300,8 @@ class ControlPlaneCoordinator:
         runtime = self.manager.get_council(session_id) if self.manager else None
         if asyncio.iscoroutine(runtime):
             runtime = await runtime
+        if not runtime and self.manager and hasattr(self.manager, "ensure_runtime"):
+            runtime = await self.manager.ensure_runtime(session_id)
         if runtime:
             card = await self.handoff_generator.generate_from_runtime(runtime)
         else:

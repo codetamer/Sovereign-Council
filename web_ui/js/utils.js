@@ -38,6 +38,14 @@ export function getAvatarEmoji(text) {
   return "◈";
 }
 
+export function stripAnsi(str) {
+  if (str === null || str === undefined) return "";
+  return String(str).replace(
+    /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g,
+    ""
+  );
+}
+
 export function escapeHtml(str) {
   if (str === null || str === undefined) return "";
   return String(str)
@@ -75,7 +83,7 @@ export function formatCurrency(usd, decimals = 2) {
  */
 export function renderMarkdown(text) {
   if (!text) return "";
-  const raw = String(text).replace(/\r\n/g, "\n");
+  const raw = stripAnsi(String(text)).replace(/\r\n/g, "\n");
 
   // 1. Extract fenced code blocks first so inner formatting isn't mangled
   const codeBlocks = [];
@@ -88,13 +96,34 @@ export function renderMarkdown(text) {
 
   const formatInline = (line) => {
     const inlineCodes = [];
-    let safe = line.replace(/`([^`]+)`/g, (_, code) => {
+    let working = line.replace(/`([^`]+)`/g, (_, code) => {
       const idx = inlineCodes.length;
       inlineCodes.push(`<code>${escapeHtml(code)}</code>`);
       return `\u0000INLINECODE_${idx}\u0000`;
     });
 
-    safe = escapeHtml(safe);
+    const inlineLinks = [];
+    working = working.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+      const idx = inlineLinks.length;
+      const safeLabel = escapeHtml(label);
+      const trimmedUrl = String(url || "").trim();
+      const sharedMatch = trimmedUrl.match(/^(?:file:\/\/.*?\/shared\/|\/?shared\/)(.+)$/);
+      if (sharedMatch && sharedMatch[1]) {
+        const rel = sharedMatch[1].replace(/^\/+/, "");
+        inlineLinks.push(
+          `<a href="#" class="md-shared-link" data-shared-path="${escapeHtml(rel)}">${safeLabel}</a>`
+        );
+      } else if (/^https?:\/\//i.test(trimmedUrl) || (trimmedUrl.startsWith("/") && !trimmedUrl.startsWith("//"))) {
+        inlineLinks.push(
+          `<a href="${escapeHtml(trimmedUrl)}" class="md-link" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`
+        );
+      } else {
+        inlineLinks.push(safeLabel);
+      }
+      return `\u0000MDLINK_${idx}\u0000`;
+    });
+
+    let safe = escapeHtml(working);
 
     // Bold & Italic
     safe = safe.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
@@ -112,10 +141,21 @@ export function renderMarkdown(text) {
     // @mentions
     safe = safe.replace(/(^|[\s(>])(@[a-zA-Z0-9_\-]+)/g, '$1<span class="mention-pill">$2</span>');
 
-    // Restore inline code
+    // Restore inline links & inline code
+    safe = safe.replace(/\u0000MDLINK_(\d+)\u0000/g, (_, i) => inlineLinks[Number(i)] || "");
     safe = safe.replace(/\u0000INLINECODE_(\d+)\u0000/g, (_, i) => inlineCodes[Number(i)] || "");
     return safe;
   };
+
+  const splitTableRow = (rowLine) => {
+    let trimmed = rowLine.trim();
+    if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+    return trimmed.split("|").map((cell) => cell.trim());
+  };
+
+  const isTableSeparator = (line) =>
+    /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(line.trim());
 
   // 2. Parse block elements line by line
   const lines = placeholderText.split("\n");
@@ -134,7 +174,8 @@ export function renderMarkdown(text) {
     }
   };
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const codeMatch = line.match(/^\u0000CODEBLOCK_(\d+)\u0000$/);
     if (codeMatch) {
       closeLists();
@@ -145,6 +186,41 @@ export function renderMarkdown(text) {
     const trimmed = line.trim();
     if (!trimmed) {
       closeLists();
+      continue;
+    }
+
+    if (/^-{3,}$/.test(trimmed) || /^\*{3,}$/.test(trimmed)) {
+      closeLists();
+      out.push("<hr />");
+      continue;
+    }
+
+    // GFM Table: header row with `|` followed by separator row
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      closeLists();
+      const headers = splitTableRow(trimmed);
+      i += 1; // consume separator
+      const bodyRows = [];
+      while (i + 1 < lines.length) {
+        const nextLine = lines[i + 1].trim();
+        if (!nextLine || !nextLine.includes("|") || /^\u0000CODEBLOCK_\d+\u0000$/.test(nextLine)) {
+          break;
+        }
+        bodyRows.push(splitTableRow(nextLine));
+        i += 1;
+      }
+      const headHtml = `<thead><tr>${headers.map((h) => `<th>${formatInline(h)}</th>`).join("")}</tr></thead>`;
+      const bodyHtml = bodyRows.length
+        ? `<tbody>${bodyRows
+            .map(
+              (cells) =>
+                `<tr>${headers
+                  .map((_, idx) => `<td>${formatInline(cells[idx] ?? "")}</td>`)
+                  .join("")}</tr>`
+            )
+            .join("")}</tbody>`
+        : "";
+      out.push(`<div class="md-table-wrap"><table>${headHtml}${bodyHtml}</table></div>`);
       continue;
     }
 
@@ -188,7 +264,7 @@ export function renderMarkdown(text) {
     // Restore any inline codeblock tokens embedded within a line
     const resolved = formatInline(line).replace(
       /\u0000CODEBLOCK_(\d+)\u0000/g,
-      (_, i) => codeBlocks[Number(i)] || ""
+      (_, idx) => codeBlocks[Number(idx)] || ""
     );
     out.push(`<p>${resolved}</p>`);
   }
@@ -200,7 +276,7 @@ export function renderMarkdown(text) {
 /**
  * Display a non-blocking Apple-style floating toast notification.
  */
-export function showToast(message, type = "info", durationMs = 3800) {
+export function showToast(message, type = "info", durationMs = 3800, options = {}) {
   const stack = document.getElementById("toast-stack");
   if (!stack || !message) return;
 
@@ -208,16 +284,30 @@ export function showToast(message, type = "info", durationMs = 3800) {
   toast.className = `toast-item toast-${type}`;
 
   const textSpan = document.createElement("span");
+  textSpan.className = "toast-text";
   textSpan.textContent = String(message);
   toast.appendChild(textSpan);
-
-  stack.appendChild(toast);
 
   const dismiss = () => {
     if (!toast.isConnected) return;
     toast.classList.add("is-leaving");
     setTimeout(() => toast.remove(), 170);
   };
+
+  if (options?.actionLabel && typeof options?.onAction === "function") {
+    const actionBtn = document.createElement("button");
+    actionBtn.type = "button";
+    actionBtn.className = "btn btn-xs btn-outline toast-action-btn";
+    actionBtn.textContent = String(options.actionLabel);
+    actionBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      options.onAction();
+      dismiss();
+    });
+    toast.appendChild(actionBtn);
+  }
+
+  stack.appendChild(toast);
 
   toast.addEventListener("click", dismiss);
   if (durationMs > 0) {

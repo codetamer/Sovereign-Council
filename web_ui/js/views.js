@@ -5,7 +5,7 @@
 
 import { state, actions } from "./state.js";
 import * as api from "./api.js";
-import { escapeHtml, formatTime, getSeatColor, showToast } from "./utils.js";
+import { escapeHtml, formatTime, getSeatColor, stripAnsi, showToast } from "./utils.js";
 
 // ============================================================================
 // Graph State (View-Local Viewport, Layout & Interaction)
@@ -257,11 +257,15 @@ function showNodeTooltip(node, sx, sy, width, height) {
     </div>
   `;
 
-  const left = Math.min(Math.max(12, sx + 14), Math.max(12, width - 220));
-  const top = Math.min(Math.max(12, sy - 10), Math.max(12, height - 120));
+  tip.hidden = false;
+  const tipW = tip.offsetWidth || 220;
+  const tipH = tip.offsetHeight || 110;
+  const preferRight = sx + 14 + tipW <= width - 8;
+  const rawLeft = preferRight ? sx + 14 : sx - tipW - 14;
+  const left = Math.max(8, Math.min(rawLeft, Math.max(8, width - tipW - 8)));
+  const top = Math.max(8, Math.min(sy - 12, Math.max(8, height - tipH - 8)));
   tip.style.left = `${left}px`;
   tip.style.top = `${top}px`;
-  tip.hidden = false;
 }
 
 function hideNodeTooltip() {
@@ -419,8 +423,13 @@ function extractSharedPath(ev) {
 
   const candidates = [
     args.path,
+    args.file_path,
+    args.filename,
     res.path,
+    res.file_path,
+    res.filename,
     payload.path,
+    payload.file_path,
     payload.filename,
     ...(Array.isArray(payload.files_changed) ? payload.files_changed : []),
   ];
@@ -1121,9 +1130,10 @@ function parseUnifiedDiff(diffText) {
 }
 
 function renderStructuredDiff(diffText) {
-  const files = parseUnifiedDiff(diffText);
+  const cleanDiff = stripAnsi(diffText || "");
+  const files = parseUnifiedDiff(cleanDiff);
   if (files.length === 0) {
-    return `<code>${escapeHtml(diffText?.trim() ? diffText : "No file changes in this commit.")}</code>`;
+    return `<code>${escapeHtml(cleanDiff.trim() ? cleanDiff : "No file changes in this commit.")}</code>`;
   }
 
   return files

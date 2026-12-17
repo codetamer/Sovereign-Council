@@ -12,6 +12,7 @@ Enables Host-Brokered Programmatic Tool Calling ("Code Mode"):
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -38,6 +39,7 @@ class MCPServerConfig:
     url: Optional[str] = None
     headers: Dict[str, str] = field(default_factory=dict)
     idle_timeout: float = 300.0  # Auto-reap after 5 minutes idle
+    call_timeout: float = 30.0  # Stdio/HTTP per-request timeout in seconds
 
 
 class MCPConnectionError(Exception):
@@ -57,11 +59,14 @@ class ActiveMCPServer:
         self.config = config
         self.process: Optional[asyncio.subprocess.Process] = None
         self.http_client: Optional[httpx.AsyncClient] = None
+        self.mcp_session_id: Optional[str] = None
         self.cached_tools: List[Dict[str, Any]] = []
         self.last_used: float = time.time()
         self.req_id_counter: int = 1
         self._lock = asyncio.Lock()
         self._io_lock = asyncio.Lock()
+        self._stderr_task: Optional[asyncio.Task] = None
+        self.call_timeout: float = float(getattr(config, "call_timeout", 30.0) or 30.0)
         self.initialized = False
 
     def touch(self):
@@ -72,7 +77,12 @@ class ActiveMCPServer:
         async with self._lock:
             self.touch()
             if self.initialized:
-                return
+                if self.config.transport == "stdio" and (
+                    self.process is None or self.process.returncode is not None
+                ):
+                    await self.close()
+                else:
+                    return
 
             if self.config.transport == "stdio":
                 await self._init_stdio()
@@ -82,6 +92,26 @@ class ActiveMCPServer:
                 raise MCPConnectionError(f"Unsupported MCP transport: {self.config.transport}")
 
             self.initialized = True
+
+    async def _drain_stderr(self) -> None:
+        """Continuously drain stdio stderr so chatty MCP servers never deadlock on OS pipe buffers."""
+        proc = self.process
+        if not proc or not proc.stderr:
+            return
+        try:
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    break
+                logger.debug(
+                    "MCP stderr [%s]: %s",
+                    self.config.name,
+                    line.decode("utf-8", errors="replace").rstrip(),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     async def _init_stdio(self):
         if not self.config.command:
@@ -97,9 +127,12 @@ class ActiveMCPServer:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=env
+                limit=16 * 1024 * 1024,
+                env=env,
             )
+            self._stderr_task = asyncio.create_task(self._drain_stderr())
         except Exception as e:
+            await self.close()
             raise MCPConnectionError(f"Failed to spawn MCP server '{self.config.name}': {e}")
 
         # Perform MCP initialize handshake
@@ -135,6 +168,29 @@ class ActiveMCPServer:
             await self.close()
             raise MCPConnectionError(f"Failed to complete handshake with '{self.config.name}': {e}")
 
+    @staticmethod
+    def _parse_http_jsonrpc_response(http_resp: httpx.Response) -> Dict[str, Any]:
+        content_type = http_resp.headers.get("content-type", "")
+        if "text/event-stream" in content_type:
+            resp = None
+            for line in http_resp.text.split("\n"):
+                if line.startswith("data:"):
+                    try:
+                        candidate = json.loads(line[5:].strip())
+                        if isinstance(candidate, dict) and ("result" in candidate or "error" in candidate):
+                            resp = candidate
+                            break
+                    except Exception:
+                        pass
+            if resp is None:
+                sse_data = "".join(line[5:].strip() for line in http_resp.text.split("\n") if line.startswith("data:"))
+                resp = json.loads(sse_data) if sse_data else {}
+            return resp if isinstance(resp, dict) else {}
+        if not http_resp.content:
+            return {}
+        data = http_resp.json()
+        return data if isinstance(data, dict) else {}
+
     async def _init_http(self):
         if not self.config.url:
             raise MCPConnectionError(f"Server '{self.config.name}' requires 'url' for http/sse transport")
@@ -144,7 +200,8 @@ class ActiveMCPServer:
             "Accept": "application/json, text/event-stream"
         }
         headers.update(self.config.headers)
-        self.http_client = httpx.AsyncClient(headers=headers, timeout=30.0)
+        self.http_client = httpx.AsyncClient(headers=headers, timeout=self.call_timeout)
+        self.mcp_session_id = None
 
         # Initialize handshake
         init_req = {
@@ -160,7 +217,25 @@ class ActiveMCPServer:
         try:
             resp = await self.http_client.post(self.config.url, json=init_req)
             resp.raise_for_status()
+            init_data = self._parse_http_jsonrpc_response(resp)
+            if "error" in init_data:
+                raise MCPConnectionError(f"HTTP initialize rejected: {init_data['error']}")
+
+            session_id = resp.headers.get("mcp-session-id")
+            if session_id:
+                self.mcp_session_id = session_id
+                self.http_client.headers["Mcp-Session-Id"] = session_id
+
+            # Send notifications/initialized
+            init_note = {
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+            }
+            note_resp = await self.http_client.post(self.config.url, json=init_note)
+            if note_resp.status_code >= 400:
+                note_resp.raise_for_status()
         except Exception as e:
+            await self.close()
             raise MCPConnectionError(f"HTTP initialize failed for '{self.config.name}': {e}")
 
     def _next_req_id(self) -> int:
@@ -170,28 +245,59 @@ class ActiveMCPServer:
 
     async def _send_stdio_json(self, data: dict):
         if not self.process or not self.process.stdin:
+            self.initialized = False
             raise MCPConnectionError("Process stdin is not available")
         try:
             line = json.dumps(data) + "\n"
             self.process.stdin.write(line.encode("utf-8"))
             await self.process.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError) as e:
+        except (BrokenPipeError, ConnectionResetError, OSError) as e:
+            await self.close()
             raise MCPConnectionError(f"Failed to write to MCP server '{self.config.name}': {e}")
 
     async def _recv_stdio_json(self, expected_id: Optional[int] = None) -> dict:
         if not self.process or not self.process.stdout:
+            self.initialized = False
             raise MCPConnectionError("Process stdout is not available")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.call_timeout
         while True:
-            line = await self.process.stdout.readline()
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                await self.close()
+                raise MCPConnectionError(
+                    f"Timed out waiting for response from MCP server '{self.config.name}' after {self.call_timeout}s"
+                )
+            try:
+                line = await asyncio.wait_for(self.process.stdout.readline(), timeout=remaining)
+            except asyncio.TimeoutError:
+                await self.close()
+                raise MCPConnectionError(
+                    f"Timed out waiting for response from MCP server '{self.config.name}' after {self.call_timeout}s"
+                )
+            except (asyncio.LimitOverrunError, OSError) as e:
+                await self.close()
+                raise MCPConnectionError(f"Failed reading from MCP server '{self.config.name}': {e}")
+
             if not line:
+                await self.close()
                 raise MCPConnectionError(f"MCP server '{self.config.name}' closed stdout unexpectedly")
-            clean_line = line.decode("utf-8").strip()
+
+            try:
+                clean_line = line.decode("utf-8").strip()
+            except UnicodeDecodeError as e:
+                await self.close()
+                raise MCPConnectionError(f"Invalid UTF-8 from MCP server '{self.config.name}': {e}")
+
             if not clean_line:
                 continue
             try:
                 data = json.loads(clean_line)
             except json.JSONDecodeError:
                 logger.debug(f"Ignored non-JSON line from MCP server '{self.config.name}': {clean_line}")
+                continue
+
+            if not isinstance(data, dict):
                 continue
 
             # Skip notifications (which lack 'id') when waiting for a request response
@@ -221,26 +327,12 @@ class ActiveMCPServer:
                 await self._send_stdio_json(req)
                 resp = await self._recv_stdio_json(expected_id=req_id)
         else:
+            if not self.http_client:
+                raise MCPConnectionError(f"HTTP client not initialized for '{self.config.name}'")
             try:
                 http_resp = await self.http_client.post(self.config.url, json=req)
                 http_resp.raise_for_status()
-                content_type = http_resp.headers.get("content-type", "")
-                if "text/event-stream" in content_type:
-                    resp = None
-                    for line in http_resp.text.split("\n"):
-                        if line.startswith("data:"):
-                            try:
-                                candidate = json.loads(line[5:].strip())
-                                if isinstance(candidate, dict) and ("result" in candidate or "error" in candidate):
-                                    resp = candidate
-                                    break
-                            except Exception:
-                                pass
-                    if resp is None:
-                        sse_data = "".join(line[5:].strip() for line in http_resp.text.split("\n") if line.startswith("data:"))
-                        resp = json.loads(sse_data) if sse_data else {}
-                else:
-                    resp = http_resp.json()
+                resp = self._parse_http_jsonrpc_response(http_resp)
             except Exception as e:
                 raise MCPConnectionError(f"HTTP tools/list failed for '{self.config.name}': {e}")
 
@@ -270,26 +362,12 @@ class ActiveMCPServer:
                 await self._send_stdio_json(req)
                 resp = await self._recv_stdio_json(expected_id=req_id)
         else:
+            if not self.http_client:
+                raise MCPConnectionError(f"HTTP client not initialized for '{self.config.name}'")
             try:
                 http_resp = await self.http_client.post(self.config.url, json=req)
                 http_resp.raise_for_status()
-                content_type = http_resp.headers.get("content-type", "")
-                if "text/event-stream" in content_type:
-                    resp = None
-                    for line in http_resp.text.split("\n"):
-                        if line.startswith("data:"):
-                            try:
-                                candidate = json.loads(line[5:].strip())
-                                if isinstance(candidate, dict) and ("result" in candidate or "error" in candidate):
-                                    resp = candidate
-                                    break
-                            except Exception:
-                                pass
-                    if resp is None:
-                        sse_data = "".join(line[5:].strip() for line in http_resp.text.split("\n") if line.startswith("data:"))
-                        resp = json.loads(sse_data) if sse_data else {}
-                else:
-                    resp = http_resp.json()
+                resp = self._parse_http_jsonrpc_response(http_resp)
             except Exception as e:
                 raise MCPConnectionError(f"HTTP call_tool failed for '{self.config.name}': {e}")
 
@@ -317,23 +395,36 @@ class ActiveMCPServer:
 
     async def close(self):
         """Gracefully close server connection."""
-        if self.process:
-            try:
-                self.process.terminate()
-                await asyncio.wait_for(self.process.wait(), timeout=2.0)
-            except Exception:
+        try:
+            if self._stderr_task and not self._stderr_task.done():
+                self._stderr_task.cancel()
                 try:
-                    self.process.kill()
-                    await asyncio.wait_for(self.process.wait(), timeout=1.0)
+                    await self._stderr_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            self._stderr_task = None
+
+            if self.process:
+                try:
+                    self.process.terminate()
+                    await asyncio.wait_for(self.process.wait(), timeout=2.0)
+                except Exception:
+                    try:
+                        self.process.kill()
+                        await asyncio.wait_for(self.process.wait(), timeout=1.0)
+                    except Exception:
+                        pass
+                self.process = None
+
+            if self.http_client:
+                try:
+                    await self.http_client.aclose()
                 except Exception:
                     pass
-            self.process = None
-
-        if self.http_client:
-            await self.http_client.aclose()
-            self.http_client = None
-
-        self.initialized = False
+                self.http_client = None
+        finally:
+            self.mcp_session_id = None
+            self.initialized = False
 
 
 class MCPGateway:
@@ -347,20 +438,45 @@ class MCPGateway:
         self._active_servers: Dict[str, ActiveMCPServer] = {}
         self._lock = asyncio.Lock()
 
+    @staticmethod
+    def _validate_server_name(server_name: str, output_dir: Optional[Path] = None) -> str:
+        clean = (server_name or "").strip()
+        if not clean or not re.fullmatch(r"[A-Za-z0-9_.-]+", clean) or clean in (".", "..") or ".." in clean:
+            raise ValueError(f"Invalid MCP server name: {server_name!r}")
+        if output_dir is not None:
+            out_res = output_dir.resolve()
+            stub_res = (out_res / f"{clean}.py").resolve()
+            try:
+                stub_res.relative_to(out_res)
+            except ValueError:
+                raise ValueError(f"MCP server name escapes output_dir: {server_name!r}")
+        return clean
+
+    @staticmethod
+    def _safe_docstring_text(text: str) -> str:
+        """Escape text safely for inclusion inside a Python triple-quoted docstring."""
+        if not text:
+            return ""
+        # Escape backslashes first so trailing '\' can never escape closing quotes,
+        # and neutralize triple quotes.
+        return text.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+
     def register_server(self, config: Union[MCPServerConfig, Dict[str, Any]]) -> MCPServerConfig:
         """Register an MCP server configuration."""
         if isinstance(config, dict):
             cfg = MCPServerConfig(
-                name=config["name"],
+                name=self._validate_server_name(config["name"]),
                 transport=config.get("transport", "stdio"),
                 command=config.get("command"),
                 args=config.get("args", []),
                 env=config.get("env", {}),
                 url=config.get("url"),
                 headers=config.get("headers", {}),
-                idle_timeout=config.get("idle_timeout", 300.0)
+                idle_timeout=config.get("idle_timeout", 300.0),
+                call_timeout=config.get("call_timeout", 30.0),
             )
         else:
+            self._validate_server_name(config.name)
             cfg = config
 
         self._configs[cfg.name] = cfg
@@ -416,16 +532,18 @@ class MCPGateway:
         """
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
+        clean_server = self._validate_server_name(server_name, output_dir=output_dir)
 
         # Ensure __init__.py exists in stubs directory
         init_file = output_dir / "__init__.py"
         if not init_file.exists():
             init_file.write_text('"""Auto-generated typed MCP stubs for Sovereign Council."""\n', encoding="utf-8")
 
-        stub_path = output_dir / f"{server_name}.py"
+        stub_path = (output_dir / f"{clean_server}.py").resolve()
+        safe_server_doc = self._safe_docstring_text(clean_server)
         code_lines = [
             '"""',
-            f'Auto-generated typed MCP stub for server: {server_name}',
+            f'Auto-generated typed MCP stub for server: {safe_server_doc}',
             'Generated by Sovereign Multi-Seat AI Council MCP Gateway.',
             'Code Mode programmatic tool execution inside bwrap sandbox.',
             '"""',
@@ -436,7 +554,7 @@ class MCPGateway:
             'except ImportError:',
             '    from bridge_sdk.council_bridge import bridge',
             '',
-            f'_SERVER_NAME = "{server_name}"',
+            f'_SERVER_NAME = {json.dumps(clean_server)}',
             ''
         ]
 
@@ -444,13 +562,17 @@ class MCPGateway:
         seen_funcs = set()
 
         for tool in tools:
-            name = tool.get("name", "unnamed_tool")
-            description = tool.get("description", "").strip()
-            # Escape docstrings to prevent breaking syntax
-            clean_desc = description.replace('"""', '\\"\\"\\"')
-            schema = tool.get("inputSchema", {})
-            properties = schema.get("properties", {})
-            required_params = set(schema.get("required", []))
+            name = str(tool.get("name", "unnamed_tool"))
+            description = str(tool.get("description", "") or "").strip()
+            clean_desc = self._safe_docstring_text(description)
+            schema = tool.get("inputSchema") or {}
+            if not isinstance(schema, dict):
+                schema = {}
+            properties = schema.get("properties") or {}
+            if not isinstance(properties, dict):
+                properties = {}
+            required_raw = schema.get("required") or []
+            required_params = set(required_raw) if isinstance(required_raw, list) else set()
 
             # Sanitize and deduplicate function name
             func_name = self._sanitize_identifier(name)
@@ -476,9 +598,13 @@ class MCPGateway:
 
             for prop_name in ordered_prop_keys:
                 prop_info = properties[prop_name]
+                if not isinstance(prop_info, dict):
+                    prop_info = {}
                 prop_type = prop_info.get("type", "any")
-                raw_doc = prop_info.get("description", "").replace("\n", " ").replace('"""', '\\"\\"\\"')
-                clean_param_name = self._sanitize_identifier(prop_name)
+                raw_doc = self._safe_docstring_text(
+                    str(prop_info.get("description", "") or "").replace("\n", " ").replace("\r", " ")
+                )
+                clean_param_name = self._sanitize_identifier(str(prop_name))
                 base_param = clean_param_name
                 p_counter = 1
                 while clean_param_name in seen_params:
@@ -495,7 +621,7 @@ class MCPGateway:
                     param_defs.append(f"{clean_param_name}: Optional[{py_type}] = None")
 
                 doc_params.append(f"    :param {clean_param_name}: {raw_doc} (type: {py_type})")
-                call_args.append(f'        "{prop_name}": {clean_param_name}')
+                call_args.append(f"        {json.dumps(str(prop_name))}: {clean_param_name}")
 
             sig_str = ", ".join(param_defs)
             call_body = "{\n" + ",\n".join(call_args) + "\n    }" if call_args else "{}"
@@ -512,7 +638,7 @@ class MCPGateway:
             code_lines.append(f"    args = {call_body}")
             code_lines.append("    # Filter out None values for optional parameters")
             code_lines.append("    args = {k: v for k, v in args.items() if v is not None}")
-            code_lines.append(f'    return bridge.mcp.call_tool(_SERVER_NAME, "{name}", args)')
+            code_lines.append(f"    return bridge.mcp.call_tool(_SERVER_NAME, {json.dumps(name)}, args)")
             code_lines.append("")
 
         code_lines.append(f"__all__ = {json.dumps(exported_functions)}")
@@ -570,8 +696,24 @@ class MCPGateway:
             return "bool"
         elif prop_type == "array":
             items = prop_info.get("items", {})
-            item_type = self._map_json_type_to_python(items.get("type", "any"), items)
-            return f"List[{item_type}]"
+            if isinstance(items, list):
+                elem_types: List[str] = []
+                for elem in items:
+                    if isinstance(elem, dict):
+                        et = self._map_json_type_to_python(elem.get("type", "any"), elem)
+                    else:
+                        et = "Any"
+                    if et not in elem_types:
+                        elem_types.append(et)
+                if len(elem_types) == 1:
+                    return f"List[{elem_types[0]}]"
+                if elem_types:
+                    return f"List[Union[{', '.join(elem_types)}]]"
+                return "List[Any]"
+            if isinstance(items, dict):
+                item_type = self._map_json_type_to_python(items.get("type", "any"), items)
+                return f"List[{item_type}]"
+            return "List[Any]"
         elif prop_type == "object":
             return "Dict[str, Any]"
         return "Any"
@@ -597,9 +739,13 @@ class MCPGateway:
     async def close_all(self):
         """Terminate all active MCP servers."""
         async with self._lock:
-            for server in self._active_servers.values():
-                await server.close()
+            servers = list(self._active_servers.values())
             self._active_servers.clear()
+        for server in servers:
+            try:
+                await server.close()
+            except Exception as e:
+                logger.warning(f"Error closing server '{server.config.name}': {e}")
 
 
 # Default singleton gateway

@@ -12,6 +12,7 @@ Implements:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 from dataclasses import dataclass, field
@@ -118,6 +119,20 @@ class SeatInfo:
     memory_checkpoint_text: Optional[str] = None
     total_cost_usd: float = 0.0
     config: Dict[str, Any] = field(default_factory=dict)
+    status: str = "ACTIVE"  # ACTIVE | REMOVED
+    joined_at_seq_id: int = 0
+    onboarding_mode: str = "full_public"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.config, dict):
+            if self.onboarding_mode == "full_public" and self.config.get("onboarding_mode"):
+                self.onboarding_mode = str(self.config["onboarding_mode"])
+            if self.joined_at_seq_id == 0 and self.config.get("joined_at_seq_id") is not None:
+                try:
+                    self.joined_at_seq_id = int(self.config["joined_at_seq_id"])
+                except (TypeError, ValueError):
+                    pass
+        self.onboarding_mode = (self.onboarding_mode or "full_public").lower()
 
 
 # ---------------------------------------------------------------------------
@@ -148,9 +163,24 @@ def is_event_visible_to_seat(event: Event, seat_id: str) -> bool:
     return False
 
 
-def project_visible_events(events: Sequence[Event], seat_id: str) -> List[Event]:
-    """Filter raw event stream to strictly visible events for seat_id."""
-    return [e for e in events if is_event_visible_to_seat(e, seat_id)]
+def project_visible_events(
+    events: Sequence[Event],
+    seat_id: str,
+    joined_at_seq_id: int = 0,
+    onboarding_mode: str = "full_public",
+) -> List[Event]:
+    """Filter raw event stream to strictly visible events for seat_id.
+
+    When onboarding_mode == 'minimal' and joined_at_seq_id > 0, historical events
+    strictly prior to joined_at_seq_id are hidden (seq_id >= joined_at_seq_id).
+    """
+    minimal = (onboarding_mode or "full_public").lower() == "minimal" and int(joined_at_seq_id or 0) > 0
+    cutoff = int(joined_at_seq_id or 0)
+    return [
+        e for e in events
+        if is_event_visible_to_seat(e, seat_id)
+        and (not minimal or e.seq_id >= cutoff)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -283,11 +313,18 @@ def generate_workspace_manifest(
 
 
 def generate_roster_manifest(seats: Sequence[SeatInfo]) -> str:
-    """Generate compact active roster manifest for volatile tail."""
+    """Generate compact active roster manifest for volatile tail (excluding REMOVED seats)."""
     lines = ["[COUNCIL ROSTER]"]
-    for s in seats:
-        state_badge = s.state.upper()
-        lines.append(f"- {s.display_name} (id: {s.id}) [{state_badge}] — model: {s.model_id} ({s.provider})")
+    active_seats = [
+        s for s in seats
+        if str(getattr(s, "status", "ACTIVE")).upper() != "REMOVED"
+    ]
+    if not active_seats:
+        lines.append("- (no active seats)")
+    else:
+        for s in active_seats:
+            state_badge = s.state.upper()
+            lines.append(f"- {s.display_name} (id: {s.id}) [{state_badge}] — model: {s.model_id} ({s.provider})")
     return "\n".join(lines)
 
 
@@ -298,10 +335,18 @@ def generate_roster_manifest(seats: Sequence[SeatInfo]) -> str:
 def build_environment_physics(
     display_name: str,
     seat_id: str,
-    peer_roster: str,
+    peer_roster: Optional[str] = None,
 ) -> str:
-    """Generate immutable Environment Physics contract (Section 9)."""
-    return f"""You are {display_name} (seat_id: {seat_id}), an autonomous member of a multi-AI council alongside: {peer_roster}.
+    """Generate immutable Environment Physics contract (Section 9).
+
+    Dynamic peer roster is placed in the volatile turn tail (not in the immutable
+    system prefix) so KV prefix caching survives hot-add / hot-remove mutations.
+    """
+    if peer_roster:
+        intro = f"You are {display_name} (seat_id: {seat_id}), an autonomous member of a multi-AI council alongside: {peer_roster}."
+    else:
+        intro = f"You are {display_name} (seat_id: {seat_id}), an autonomous member of a multi-AI council."
+    return f"""{intro}
 
 ENVIRONMENT PHYSICS:
 - You have a private mind (`think`), a private workspace (`/workspace/private`), a shared board (`post_board`), and a shared live workspace (`/workspace/shared`).
@@ -317,11 +362,225 @@ ENVIRONMENT PHYSICS:
 
 
 # ---------------------------------------------------------------------------
+# Multimodal Vision Attachment Helpers
+# ---------------------------------------------------------------------------
+
+_ALLOWED_VISION_MIMES = frozenset({
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/webp",
+    "image/gif",
+})
+_EXT_TO_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+_MAX_VISION_IMAGE_BYTES = 5 * 1024 * 1024
+_MAX_VISION_BASE64_CHARS = 7 * 1024 * 1024
+_MAX_RECENT_VISION_IMAGES = 3
+_VISION_TAIL_WINDOW = 10
+
+
+def _normalize_mime_type(raw_mime: Optional[str], fmt: Optional[str] = None) -> Optional[str]:
+    if raw_mime:
+        m = raw_mime.strip().lower()
+        if m == "image/jpg":
+            m = "image/jpeg"
+        if m in _ALLOWED_VISION_MIMES:
+            return m
+    if fmt:
+        return _EXT_TO_MIME.get(fmt.strip().lower())
+    return None
+
+
+def _build_image_block_from_data_url(data_url: str) -> Optional[Dict[str, Any]]:
+    if not isinstance(data_url, str) or not data_url.startswith("data:") or ";base64," not in data_url:
+        return None
+    header, b64_data = data_url.split(";base64,", 1)
+    media_type = _normalize_mime_type(header[len("data:"):])
+    b64_clean = b64_data.strip()
+    if not media_type or not b64_clean or len(b64_clean) > _MAX_VISION_BASE64_CHARS:
+        return None
+    try:
+        base64.b64decode(b64_clean, validate=True)
+    except Exception:
+        return None
+    return {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": media_type,
+            "data": b64_clean,
+        },
+    }
+
+
+def _extract_image_block_from_dict(
+    res_dict: Dict[str, Any],
+    workspace_dir: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(res_dict, dict):
+        return None
+    if res_dict.get("status") not in (None, "success"):
+        return None
+    has_vision_flag = bool(res_dict.get("inject_vision"))
+    has_explicit_image = any(k in res_dict for k in ("data_url", "image_base64", "image"))
+    if not has_vision_flag and not has_explicit_image:
+        return None
+
+    # 1. Nested {"image": ...} block
+    img_field = res_dict.get("image")
+    if isinstance(img_field, dict):
+        if img_field.get("type") == "image" and isinstance(img_field.get("source"), dict):
+            src = img_field["source"]
+            mime = _normalize_mime_type(src.get("media_type"))
+            data = src.get("data")
+            if mime and isinstance(data, str) and data.strip() and len(data) <= _MAX_VISION_BASE64_CHARS:
+                try:
+                    base64.b64decode(data.strip(), validate=True)
+                    return {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": mime, "data": data.strip()},
+                    }
+                except Exception:
+                    pass
+        nested = _extract_image_block_from_dict({**img_field, "inject_vision": True}, workspace_dir)
+        if nested:
+            return nested
+    elif isinstance(img_field, str):
+        blk = _build_image_block_from_data_url(img_field)
+        if blk:
+            return blk
+
+    # 2. data_url / image_url string
+    for url_key in ("data_url", "image_url"):
+        val = res_dict.get(url_key)
+        if isinstance(val, dict):
+            val = val.get("url")
+        if isinstance(val, str):
+            blk = _build_image_block_from_data_url(val)
+            if blk:
+                return blk
+
+    # 3. Raw base64 payload + mime/format
+    for b64_key in ("image_base64", "base64", "data"):
+        b64_val = res_dict.get(b64_key)
+        if isinstance(b64_val, str) and b64_val.strip():
+            b64_clean = b64_val.strip()
+            if b64_clean.startswith("data:"):
+                blk = _build_image_block_from_data_url(b64_clean)
+                if blk:
+                    return blk
+            mime = _normalize_mime_type(
+                res_dict.get("mime_type") or res_dict.get("media_type"),
+                res_dict.get("format"),
+            )
+            if mime and len(b64_clean) <= _MAX_VISION_BASE64_CHARS:
+                try:
+                    base64.b64decode(b64_clean, validate=True)
+                    return {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": mime,
+                            "data": b64_clean,
+                        },
+                    }
+                except Exception:
+                    pass
+
+    # 4. Contained local workspace file fallback when inject_vision=True
+    raw_path = res_dict.get("path")
+    if has_vision_flag and isinstance(raw_path, str) and workspace_dir is not None:
+        try:
+            ws_root = Path(workspace_dir).resolve()
+            p = Path(raw_path)
+            resolved = p.resolve() if p.is_absolute() else (ws_root / p).resolve()
+            resolved.relative_to(ws_root)
+            if resolved.is_file() and resolved.stat().st_size <= _MAX_VISION_IMAGE_BYTES:
+                mime = _EXT_TO_MIME.get(resolved.suffix.lower())
+                if mime:
+                    b64_encoded = base64.b64encode(resolved.read_bytes()).decode("ascii")
+                    return {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": mime,
+                            "data": b64_encoded,
+                        },
+                    }
+        except Exception:
+            pass
+
+    return None
+
+
+def extract_vision_blocks_from_event(
+    event: Event,
+    seat_id: str,
+    workspace_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Extract provider-agnostic multimodal content blocks from an authorized TOOL_RESULT event."""
+    if not is_event_visible_to_seat(event, seat_id):
+        return []
+    if event.event_type != "TOOL_RESULT" or event.seat_id != seat_id:
+        return []
+    payload = event.payload or {}
+    t_res = payload.get("result")
+    if not isinstance(t_res, dict):
+        return []
+
+    img_block = _extract_image_block_from_dict(t_res, workspace_dir=workspace_dir)
+    if not img_block:
+        return []
+
+    t_name = payload.get("tool_name", "inspect_image")
+    img_path = t_res.get("path", "image")
+    return [
+        {
+            "type": "text",
+            "text": f"[Vision Attachment from {t_name} at seq_{event.seq_id}: {img_path}]",
+        },
+        img_block,
+    ]
+
+
+def _sanitize_tool_result_for_text(t_res: Any) -> Any:
+    """Redact large base64/data_url image blobs from JSON text while preserving metadata."""
+    if not isinstance(t_res, dict):
+        return t_res
+    cleaned = dict(t_res)
+    for key in ("image_base64", "data_url", "image_data", "base64"):
+        val = cleaned.get(key)
+        if isinstance(val, str) and len(val) > 128:
+            cleaned[key] = f"<omitted {len(val)} chars; attached as vision image>"
+    if isinstance(cleaned.get("image"), dict):
+        img_copy = dict(cleaned["image"])
+        for key in ("data", "base64", "data_url", "image_base64"):
+            if isinstance(img_copy.get(key), str) and len(img_copy[key]) > 128:
+                img_copy[key] = f"<omitted {len(img_copy[key])} chars>"
+        cleaned["image"] = img_copy
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
 # Chronological Event Formatting
 # ---------------------------------------------------------------------------
 
 def format_event_for_context(event: Event, seat_id: str, seat_display_map: Dict[str, str]) -> Optional[str]:
     """Format an event into deterministic text for the chronological stream."""
+    if not is_event_visible_to_seat(event, seat_id):
+        return None
+
     sender_name = seat_display_map.get(event.seat_id or "", event.seat_id or "Observer")
     seq_tag = f"seq_{event.seq_id}"
     payload = event.payload or {}
@@ -363,7 +622,7 @@ def format_event_for_context(event: Event, seat_id: str, seat_display_map: Dict[
     elif etype == "TOOL_RESULT":
         if event.seat_id == seat_id:
             t_name = payload.get("tool_name", "")
-            t_res = payload.get("result", {})
+            t_res = _sanitize_tool_result_for_text(payload.get("result", {}))
             return f"[Tool Result for {t_name} at {seq_tag}]:\n{json.dumps(t_res, indent=2, sort_keys=True, default=str)}"
         return None
 
@@ -392,6 +651,10 @@ def format_event_for_context(event: Event, seat_id: str, seat_display_map: Dict[
         status = payload.get("status", "COMPLETED")
         summary = payload.get("summary", "")
         return f"[Council Handoff ({status}) at {seq_tag}]:\n{summary}"
+
+    elif etype in ("SEAT_JOINED", "SEAT_REMOVED"):
+        content = payload.get("message") or payload.get("content") or f"Seat {payload.get('seat_id', '')} ({etype})"
+        return f"[Room Event ({etype}) at {seq_tag}]: {content}"
 
     elif etype == "SYSTEM_NOTE":
         content = payload.get("content") or payload.get("message") or payload.get("note") or ""
@@ -452,6 +715,8 @@ class ContextBuilder:
         wave_id: int,
         git_head_sha: Optional[str] = None,
         max_context_tokens: Optional[int] = None,
+        exclusive_checkpoint: bool = False,
+        include_tool_tokens: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Compile complete prompt package for an LLM dispatch.
         
@@ -461,14 +726,17 @@ class ContextBuilder:
                 "messages": list[dict],      # Append-Only Event Stream + Volatile Tail Delta
                 "tools": list[dict],         # Pinned 11 Core Kernel Tool Schemas
                 "needs_distillation": bool,  # Whether seat should trigger memory checkpoint
+                "estimated_tokens": int,
+                "tool_schema_tokens": int,
                 "projected_events_count": int,
+                "vision_attachments_count": int,
             }
         """
-        # 1. Peer Roster String
+        # 1. Active Peer Roster String (placed in volatile tail to preserve KV prefix cache)
         peer_list = [
             f"{s.display_name} ({s.id})"
             for s in all_seats
-            if s.id != target_seat.id
+            if s.id != target_seat.id and str(getattr(s, "status", "ACTIVE")).upper() != "REMOVED"
         ]
         peer_roster_str = ", ".join(peer_list) if peer_list else "No other active seats"
 
@@ -476,7 +744,6 @@ class ContextBuilder:
         physics = build_environment_physics(
             display_name=target_seat.display_name,
             seat_id=target_seat.id,
-            peer_roster=peer_roster_str,
         )
 
         role_and_objective = f"""YOUR ROLE:
@@ -492,10 +759,15 @@ You have complete freedom in how you think, organize, collaborate, compete, veri
         # 3. Pinned 11-Tool Kernel Schemas
         tools = get_tool_schemas(format=self.format_toggle)
 
-        # 4. Strict Visibility Projection of Events
-        visible_events = project_visible_events(events, target_seat.id)
+        # 4. Strict Visibility Projection of Events (including minimal onboarding cutoff)
+        visible_events = project_visible_events(
+            events,
+            target_seat.id,
+            joined_at_seq_id=getattr(target_seat, "joined_at_seq_id", 0),
+            onboarding_mode=getattr(target_seat, "onboarding_mode", "full_public"),
+        )
 
-        # Build seat display lookup
+        # Build seat display lookup (keep removed seat names for historical attribution)
         seat_display_map = {s.id: s.display_name for s in all_seats}
 
         # 5. Handle Rolling Memory Checkpoint if present
@@ -509,7 +781,10 @@ You have complete freedom in how you think, organize, collaborate, compete, veri
             )
             # Only append events occurring after checkpoint (strictly chronological)
             active_events = sorted(
-                (e for e in visible_events if e.seq_id >= checkpoint_seq),
+                (
+                    e for e in visible_events
+                    if (e.seq_id > checkpoint_seq if exclusive_checkpoint else e.seq_id >= checkpoint_seq)
+                ),
                 key=lambda e: e.seq_id,
             )
         else:
@@ -521,7 +796,24 @@ You have complete freedom in how you think, organize, collaborate, compete, veri
             if formatted:
                 event_blocks.append(formatted)
 
-        # 6. Build Volatile Tail (Workspace Manifest + Roster + Turn Prompt)
+        # Collect recent multimodal vision attachments (for last/recent inspect_image results)
+        vision_blocks: List[Dict[str, Any]] = []
+        vision_count = 0
+        recent_tail_events = active_events[-_VISION_TAIL_WINDOW:]
+        recent_vision_pairs: List[List[Dict[str, Any]]] = []
+        for ev in recent_tail_events:
+            blocks = extract_vision_blocks_from_event(
+                ev,
+                seat_id=target_seat.id,
+                workspace_dir=self.workspace_dir,
+            )
+            if blocks:
+                recent_vision_pairs.append(blocks)
+        for pair in recent_vision_pairs[-_MAX_RECENT_VISION_IMAGES:]:
+            vision_blocks.extend(pair)
+            vision_count += 1
+
+        # 6. Build Volatile Tail (Workspace Manifest + Active Peers + Roster + Turn Prompt)
         workspace_manifest = generate_workspace_manifest(
             workspace_dir=self.workspace_dir,
             seat_id=target_seat.id,
@@ -530,6 +822,8 @@ You have complete freedom in how you think, organize, collaborate, compete, veri
         roster_manifest = generate_roster_manifest(all_seats)
 
         volatile_tail = f"""[ENVIRONMENT STATE — WAVE {wave_id}]
+Active Peers: {peer_roster_str}
+
 {workspace_manifest}
 
 {roster_manifest}
@@ -538,7 +832,13 @@ Current instructions: It is your turn to act. You may think privately, execute t
 
         # Rough token estimation (4 chars ~= 1 token)
         effective_max_tokens = max_context_tokens if max_context_tokens and max_context_tokens > 0 else self.max_context_tokens
+        tool_schema_chars = len(json.dumps(tools))
+        tool_schema_tokens = tool_schema_chars // 4
+        add_tool_overhead = (effective_max_tokens >= 8192) if include_tool_tokens is None else bool(include_tool_tokens)
+
         total_chars = len(system_prompt) + len(volatile_tail) + sum(len(b) for b in event_blocks)
+        if add_tool_overhead:
+            total_chars += tool_schema_chars
         estimated_tokens = total_chars // 4
         needs_distill = check_context_ceiling(
             estimated_tokens=estimated_tokens,
@@ -559,15 +859,26 @@ Current instructions: It is your turn to act. You may think privately, execute t
                 "role": "user",
                 "content": f"[COUNCIL HISTORY & EVENT STREAM]:\n\n{history_text}",
             })
+            tail_content: Union[str, List[Dict[str, Any]]] = (
+                [{"type": "text", "text": volatile_tail}, *vision_blocks]
+                if vision_blocks
+                else volatile_tail
+            )
             messages.append({
                 "role": "user",
-                "content": volatile_tail,
+                "content": tail_content,
             })
         else:
             # Tick-0 Blind Opening: History is empty!
+            opening_text = f"[TICK-0 BLIND OPENING]\nThe council session has just begun. Form your independent stance before seeing peers.\n\n{volatile_tail}"
+            opening_content: Union[str, List[Dict[str, Any]]] = (
+                [{"type": "text", "text": opening_text}, *vision_blocks]
+                if vision_blocks
+                else opening_text
+            )
             messages.append({
                 "role": "user",
-                "content": f"[TICK-0 BLIND OPENING]\nThe council session has just begun. Form your independent stance before seeing peers.\n\n{volatile_tail}",
+                "content": opening_content,
             })
 
         return {
@@ -576,5 +887,7 @@ Current instructions: It is your turn to act. You may think privately, execute t
             "tools": tools,
             "needs_distillation": needs_distill,
             "estimated_tokens": estimated_tokens,
+            "tool_schema_tokens": tool_schema_tokens,
             "projected_events_count": len(visible_events),
+            "vision_attachments_count": vision_count,
         }

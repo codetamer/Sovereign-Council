@@ -12,6 +12,7 @@ import {
   getSeatColor,
   getAvatarEmoji,
   renderMarkdown,
+  stripAnsi,
   showToast,
 } from "./utils.js";
 
@@ -219,7 +220,7 @@ export function initChrome() {
       showToast("Select a council to open its Live Stage.", "warning");
       return;
     }
-    window.open(`/stage/${state.currentSessionId}/`, "_blank", "noopener");
+    window.open(`/stage/${encodeURIComponent(state.currentSessionId)}/`, "_blank", "noopener");
   });
 
   // Firewall deep link inside telemetry popover
@@ -389,14 +390,23 @@ export function updateToolbarForView(viewName) {
   const session = state.currentSession;
   const status = String(session?.status || "PAUSED").toUpperCase();
   const isRunning = status === "RUNNING";
-  const isCompleted = status === "COMPLETED" || status === "ARCHIVED";
+  const isTerminated = status === "TERMINATED";
+  const isCompleted = status === "COMPLETED" || status === "ARCHIVED" || isTerminated;
+  const isAwaitingReview = status === "AWAITING_REVIEW";
+  const transportDisabled = !state.currentSessionId || isCompleted || isAwaitingReview;
 
   const playPauseBtn = document.getElementById("btn-play-pause");
   if (playPauseBtn) {
     playPauseBtn.dataset.running = String(isRunning);
     playPauseBtn.classList.toggle("is-running", isRunning);
-    playPauseBtn.disabled = !state.currentSessionId || isCompleted;
-    playPauseBtn.title = isRunning ? "Pause Autonomous Loop" : "Resume Autonomous Loop";
+    playPauseBtn.disabled = transportDisabled;
+    playPauseBtn.title = isAwaitingReview
+      ? "Council awaiting review — Accept or Reopen to continue"
+      : isCompleted
+        ? "Council has ended"
+        : isRunning
+          ? "Pause Autonomous Loop"
+          : "Resume Autonomous Loop";
 
     const iconEl = playPauseBtn.querySelector(".play-pause-icon");
     const labelEl = playPauseBtn.querySelector(".play-pause-label");
@@ -406,15 +416,30 @@ export function updateToolbarForView(viewName) {
 
   const stepBtn = document.getElementById("btn-step");
   if (stepBtn) {
-    stepBtn.disabled = !state.currentSessionId || isRunning || isCompleted;
+    stepBtn.disabled = !state.currentSessionId || isRunning || isCompleted || isAwaitingReview;
+    stepBtn.title = isAwaitingReview
+      ? "Council awaiting review — Accept or Reopen to continue"
+      : isCompleted
+        ? "Council has ended"
+        : "Step 1 Wave";
   }
 
   const forkItem = document.getElementById("btn-fork-modal");
   const hotAddItem = document.getElementById("btn-more-hot-add");
   const stageItem = document.getElementById("btn-more-stage-popout");
   if (forkItem) forkItem.disabled = !state.currentSessionId;
-  if (hotAddItem) hotAddItem.disabled = !state.currentSessionId || isCompleted;
+  if (hotAddItem) hotAddItem.disabled = !state.currentSessionId || isCompleted || isAwaitingReview;
   if (stageItem) stageItem.disabled = !state.currentSessionId;
+
+  const rosterHotAddBtn = document.getElementById("btn-hot-add-seat-trigger");
+  if (rosterHotAddBtn) {
+    rosterHotAddBtn.disabled = !state.currentSessionId || isCompleted || isAwaitingReview;
+    rosterHotAddBtn.title = isAwaitingReview
+      ? "Council awaiting review — Reopen to add seats"
+      : isCompleted
+        ? "Council has ended"
+        : "Hot-add seat";
+  }
 
   const coordDot = document.getElementById("coord-status-dot");
   const dormancyPill = document.getElementById("god-coord-dormancy");
@@ -457,7 +482,7 @@ export function renderCouncilSwitcher() {
       buckets.active.push(s);
     } else if (st === "AWAITING_REVIEW" || st === "CLOSING_WINDOW") {
       buckets.review.push(s);
-    } else if (st === "COMPLETED" || st === "ARCHIVED" || st === "FAILED") {
+    } else if (st === "COMPLETED" || st === "ARCHIVED" || st === "FAILED" || st === "TERMINATED") {
       buckets.archived.push(s);
     } else {
       buckets.paused.push(s);
@@ -595,22 +620,39 @@ async function handlePlayPauseClick() {
   const sid = state.currentSessionId;
   if (!sid) return;
   const btn = document.getElementById("btn-play-pause");
-  const isRunning = state.currentSession?.status === "RUNNING";
+  const currentStatus = String(state.currentSession?.status || "").toUpperCase();
+  if (
+    currentStatus === "AWAITING_REVIEW" ||
+    currentStatus === "COMPLETED" ||
+    currentStatus === "ARCHIVED" ||
+    currentStatus === "TERMINATED"
+  ) {
+    showToast(
+      currentStatus === "AWAITING_REVIEW"
+        ? "Council is awaiting review. Accept or Reopen from the review banner."
+        : `Council is ${currentStatus} and cannot be resumed.`,
+      "warning",
+      2800
+    );
+    return;
+  }
+  const isRunning = currentStatus === "RUNNING";
 
   if (btn) btn.disabled = true;
   try {
     const res = isRunning ? await api.pauseSession(sid) : await api.resumeSession(sid);
+    const nextStatus = String(res?.session_status || (isRunning ? "PAUSED" : "RUNNING")).toUpperCase();
     if (state.currentSession) {
-      state.currentSession.status = res?.session_status || (isRunning ? "PAUSED" : "RUNNING");
+      state.currentSession.status = nextStatus;
     }
     updateHeaderTelemetry();
     renderCouncilSwitcher();
     actions.renderStudioSessions?.();
-    showToast(
-      state.currentSession?.status === "RUNNING" ? "Council resumed" : "Council paused",
-      "info",
-      2200
-    );
+    if (nextStatus === "AWAITING_REVIEW") {
+      showToast("Council is awaiting review — Accept or Reopen to continue.", "warning", 2800);
+    } else {
+      showToast(nextStatus === "RUNNING" ? "Council resumed" : "Council paused", "info", 2200);
+    }
   } catch (err) {
     showToast(`Transport error: ${err.message}`, "error");
   } finally {
@@ -689,6 +731,7 @@ export function updateCoordinatorIdentityUI() {
 }
 
 export function openCoordinatorDrawer() {
+  actions.clearStudioAutoEnterTimer?.();
   closeAllPopovers();
   closeMindDrawer();
   document.getElementById("coordinator-drawer-overlay")?.classList.add("open");
@@ -702,6 +745,88 @@ export function openCoordinatorDrawer() {
 export function closeCoordinatorDrawer() {
   document.getElementById("coordinator-drawer-overlay")?.classList.remove("open");
   document.getElementById("coordinator-drawer")?.classList.remove("open");
+}
+
+function parseHandoffFromHistoryItem(item) {
+  if (!item) return null;
+  if (item.handoff && typeof item.handoff === "object") {
+    return item.handoff;
+  }
+
+  const rawContent = String(item.content || "").trim();
+  if (!rawContent) return null;
+
+  // Support pure JSON payload if Wave-2 coordinator persists structured handoff JSON
+  const strippedPrefix = rawContent.replace(/^\[EXECUTIVE_HANDOFF_CARD\]\s*\n?/, "").trim();
+  if (strippedPrefix.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(strippedPrefix);
+      if (parsed && typeof parsed === "object" && (parsed.session_id || parsed.deliverables || parsed.telemetry)) {
+        return {
+          ...parsed,
+          session_id: parsed.session_id || item.active_session_id || "",
+        };
+      }
+    } catch {
+      /* Fall through to markdown parser */
+    }
+  }
+
+  // Parse structured [EXECUTIVE_HANDOFF_CARD] markdown generated by ExecutiveHandoffGenerator
+  const isHandoffMd =
+    item.role === "system_handoff" ||
+    rawContent.startsWith("[EXECUTIVE_HANDOFF_CARD]") ||
+    /Executive Handoff Card/i.test(rawContent);
+  if (!isHandoffMd) return null;
+
+  const sidMatch = strippedPrefix.match(/Council\s+`([^`]+)`/i);
+  const sessionId = sidMatch?.[1] || item.active_session_id || "";
+  const statusMatch = strippedPrefix.match(/\*\*Status:\*\*\s*`([^`]+)`/i);
+  const objMatch = strippedPrefix.match(/\*\*Objective:\*\*\s*(.+)/i);
+
+  const deliverables = [];
+  const rowRegex = /^\|\s*`([^`]+)`\s*\|\s*([\d,]+)\s*B\s*\|\s*\[([^\]]+)\]\(([^)]+)\)\s*\|/gim;
+  let m;
+  while ((m = rowRegex.exec(strippedPrefix)) !== null) {
+    deliverables.push({
+      path: m[1],
+      size_bytes: Number(String(m[2]).replace(/,/g, "")) || 0,
+      basename: m[3],
+      clickable_link: m[4],
+    });
+  }
+
+  const verMatch = strippedPrefix.match(/###\s*🛡️?\s*Verification Status\s*\n+([^\n#]+)/i);
+  const verificationStatus = verMatch ? verMatch[1].trim() : "Pending review";
+
+  const minorityNotes = [];
+  const notesSecMatch = strippedPrefix.match(
+    /###\s*⚖️?\s*Minority & Dissenting Notes\s*\n+([\s\S]*?)(?=\n###\s|\n---|$)/i
+  );
+  if (notesSecMatch) {
+    for (const line of notesSecMatch[1].split("\n")) {
+      const bullet = line.trim().match(/^[-*]\s+(.+)$/);
+      if (bullet) minorityNotes.push(bullet[1].trim());
+    }
+  }
+
+  const wavesMatch = strippedPrefix.match(/-\s*\*\*Waves:\*\*\s*(\d+)/i);
+  const durMatch = strippedPrefix.match(/-\s*\*\*Duration:\*\*\s*([^\n]+)/i);
+  const spendMatch = strippedPrefix.match(/-\s*\*\*Total Spend:\*\*\s*\$([\d.]+)/i);
+
+  return {
+    session_id: sessionId,
+    status: statusMatch?.[1] || "AWAITING_REVIEW",
+    objective: objMatch ? objMatch[1].trim() : "",
+    deliverables,
+    verification_status: verificationStatus,
+    minority_notes: minorityNotes,
+    telemetry: {
+      waves: wavesMatch ? Number(wavesMatch[1]) : "—",
+      duration_formatted: durMatch ? durMatch[1].trim() : "—",
+      total_cost_usd: spendMatch ? Number(spendMatch[1]) : 0,
+    },
+  };
 }
 
 export async function loadCoordinatorHistory() {
@@ -720,16 +845,25 @@ export async function loadCoordinatorHistory() {
 
     for (const item of history || []) {
       const content = item?.content || "";
-      if (
-        (item.role === "assistant" || item.role === "coordinator") &&
-        typeof content === "string" &&
-        content.startsWith("[EXECUTIVE_HANDOFF_CARD]")
-      ) {
-        const cleanMd = content.replace(/^\[EXECUTIVE_HANDOFF_CARD\]\s*\n?/, "");
-        renderCoordMessage("coordinator", cleanMd, [], item.created_at, {
-          skipDedup: true,
-          skipScroll: true,
-        });
+      const isHandoffItem =
+        item.role === "system_handoff" ||
+        Boolean(item.handoff) ||
+        (typeof content === "string" && content.trim().startsWith("[EXECUTIVE_HANDOFF_CARD]"));
+
+      if (isHandoffItem) {
+        const parsedHandoff = parseHandoffFromHistoryItem(item);
+        if (parsedHandoff) {
+          renderHandoffCard(parsedHandoff, {
+            skipDedup: true,
+            skipScroll: true,
+          });
+        } else {
+          const cleanMd = String(content).replace(/^\[EXECUTIVE_HANDOFF_CARD\]\s*\n?/, "");
+          renderCoordMessage("coordinator", cleanMd, [], item.created_at, {
+            skipDedup: true,
+            skipScroll: true,
+          });
+        }
       } else {
         renderCoordMessage(item.role, content, item.tool_calls || [], item.created_at, {
           skipDedup: true,
@@ -758,6 +892,7 @@ export async function loadCoordinatorHistory() {
 }
 
 async function submitCoordinatorInput() {
+  if (state.coordinatorBusy) return;
   const input = document.getElementById("coordinator-input");
   const sendBtn = document.getElementById("btn-send-coordinator");
   if (!input) return;
@@ -964,12 +1099,33 @@ export function renderMutationBadge(badgeData) {
   const toneClass =
     rawType === "add" ? "is-add" : rawType === "remove" ? "is-remove" : "is-control";
   const icon = rawType === "add" ? "+" : rawType === "remove" ? "−" : "◈";
+  const sid = badgeData.session_id || state.currentSessionId || "";
+  const seatId = badgeData.seat_id || "";
+  const text = String(badgeData.text || "Council updated");
+
+  const canonicalAction = badgeData.dedupKey
+    ? String(badgeData.dedupKey)
+    : seatId
+      ? `${sid}:${toneClass}:${seatId}`
+      : /accepted|ended/i.test(text)
+        ? `${sid}:${toneClass}:council_ended`
+        : `${sid}:${toneClass}:${text.trim()}`;
+
+  if (
+    canonicalAction === state.lastMutationBadgeKey &&
+    Date.now() - Number(state.lastMutationBadgeAt || 0) < 4000
+  ) {
+    return;
+  }
+  state.lastMutationBadgeKey = canonicalAction;
+  state.lastMutationBadgeAt = Date.now();
+
   const timeStr = badgeData.timestamp ? formatTime(badgeData.timestamp) : formatTime(new Date().toISOString());
 
   const el = document.createElement("div");
   el.className = `coord-mutation-badge ${toneClass}`;
   el.innerHTML = `
-    <span><strong>${icon}</strong> ${escapeHtml(badgeData.text || "Council updated")}</span>
+    <span><strong>${icon}</strong> ${escapeHtml(text)}</span>
     <span class="mono-num" style="opacity:0.75;font-size:10.5px;">${escapeHtml(timeStr)}</span>
   `;
 
@@ -1012,13 +1168,16 @@ export function renderAssistancePetition(petition) {
   `;
 
   card.querySelectorAll(".handoff-file-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const path = btn.dataset.path;
-      if (path) {
-        closeCoordinatorDrawer();
+      if (!path) return;
+      closeCoordinatorDrawer();
+      if (sid && sid !== state.currentSessionId) {
+        await actions.selectSession?.(sid);
+      } else {
         actions.switchView?.("deck");
-        actions.openSharedFileInDeck?.(path);
       }
+      actions.openSharedFileInDeck?.(path);
     });
   });
 
@@ -1037,13 +1196,51 @@ export function renderAssistancePetition(petition) {
   updateUnreadCoordBadge(true);
 }
 
-export function renderHandoffCard(handoff) {
+function applyHandoffCardResolvedState(card, sessionStatus) {
+  if (!card) return;
+  const normalized = String(sessionStatus || "AWAITING_REVIEW").toUpperCase();
+  const isResolved = normalized !== "AWAITING_REVIEW" && normalized !== "CLOSING_WINDOW";
+
+  const statusBadge = card.querySelector(".handoff-status-badge");
+  const sid = card.dataset.sessionId || "";
+  if (statusBadge) {
+    statusBadge.textContent = `${sid} · ${normalized}`;
+  }
+
+  const acceptBtn = card.querySelector(".handoff-accept-btn");
+  const reopenBtn = card.querySelector(".handoff-reopen-btn");
+  if (acceptBtn) {
+    acceptBtn.disabled = isResolved;
+    if (normalized === "COMPLETED" || normalized === "ARCHIVED") {
+      acceptBtn.textContent = "Accepted ✓";
+    }
+  }
+  if (reopenBtn) {
+    reopenBtn.disabled = isResolved;
+    if (normalized === "RUNNING" || normalized === "PAUSED") {
+      reopenBtn.textContent = "Reopened";
+    }
+  }
+  card.classList.toggle("is-resolved", isResolved);
+}
+
+export function syncHandoffCardsStatus(sessionId, sessionStatus) {
+  const stream = document.getElementById("coordinator-chat-stream");
+  if (!stream || !sessionId) return;
+  stream.querySelectorAll(`.coord-handoff-card[data-session-id="${CSS.escape(sessionId)}"]`).forEach((card) => {
+    applyHandoffCardResolvedState(card, sessionStatus);
+  });
+}
+
+export function renderHandoffCard(handoff, options = {}) {
   const stream = document.getElementById("coordinator-chat-stream");
   if (!stream || !handoff) return;
 
-  state.activeHandoff = handoff;
   const sid = handoff.session_id || state.currentSessionId || "";
-  const status = handoff.status || "AWAITING_REVIEW";
+  const liveSession =
+    (state.currentSession && state.currentSession.id === sid ? state.currentSession : null) ||
+    (state.sessions || []).find((s) => s.id === sid);
+  const status = String(liveSession?.status || handoff.status || "AWAITING_REVIEW").toUpperCase();
   const verification = handoff.verification_status || "Pending review";
   const deliverables = Array.isArray(handoff.deliverables) ? handoff.deliverables : [];
   const minorityNotes = Array.isArray(handoff.minority_notes)
@@ -1052,6 +1249,34 @@ export function renderHandoffCard(handoff) {
       ? [String(handoff.minority_notes)]
       : [];
   const telemetry = handoff.telemetry || {};
+
+  const hKey = JSON.stringify({
+    sid,
+    waves: telemetry.waves ?? "",
+    cost: Number(telemetry.total_cost_usd ?? 0).toFixed(4),
+    deliv: deliverables.length,
+    obj: (handoff.objective || "").slice(0, 80),
+  });
+
+  if (
+    !options.skipDedup &&
+    hKey === state.lastHandoffCardKey &&
+    Date.now() - Number(state.lastHandoffCardAt || 0) < 4000
+  ) {
+    return;
+  }
+  if (
+    !options.skipDedup &&
+    Array.from(stream.querySelectorAll(".coord-handoff-card")).some((el) => el.dataset.handoffKey === hKey)
+  ) {
+    return;
+  }
+
+  state.activeHandoff = handoff;
+  if (!options.skipDedup) {
+    state.lastHandoffCardKey = hKey;
+    state.lastHandoffCardAt = Date.now();
+  }
 
   const deliverablesHtml = deliverables.length
     ? deliverables
@@ -1080,10 +1305,12 @@ export function renderHandoffCard(handoff) {
 
   const card = document.createElement("div");
   card.className = "coord-handoff-card";
+  if (sid) card.dataset.sessionId = sid;
+  card.dataset.handoffKey = hKey;
   card.innerHTML = `
     <div class="launch-card-top">
       <span class="badge badge-amber">🏛 Executive Handoff</span>
-      <span class="badge badge-dim mono-num">${escapeHtml(sid)} · ${escapeHtml(status)}</span>
+      <span class="badge badge-dim mono-num handoff-status-badge">${escapeHtml(sid)} · ${escapeHtml(status)}</span>
     </div>
     ${handoff.objective ? `<div class="launch-card-objective">${escapeHtml(handoff.objective)}</div>` : ""}
     <div>
@@ -1116,6 +1343,8 @@ export function renderHandoffCard(handoff) {
     </div>
   `;
 
+  applyHandoffCardResolvedState(card, status);
+
   card.querySelectorAll(".handoff-file-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const path = btn.dataset.path;
@@ -1131,10 +1360,23 @@ export function renderHandoffCard(handoff) {
   });
 
   card.querySelector(".handoff-accept-btn")?.addEventListener("click", async () => {
-    if (sid && sid !== state.currentSessionId) {
-      await actions.selectSession?.(sid);
+    const acceptBtn = card.querySelector(".handoff-accept-btn");
+    const reopenBtn = card.querySelector(".handoff-reopen-btn");
+    if (acceptBtn) acceptBtn.disabled = true;
+    if (reopenBtn) reopenBtn.disabled = true;
+    try {
+      if (sid && sid !== state.currentSessionId) {
+        await actions.selectSession?.(sid);
+      }
+      const ok = await actions.resolveHandoff?.("accept", "");
+      if (ok !== false) {
+        applyHandoffCardResolvedState(card, "COMPLETED");
+      } else {
+        applyHandoffCardResolvedState(card, status);
+      }
+    } catch {
+      applyHandoffCardResolvedState(card, status);
     }
-    await actions.resolveHandoff?.("accept", "");
   });
 
   card.querySelector(".handoff-reopen-btn")?.addEventListener("click", async () => {
@@ -1152,8 +1394,12 @@ export function renderHandoffCard(handoff) {
   });
 
   stream.appendChild(card);
-  updateUnreadCoordBadge(true);
-  scrollCoordStreamToBottom();
+  if (!options.skipDedup) {
+    updateUnreadCoordBadge(true);
+  }
+  if (!options.skipScroll) {
+    scrollCoordStreamToBottom();
+  }
 }
 
 // ============================================================================
@@ -1219,6 +1465,7 @@ export async function refreshMindDrawerContent() {
       api.getSeatMind(sid, seatId),
       api.getSeatFiles(sid, seatId),
     ]);
+    if (state.currentSessionId !== sid || state.selectedSeatId !== seatId) return;
 
     // Update header metadata from live endpoint
     const nameEl = document.getElementById("drawer-seat-name");
@@ -1284,9 +1531,10 @@ export async function refreshMindDrawerContent() {
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = `private-file-item${selectedPrivateFilePath === f.path ? " active" : ""}`;
+          btn.title = f.path;
           btn.innerHTML = `
-            <span>${escapeHtml(f.path)}</span>
-            <span class="dim">${Number(f.size_bytes || 0).toLocaleString()} B</span>
+            <span class="private-file-name">${escapeHtml(f.path)}</span>
+            <span class="private-file-size dim">${Number(f.size_bytes || 0).toLocaleString()} B</span>
           `;
           btn.addEventListener("click", () => loadPrivateFilePreview(sid, seatId, f.path, btn));
           li.appendChild(btn);
@@ -1311,9 +1559,21 @@ async function loadPrivateFilePreview(sid, seatId, filePath, clickedBtn) {
   if (contentEl) contentEl.innerHTML = "<code>Loading…</code>";
 
   try {
-    const text = await api.getSeatFileContent(sid, seatId, filePath);
+    const preview = await api.getSeatFilePreview(sid, seatId, filePath);
+    if (selectedPrivateFilePath !== filePath || state.selectedSeatId !== seatId || state.currentSessionId !== sid) {
+      return;
+    }
     if (contentEl) {
-      contentEl.innerHTML = `<code>${escapeHtml(text)}</code>`;
+      const codeEl = document.createElement("code");
+      if (preview.isBinary) {
+        codeEl.textContent =
+          `[Binary file preview suppressed — ${preview.contentType}, ${Number(preview.sizeBytes || 0).toLocaleString()} bytes]\n\n` +
+          (preview.hexPreview || "");
+      } else {
+        codeEl.textContent = stripAnsi(preview.text);
+      }
+      contentEl.innerHTML = "";
+      contentEl.appendChild(codeEl);
     }
   } catch (err) {
     if (contentEl) {
@@ -1612,10 +1872,14 @@ async function handleHotAddSeat() {
     });
     closeAllModals();
     await actions.loadSeats?.();
-    renderMutationBadge({
-      type: "add",
-      text: `Hot-added seat '${display_name}' (${res?.seat?.seat_id || model_id})`,
-    });
+    if (!state.coordinatorWs || state.coordinatorWs.readyState !== WebSocket.OPEN) {
+      renderMutationBadge({
+        type: "add",
+        session_id: sid,
+        seat_id: res?.seat?.seat_id || "",
+        text: `Hot-added seat '${display_name}' (${res?.seat?.seat_id || model_id})`,
+      });
+    }
     showToast(`Added seat ${display_name}`, "success");
   } catch (err) {
     showToast(`Failed to add seat: ${err.message}`, "error");

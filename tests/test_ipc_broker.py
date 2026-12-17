@@ -140,28 +140,106 @@ async def test_ipc_audit_log_persisted_to_wal(temp_workspace):
 
 
 @pytest.mark.anyio
-async def test_preview_manager(temp_workspace):
-    broker = IPCBroker("sess_preview", temp_workspace)
-    sock_path = await broker.start_seat_socket("seat_1")
-    bridge = CouncilBridge(socket_path=sock_path, seat_id="seat_1", session_id="sess_preview")
+async def test_preview_manager(temp_workspace, monkeypatch):
+    import threading
+    import time as pytime
 
-    status = await bridge.preview.async_status()
-    assert status["running"] is False
+    # (a) Default policy: preview start is gated behind PENDING_OBSERVER and requires Observer approval
+    broker_gated = IPCBroker("sess_preview_gated", temp_workspace)
+    sock_gated = await broker_gated.start_seat_socket("seat_1")
+    bridge_gated = CouncilBridge(socket_path=sock_gated, seat_id="seat_1", session_id="sess_preview_gated")
 
-    start_res = await bridge.preview.async_start("python3 -m http.server 8991", port=8991)
-    assert start_res["status"] == "RUNNING"
-    assert start_res["port"] == 8991
+    try:
+        status = await bridge_gated.preview.async_status()
+        assert status["running"] is False
 
-    status_running = await bridge.preview.async_status()
-    assert status_running["running"] is True
+        observed_pending = []
 
-    stop_res = await bridge.preview.async_stop()
-    assert stop_res["status"] == "STOPPED"
+        def background_observer_approver():
+            for _ in range(150):
+                pending = broker_gated.firewall.list_pending_actions()
+                if pending:
+                    observed_pending.extend(pending)
+                    broker_gated.firewall.approve_action(
+                        pending[0]["request_id"],
+                        note="Approved preview by Observer thread",
+                    )
+                    return
+                pytime.sleep(0.01)
 
-    status_stopped = await bridge.preview.async_status()
-    assert status_stopped["running"] is False
+        th = threading.Thread(target=background_observer_approver, daemon=True)
+        th.start()
 
-    await broker.close()
+        start_res = await bridge_gated.preview.async_start(
+            "python3 -m http.server 8991", port=8991
+        )
+        th.join(timeout=3.0)
+
+        assert len(observed_pending) == 1
+        assert observed_pending[0]["data"]["module"] == "preview"
+        assert observed_pending[0]["data"]["action"] == "start"
+        assert observed_pending[0]["seat_id"] == "seat_1"
+        assert start_res["status"] == "RUNNING"
+        assert start_res["port"] == 8991
+
+        status_running = await bridge_gated.preview.async_status()
+        assert status_running["running"] is True
+
+        stop_res = await bridge_gated.preview.async_stop()
+        assert stop_res["status"] == "STOPPED"
+
+        status_stopped = await bridge_gated.preview.async_status()
+        assert status_stopped["running"] is False
+    finally:
+        await broker_gated.close()
+
+    # (b) Explicit policy override: direct start in sterile env with per-seat tracking
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-host-secret-must-not-leak")
+    broker_direct = IPCBroker(
+        "sess_preview_direct",
+        temp_workspace,
+        firewall_policy={"require_observer_approval_preview": False},
+    )
+    sock_s1 = await broker_direct.start_seat_socket("seat_1")
+    sock_s2 = await broker_direct.start_seat_socket("seat_2")
+    bridge_s1 = CouncilBridge(socket_path=sock_s1, seat_id="seat_1", session_id="sess_preview_direct")
+    bridge_s2 = CouncilBridge(socket_path=sock_s2, seat_id="seat_2", session_id="sess_preview_direct")
+
+    try:
+        sterile_env = broker_direct.preview_handler._build_sterile_env("seat_1", 8992)
+        assert "OPENAI_API_KEY" not in sterile_env
+        assert sterile_env["PORT"] == "8992"
+        assert sterile_env["HOME"] == str((temp_workspace / "private" / "seat_1").resolve())
+
+        s1_start = await bridge_s1.preview.async_start(
+            "python3 -m http.server 8992", port=8992
+        )
+        assert s1_start["status"] == "RUNNING"
+        assert s1_start["seat_id"] == "seat_1"
+        assert s1_start["port"] == 8992
+
+        # Different seat can run its own preview on a distinct port concurrently
+        s2_start = await bridge_s2.preview.async_start(
+            "python3 -m http.server 8993", port=8993
+        )
+        assert s2_start["status"] == "RUNNING"
+        assert s2_start["seat_id"] == "seat_2"
+        assert s2_start["port"] == 8993
+
+        # Port collision with another active seat is rejected
+        s2_collide = await bridge_s2.preview.async_start(
+            "python3 -m http.server 8992", port=8992
+        )
+        assert s2_collide["status"] == "ERROR"
+        assert "already in use by seat 'seat_1'" in s2_collide["error"]
+
+        # Stopping seat_1 leaves seat_2 running independently
+        s1_stop = await bridge_s1.preview.async_stop()
+        assert s1_stop["status"] == "STOPPED"
+        assert (await bridge_s1.preview.async_status())["running"] is False
+        assert (await bridge_s2.preview.async_status())["running"] is True
+    finally:
+        await broker_direct.close()
 
 
 @pytest.mark.anyio

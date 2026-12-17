@@ -22,12 +22,14 @@ import base64
 import inspect
 import json
 import logging
+import math
 import mimetypes
 import os
 import random
 import re
 import threading
 import time
+import urllib.parse
 import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +44,7 @@ _ENV_LOADED = False
 _OLLAMA_KEY_COUNTER = 0
 _OLLAMA_KEY_LOCK = threading.Lock()
 _OLLAMA_MODELS_CACHE: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
+_OLLAMA_MODELS_CACHE_LOCK = threading.Lock()
 _SHARED_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
 _CLIENT_POOL_LOCK = threading.Lock()
 
@@ -258,17 +261,49 @@ OLLAMA_CLOUD_MODELS_FALLBACK: List[Dict[str, Any]] = [
 ]
 
 
-def fetch_ollama_models(force_refresh: bool = False) -> List[Dict[str, Any]]:
-    """Discover available Ollama Cloud/local models via /api/tags with a 60s cache."""
+def _parse_ollama_tags_payload(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Parse /api/tags JSON payload into normalized model descriptor dicts."""
+    models: List[Dict[str, Any]] = []
+    for entry in payload.get("models", []):
+        name = entry.get("name") or entry.get("model")
+        if not name:
+            continue
+        caps = entry.get("capabilities") or []
+        # Keep tool-capable completion models prioritized, still expose all valid ones
+        if caps and "completion" not in caps and "tools" not in caps:
+            continue
+        models.append({"model_id": name, "capabilities": caps})
+    return models
+
+
+def _rotated_ollama_keys(keys: List[str]) -> List[str]:
+    """Return Ollama API keys in rotated round-robin order for failover."""
+    global _OLLAMA_KEY_COUNTER
+    if not keys:
+        return [""]
+    if len(keys) == 1:
+        return list(keys)
+    with _OLLAMA_KEY_LOCK:
+        start = _OLLAMA_KEY_COUNTER % len(keys)
+        _OLLAMA_KEY_COUNTER += 1
+    return keys[start:] + keys[:start]
+
+
+async def fetch_ollama_models_async(
+    force_refresh: bool = False,
+    client: Optional[httpx.AsyncClient] = None,
+) -> List[Dict[str, Any]]:
+    """Non-blocking async discovery of Ollama Cloud/local models via /api/tags with 60s cache and key failover."""
     global _OLLAMA_MODELS_CACHE
     keys = get_ollama_api_keys()
     if not keys and not os.environ.get("OLLAMA_BASE_URL"):
         return []
 
     now = time.monotonic()
-    cached_at, cached_models = _OLLAMA_MODELS_CACHE
-    if not force_refresh and cached_models and (now - cached_at) < 60.0:
-        return cached_models
+    with _OLLAMA_MODELS_CACHE_LOCK:
+        cached_at, cached_models = _OLLAMA_MODELS_CACHE
+        if not force_refresh and cached_models and (now - cached_at) < 60.0:
+            return [dict(m) for m in cached_models]
 
     # Never hit external network during pytest unless forced
     if os.environ.get("PYTEST_CURRENT_TEST") and not force_refresh:
@@ -277,27 +312,91 @@ def fetch_ollama_models(force_refresh: bool = False) -> List[Dict[str, Any]]:
     base_v1 = get_ollama_base_url("ollama", has_keys=bool(keys))
     host_root = base_v1[:-3] if base_v1.endswith("/v1") else base_v1
     tags_url = f"{host_root}/api/tags"
-    headers = {"Authorization": f"Bearer {keys[0]}"} if keys else {}
+    key_seq = _rotated_ollama_keys(keys)
 
+    owns_client = client is None
+    active_client = client or httpx.AsyncClient(timeout=5.0)
     try:
-        resp = httpx.get(tags_url, headers=headers, timeout=5.0)
-        resp.raise_for_status()
-        payload = resp.json()
-        models: List[Dict[str, Any]] = []
-        for entry in payload.get("models", []):
-            name = entry.get("name") or entry.get("model")
-            if not name:
+        for idx, candidate_key in enumerate(key_seq):
+            headers = {"Authorization": f"Bearer {candidate_key}"} if candidate_key else {}
+            try:
+                resp = await active_client.get(tags_url, headers=headers, timeout=5.0)
+                resp.raise_for_status()
+                models = _parse_ollama_tags_payload(resp.json())
+                if models:
+                    with _OLLAMA_MODELS_CACHE_LOCK:
+                        _OLLAMA_MODELS_CACHE = (time.monotonic(), models)
+                    return [dict(m) for m in models]
+            except Exception as e:
+                logger.debug(f"Ollama /api/tags lookup attempt #{idx + 1} failed: {e}")
                 continue
-            caps = entry.get("capabilities") or []
-            # Keep tool-capable completion models prioritized, still expose all valid ones
-            if caps and "completion" not in caps and "tools" not in caps:
-                continue
-            models.append({"model_id": name, "capabilities": caps})
-        if models:
-            _OLLAMA_MODELS_CACHE = (now, models)
-            return models
-    except Exception as e:
-        logger.debug(f"Ollama /api/tags lookup fallback used: {e}")
+    finally:
+        if owns_client:
+            try:
+                await active_client.aclose()
+            except Exception:
+                pass
+
+    return [dict(m) for m in OLLAMA_CLOUD_MODELS_FALLBACK]
+
+
+def fetch_ollama_models(force_refresh: bool = False) -> List[Dict[str, Any]]:
+    """Discover available Ollama Cloud/local models via /api/tags with a 60s cache.
+
+    Non-blocking when called from a running asyncio event loop (schedules async refresh
+    and returns cached/fallback catalog immediately); performs sync key-failover fetch
+    only when invoked outside a running event loop.
+    """
+    global _OLLAMA_MODELS_CACHE
+    keys = get_ollama_api_keys()
+    if not keys and not os.environ.get("OLLAMA_BASE_URL"):
+        return []
+
+    now = time.monotonic()
+    with _OLLAMA_MODELS_CACHE_LOCK:
+        cached_at, cached_models = _OLLAMA_MODELS_CACHE
+        if not force_refresh and cached_models and (now - cached_at) < 60.0:
+            return [dict(m) for m in cached_models]
+
+    # Never hit external network during pytest unless forced
+    if os.environ.get("PYTEST_CURRENT_TEST") and not force_refresh:
+        return [dict(m) for m in OLLAMA_CLOUD_MODELS_FALLBACK]
+
+    # If called from an active event loop, avoid blocking the loop!
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    if running_loop is not None and running_loop.is_running():
+        try:
+            running_loop.create_task(fetch_ollama_models_async(force_refresh=force_refresh))
+        except Exception:
+            pass
+        with _OLLAMA_MODELS_CACHE_LOCK:
+            _, cached_models = _OLLAMA_MODELS_CACHE
+            if cached_models:
+                return [dict(m) for m in cached_models]
+        return [dict(m) for m in OLLAMA_CLOUD_MODELS_FALLBACK]
+
+    base_v1 = get_ollama_base_url("ollama", has_keys=bool(keys))
+    host_root = base_v1[:-3] if base_v1.endswith("/v1") else base_v1
+    tags_url = f"{host_root}/api/tags"
+    key_seq = _rotated_ollama_keys(keys)
+
+    for idx, candidate_key in enumerate(key_seq):
+        headers = {"Authorization": f"Bearer {candidate_key}"} if candidate_key else {}
+        try:
+            resp = httpx.get(tags_url, headers=headers, timeout=5.0)
+            resp.raise_for_status()
+            models = _parse_ollama_tags_payload(resp.json())
+            if models:
+                with _OLLAMA_MODELS_CACHE_LOCK:
+                    _OLLAMA_MODELS_CACHE = (time.monotonic(), models)
+                return [dict(m) for m in models]
+        except Exception as e:
+            logger.debug(f"Ollama /api/tags sync lookup attempt #{idx + 1} failed: {e}")
+            continue
 
     return [dict(m) for m in OLLAMA_CLOUD_MODELS_FALLBACK]
 
@@ -340,7 +439,10 @@ PRICING_TABLE_PER_MILLION: Dict[str, Tuple[float, float, float]] = {
     "gpt-4o": (2.50, 1.25, 10.00),
     "gpt-4o-mini": (0.15, 0.075, 0.60),
     "o1": (15.00, 7.50, 60.00),
+    "o1-mini": (1.10, 0.55, 4.40),
+    "o3": (2.00, 0.50, 8.00),
     "o3-mini": (1.10, 0.55, 4.40),
+    "o4-mini": (1.10, 0.275, 4.40),
     "deepseek-chat": (0.14, 0.014, 0.28),
     "deepseek-reasoner": (0.55, 0.14, 2.19),
     "deepseek-r1": (0.55, 0.14, 2.19),
@@ -350,28 +452,54 @@ PRICING_TABLE_PER_MILLION: Dict[str, Tuple[float, float, float]] = {
 }
 
 
+def _match_pricing_rates(model_id: str) -> Tuple[float, float, float]:
+    """Match model_id against PRICING_TABLE_PER_MILLION using token boundaries (no substring collisions)."""
+    model_lower = (model_id or "").strip().lower()
+    if model_lower.endswith(":free"):
+        return (0.0, 0.0, 0.0)
+
+    bare_model = model_lower.split("/")[-1].split(":")[0]
+    for pattern, rates in sorted(PRICING_TABLE_PER_MILLION.items(), key=lambda x: len(x[0]), reverse=True):
+        pat_re = re.compile(rf"(?<![a-z0-9]){re.escape(pattern)}(?![a-z0-9])")
+        if pat_re.search(bare_model) or pat_re.search(model_lower):
+            return rates
+    return (2.00, 0.50, 10.00)  # Default fallback rate
+
+
 def calculate_cost_usd(
     model_id: str,
     input_tokens: int,
     cached_tokens: int,
     output_tokens: int,
+    *,
+    cache_creation_tokens: int = 0,
+    input_tokens_includes_cache: bool = True,
 ) -> float:
-    """Calculate exact USD cost based on token counts and model pricing."""
-    model_lower = model_id.lower()
-    pricing = (2.00, 0.50, 10.00)  # Default fallback rate
+    """Calculate exact USD cost based on token counts and model pricing.
 
-    for pattern, rates in sorted(PRICING_TABLE_PER_MILLION.items(), key=lambda x: len(x[0]), reverse=True):
-        if pattern in model_lower:
-            pricing = rates
-            break
+    - OpenAI/DeepSeek/Gemini (`input_tokens_includes_cache=True`): `input_tokens` already
+      includes `cached_tokens`, so uncached input = `max(0, input_tokens - cached_tokens - cache_creation_tokens)`.
+    - Anthropic (`input_tokens_includes_cache=False`): `usage.input_tokens` is strictly
+      uncached input tokens; `cache_read_input_tokens` (`cached_tokens`) are billed at cache_price
+      and `cache_creation_input_tokens` (`cache_creation_tokens`) at 1.25x base input price.
+    """
+    in_price, cache_price, out_price = _match_pricing_rates(model_id)
+    in_tok = max(0, int(input_tokens or 0))
+    cache_read = max(0, int(cached_tokens or 0))
+    cache_create = max(0, int(cache_creation_tokens or 0))
+    out_tok = max(0, int(output_tokens or 0))
 
-    in_price, cache_price, out_price = pricing
-    # Input tokens minus cached tokens are charged at standard input rate
-    uncached_input = max(0, input_tokens - cached_tokens)
+    if input_tokens_includes_cache:
+        uncached_input = max(0, in_tok - cache_read - cache_create)
+    else:
+        uncached_input = in_tok
+
+    cache_create_price = in_price * 1.25
     cost = (
         (uncached_input * in_price)
-        + (cached_tokens * cache_price)
-        + (output_tokens * out_price)
+        + (cache_read * cache_price)
+        + (cache_create * cache_create_price)
+        + (out_tok * out_price)
     ) / 1_000_000.0
 
     return round(cost, 6)
@@ -446,16 +574,16 @@ class AnthropicAdapter(ProviderAdapter):
         for t in tools:
             fn = t.get("function", t)
             anthropic_tools.append({
-                "name": fn["name"],
-                "description": fn["description"],
+                "name": fn.get("name", ""),
+                "description": fn.get("description") or "",
                 "input_schema": fn.get("parameters", {"type": "object"}),
             })
 
-        # Add prompt cache breakpoint to system prompt
+        # Add prompt cache breakpoint to system prompt (Anthropic requires non-empty text)
         system_payload = [
             {
                 "type": "text",
-                "text": system_prompt,
+                "text": system_prompt if system_prompt else "You are a helpful AI assistant.",
                 "cache_control": {"type": "ephemeral"},
             }
         ]
@@ -463,19 +591,34 @@ class AnthropicAdapter(ProviderAdapter):
         # Convert standard messages to Anthropic format
         anthropic_messages = []
         for m in messages:
-            role = m["role"]
-            content = m["content"]
-            if role == "system":
+            raw_role = str(m.get("role") or "user")
+            content = m.get("content")
+            if raw_role == "system":
                 continue
+            if raw_role == "tool":
+                role = "user"
+                if isinstance(content, str):
+                    content = f"[TOOL_RESULT]\n{content}" if content else "[TOOL_RESULT] (empty)"
+            elif raw_role in ("user", "assistant"):
+                role = raw_role
+            else:
+                role = "user"
+
+            if content is None:
+                content = "[Called tool(s)]" if m.get("tool_calls") else "(empty)"
+
             if isinstance(content, str):
-                anthropic_messages.append({"role": role, "content": content})
+                safe_text = content if content.strip() else "(empty)"
+                anthropic_messages.append({"role": role, "content": safe_text})
             elif isinstance(content, list):
                 anth_blocks = []
                 for b in content:
                     if isinstance(b, dict):
                         btype = b.get("type")
                         if btype == "text":
-                            anth_blocks.append(b)
+                            txt = b.get("text", "")
+                            if txt:
+                                anth_blocks.append(b)
                         elif btype == "image":
                             if "source" in b:
                                 anth_blocks.append(b)
@@ -495,33 +638,66 @@ class AnthropicAdapter(ProviderAdapter):
                             url_val = b.get("image_url", {})
                             url_str = url_val.get("url", "") if isinstance(url_val, dict) else str(url_val)
                             if url_str.startswith("data:"):
-                                header, b64_data = url_str.split(";base64,", 1)
-                                media_type = header.replace("data:", "")
-                                anth_blocks.append({
-                                    "type": "image",
-                                    "source": {
-                                        "type": "base64",
-                                        "media_type": media_type,
-                                        "data": b64_data,
-                                    },
-                                })
-                            elif Path(url_str).is_file():
-                                mime, b64 = encode_image_file_to_base64(url_str)
-                                anth_blocks.append({
-                                    "type": "image",
-                                    "source": {
-                                        "type": "base64",
-                                        "media_type": mime,
-                                        "data": b64,
-                                    },
-                                })
+                                if ";base64," in url_str:
+                                    header, b64_data = url_str.split(";base64,", 1)
+                                    media_type = header[5:].split(";")[0] or "image/png"
+                                    anth_blocks.append({
+                                        "type": "image",
+                                        "source": {
+                                            "type": "base64",
+                                            "media_type": media_type,
+                                            "data": b64_data,
+                                        },
+                                    })
+                                else:
+                                    header, _, payload_data = url_str[5:].partition(",")
+                                    media_type = (header.split(";")[0] or "").strip().lower()
+                                    if media_type.startswith("image/") and payload_data:
+                                        raw_bytes = urllib.parse.unquote_to_bytes(payload_data)
+                                        anth_blocks.append({
+                                            "type": "image",
+                                            "source": {
+                                                "type": "base64",
+                                                "media_type": media_type,
+                                                "data": base64.b64encode(raw_bytes).decode("ascii"),
+                                            },
+                                        })
+                                    else:
+                                        anth_blocks.append({
+                                            "type": "text",
+                                            "text": f"[Omitted non-base64 data URI ({media_type or 'unknown'})]",
+                                        })
                             else:
-                                anth_blocks.append(b)
+                                is_local_file = False
+                                if url_str and len(url_str) < 4096 and not url_str.startswith(("http://", "https://")):
+                                    try:
+                                        is_local_file = Path(url_str).is_file()
+                                    except OSError:
+                                        is_local_file = False
+                                if is_local_file:
+                                    mime, b64 = encode_image_file_to_base64(url_str)
+                                    anth_blocks.append({
+                                        "type": "image",
+                                        "source": {
+                                            "type": "base64",
+                                            "media_type": mime,
+                                            "data": b64,
+                                        },
+                                    })
+                                else:
+                                    anth_blocks.append({
+                                        "type": "text",
+                                        "text": f"[Image URL: {url_str}]" if url_str else "[Image]",
+                                    })
                         else:
                             anth_blocks.append(b)
                     else:
-                        anth_blocks.append(b)
+                        anth_blocks.append({"type": "text", "text": str(b)})
+                if not anth_blocks:
+                    anth_blocks.append({"type": "text", "text": "(empty)"})
                 anthropic_messages.append({"role": role, "content": anth_blocks})
+            else:
+                anthropic_messages.append({"role": role, "content": str(content) or "(empty)"})
 
         # Format request payload
         temperature = config.get("temperature", 0.7)
@@ -572,17 +748,26 @@ class AnthropicAdapter(ProviderAdapter):
 
         thought_text = "\n".join(thought_parts) if thought_parts else None
         usage = data.get("usage") or {}
-        in_tok = usage.get("input_tokens", 0)
-        cache_tok = usage.get("cache_read_input_tokens", 0)
-        out_tok = usage.get("output_tokens", 0)
-        cost = calculate_cost_usd(model_id, in_tok, cache_tok, out_tok)
+        uncached_in_tok = int(usage.get("input_tokens") or 0)
+        cache_read_tok = int(usage.get("cache_read_input_tokens") or 0)
+        cache_create_tok = int(usage.get("cache_creation_input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        total_in_tok = uncached_in_tok + cache_read_tok + cache_create_tok
+        cost = calculate_cost_usd(
+            model_id,
+            uncached_in_tok,
+            cache_read_tok,
+            out_tok,
+            cache_creation_tokens=cache_create_tok,
+            input_tokens_includes_cache=False,
+        )
 
         return LLMResponse(
             content=content_text,
             thought=thought_text,
             tool_calls=tool_calls,
-            input_tokens=in_tok,
-            cached_tokens=cache_tok,
+            input_tokens=total_in_tok,
+            cached_tokens=cache_read_tok,
             output_tokens=out_tok,
             cost_usd=cost,
             raw_response=data,
@@ -613,6 +798,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         self.default_headers = default_headers or {}
         self._client = client
         self.provider_name = provider_name
+        self._revoked_keys: set[str] = set()
 
     def _next_api_key_sequence(self) -> List[str]:
         """Return ordered API keys for round-robin load sharing and failover."""
@@ -622,7 +808,18 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         with _OLLAMA_KEY_LOCK:
             start = _OLLAMA_KEY_COUNTER % len(self.api_keys)
             _OLLAMA_KEY_COUNTER += 1
-        return self.api_keys[start:] + self.api_keys[:start]
+        rotated = self.api_keys[start:] + self.api_keys[:start]
+        if not self._revoked_keys:
+            return rotated
+        valid_keys = [k for k in rotated if k not in self._revoked_keys]
+        revoked_keys = [k for k in rotated if k in self._revoked_keys]
+        return valid_keys + revoked_keys if valid_keys else rotated
+
+    @staticmethod
+    def _is_reasoning_model_without_temp_max_tokens(model_id: str) -> bool:
+        """Return True for OpenAI o1/o3/o4-series models that reject temperature/max_tokens."""
+        bare_model = (model_id or "").strip().lower().split("/")[-1].split(":")[0]
+        return bool(re.match(r"^o[134](?:$|[-.])", bare_model))
 
     async def generate(
         self,
@@ -635,7 +832,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         # Prepare message stream
         formatted_messages = [{"role": "system", "content": system_prompt}]
         for m in messages:
-            content = m["content"]
+            content = m.get("content")
             if isinstance(content, list):
                 openai_blocks = []
                 for b in content:
@@ -661,7 +858,13 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                         elif btype == "image_url":
                             url_val = b.get("image_url", {})
                             url_str = url_val.get("url", "") if isinstance(url_val, dict) else str(url_val)
-                            if not url_str.startswith("http") and not url_str.startswith("data:") and Path(url_str).is_file():
+                            is_local_file = False
+                            if url_str and len(url_str) < 4096 and not url_str.startswith(("http://", "https://", "data:")):
+                                try:
+                                    is_local_file = Path(url_str).is_file()
+                                except OSError:
+                                    is_local_file = False
+                            if is_local_file:
                                 mime, b64 = encode_image_file_to_base64(url_str)
                                 detail = url_val.get("detail", "auto") if isinstance(url_val, dict) else "auto"
                                 openai_blocks.append({
@@ -681,19 +884,23 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         payload: Dict[str, Any] = {
             "model": model_id,
             "messages": formatted_messages,
-            "temperature": config.get("temperature", 0.7),
-            "max_tokens": config.get("max_tokens", 4096),
         }
+        if not self._is_reasoning_model_without_temp_max_tokens(model_id):
+            payload["temperature"] = config.get("temperature", 0.7)
+            payload["max_tokens"] = config.get("max_tokens", 4096)
+        elif "max_completion_tokens" in config:
+            payload["max_completion_tokens"] = config["max_completion_tokens"]
+
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
 
         endpoint = f"{self.base_url}/chat/completions"
-        key_sequence = self._next_api_key_sequence()
 
         async def _do_post():
             last_err: Optional[Exception] = None
             client = self._client if self._client is not None else get_shared_async_client()
+            key_sequence = self._next_api_key_sequence()
             for idx, candidate_key in enumerate(key_sequence):
                 headers = {"Content-Type": "application/json"}
                 if candidate_key:
@@ -705,6 +912,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     return resp.json()
                 except httpx.HTTPStatusError as exc:
                     last_err = exc
+                    if exc.response.status_code == 401 and candidate_key:
+                        self._revoked_keys.add(candidate_key)
                     # Fail over immediately to next rotated key on quota/auth errors before outer backoff
                     if exc.response.status_code in (401, 403, 429) and idx + 1 < len(key_sequence):
                         logger.warning(
@@ -724,12 +933,23 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         content = message.get("content") or ""
 
         # Extract reasoning content (DeepSeek R1 / o-series / Ollama Cloud thinking models)
-        thought = message.get("reasoning_content") or message.get("reasoning") or None
-        if not thought and isinstance(content, str) and "<think>" in content and "</think>" in content:
-            think_matches = re.findall(r"<think>(.*?)</think>", content, flags=re.DOTALL)
-            if think_matches:
-                thought = "\n".join(m.strip() for m in think_matches if m.strip()) or None
-                content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+        thought_parts: List[str] = []
+        existing_thought = message.get("reasoning_content") or message.get("reasoning") or None
+        if existing_thought:
+            thought_parts.append(str(existing_thought).strip())
+        if isinstance(content, str) and "<think>" in content:
+            closed_matches = re.findall(r"<think>(.*?)</think>", content, flags=re.DOTALL)
+            for match_text in closed_matches:
+                if match_text.strip():
+                    thought_parts.append(match_text.strip())
+            content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
+            if "<think>" in content:
+                before, _, unclosed = content.partition("<think>")
+                if unclosed.strip():
+                    thought_parts.append(unclosed.strip())
+                content = before
+            content = content.strip()
+        thought = "\n".join(p for p in thought_parts if p) or None
 
         tool_calls: List[ToolCall] = []
         raw_tool_calls = message.get("tool_calls") or []
@@ -834,11 +1054,16 @@ async def call_with_retry(
             last_exception = e
             status = e.response.status_code
             if status in (429, 500, 502, 503, 504) and attempt < max_retries:
-                # Check Retry-After header
+                # Check Retry-After header (clamped to [0.0, 60.0]s)
                 retry_after_hdr = e.response.headers.get("retry-after")
                 if retry_after_hdr:
                     try:
-                        sleep_time = float(retry_after_hdr) + random.uniform(0.1, jitter)
+                        raw_ra = float(retry_after_hdr)
+                        if math.isfinite(raw_ra):
+                            clamped_ra = max(0.0, min(60.0, raw_ra))
+                            sleep_time = min(60.0, clamped_ra + random.uniform(0.1, jitter))
+                        else:
+                            sleep_time = min(max_delay, base_delay * (2 ** attempt)) + random.uniform(0, jitter)
                     except ValueError:
                         sleep_time = min(max_delay, base_delay * (2 ** attempt)) + random.uniform(0, jitter)
                 else:

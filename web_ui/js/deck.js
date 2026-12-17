@@ -11,6 +11,7 @@ import {
   formatCurrency,
   getSeatColor,
   renderMarkdown,
+  stripAnsi,
   showToast,
 } from "./utils.js";
 
@@ -130,6 +131,11 @@ function switchStageTab(tabName) {
   const filesView = document.getElementById("tab-files-view");
   stageView?.classList.toggle("active", target === "stage");
   filesView?.classList.toggle("active", target === "files");
+
+  const reloadBtn = document.getElementById("btn-stage-reload");
+  if (reloadBtn) {
+    reloadBtn.title = target === "files" ? "Refresh Shared Files" : "Reload Live Stage";
+  }
 }
 
 // ============================================================================
@@ -303,7 +309,7 @@ function matchesBoardFilter(ev) {
   if (!ev) return false;
   const type = String(ev.event_type || ev.type || "").toUpperCase();
   if (type === "THOUGHT") return false;
-  if (type === "WHISPER" && !state.whisperRadar) return false;
+  if ((type === "WHISPER" || type === "USER_DM") && !state.whisperRadar) return false;
 
   const filter = state.filter || "all";
   if (filter === "all") return true;
@@ -414,7 +420,7 @@ function buildToolDisclosureNode(ev) {
       <span class="event-meta-right mono-num">${escapeHtml(timeLabel)}${seqLabel ? ` · ${seqLabel}` : ""}</span>
     </summary>
     <div class="tool-disclosure-body">
-      <pre><code>${escapeHtml(formattedBody || "{}")}</code></pre>
+      <pre><code>${escapeHtml(stripAnsi(formattedBody || "{}"))}</code></pre>
     </div>
   `;
 
@@ -794,21 +800,9 @@ export function reloadStageIframe() {
   }
 
   const targetUrl = `/stage/${encodeURIComponent(sid)}/`;
-  if (currentStageSessionId === sid && iframe.getAttribute("src") !== "about:blank") {
-    try {
-      if (iframe.contentWindow) {
-        iframe.contentWindow.location.reload();
-        return;
-      }
-    } catch {
-      /* Fallback below if reload unavailable */
-    }
-    iframe.src = `${targetUrl}?_r=${Date.now()}`;
-    return;
-  }
-
   currentStageSessionId = sid;
-  iframe.src = targetUrl;
+  // Sandboxed iframe omits allow-same-origin, so reload via cache-busted src
+  iframe.src = `${targetUrl}?_r=${Date.now()}`;
 }
 
 export function renderSharedTree(tree) {
@@ -899,16 +893,34 @@ export async function openSharedFileInDeck(filePath) {
     previewEl.innerHTML = `<code>Loading ${escapeHtml(cleanPath)}…</code>`;
   }
 
+  const sid = state.currentSessionId;
   try {
-    const content = await api.getSharedFile(state.currentSessionId, cleanPath);
-    currentPreviewContent = content;
-    if (previewEl) {
-      const codeEl = document.createElement("code");
-      codeEl.textContent = content;
-      previewEl.innerHTML = "";
-      previewEl.appendChild(codeEl);
+    const preview = await api.getSharedFilePreview(sid, cleanPath);
+    if (selectedSharedFilePath !== cleanPath || state.currentSessionId !== sid) return;
+
+    if (preview.isBinary) {
+      const notice =
+        `[Binary file preview suppressed — ${preview.contentType}, ${Number(preview.sizeBytes || 0).toLocaleString()} bytes]\n\n` +
+        (preview.hexPreview || "");
+      currentPreviewContent = notice;
+      if (previewEl) {
+        const codeEl = document.createElement("code");
+        codeEl.textContent = notice;
+        previewEl.innerHTML = "";
+        previewEl.appendChild(codeEl);
+      }
+    } else {
+      const cleanText = stripAnsi(preview.text);
+      currentPreviewContent = cleanText;
+      if (previewEl) {
+        const codeEl = document.createElement("code");
+        codeEl.textContent = cleanText;
+        previewEl.innerHTML = "";
+        previewEl.appendChild(codeEl);
+      }
     }
   } catch (err) {
+    if (selectedSharedFilePath !== cleanPath || state.currentSessionId !== sid) return;
     currentPreviewContent = "";
     if (previewEl) {
       const codeEl = document.createElement("code");
@@ -1119,7 +1131,14 @@ export function initDeck() {
   });
 
   document.getElementById("btn-stage-reload")?.addEventListener("click", () => {
-    reloadStageIframe();
+    if (state.activeStageTab === "files") {
+      actions.loadSharedTree?.();
+      if (selectedSharedFilePath) {
+        openSharedFileInDeck(selectedSharedFilePath);
+      }
+    } else {
+      reloadStageIframe();
+    }
   });
 
   document.getElementById("btn-stage-popout")?.addEventListener("click", () => {

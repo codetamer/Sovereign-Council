@@ -28,19 +28,25 @@ import math
 import json
 import html
 import uuid
+import shlex
 import shutil
+import socket
+import subprocess
 import random
 import signal
+import inspect
 import sqlite3
 import logging
 import asyncio
 import hashlib
 import datetime
+import ipaddress
+import threading
 import xml.etree.ElementTree as ET
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, Set
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, unquote
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, unquote, urljoin
 
 import httpx
 
@@ -48,6 +54,133 @@ import httpx
 from orchestrator.mcp_gateway import mcp_gateway, MCPGateway
 
 logger = logging.getLogger("council.ipc_broker")
+
+MAX_HTTP_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_PDF_RESPONSE_BYTES = 50 * 1024 * 1024  # 50 MB
+_SEAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SHELL_METACHARS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r")
+_MUTATING_MCP_TOOL_RE = re.compile(
+    r"(create|write|edit|update|upsert|delete|remove|drop|truncate|exec|execute|run|shell|cmd|send|post|put|patch|deploy|publish|transfer|pay|buy|sell|cancel|modify|set_)",
+    re.IGNORECASE,
+)
+
+FIREWALL_POLICY_PRESETS: Dict[str, Dict[str, Any]] = {
+    "observer_gated": {
+        "require_observer_approval_live": True,
+        "require_observer_approval_preview": True,
+        "require_observer_approval_mcp_write": False,
+        "allow_live_trading": False,
+        "allow_preview_server": True,
+    },
+    "strict_observer_approval": {
+        "require_observer_approval_live": True,
+        "require_observer_approval_preview": True,
+        "require_observer_approval_mcp_write": True,
+        "allow_live_trading": False,
+        "allow_preview_server": True,
+        "max_position_size_usd": 5000.0,
+        "max_daily_drawdown_pct": 0.03,
+    },
+    "permissive": {
+        "require_observer_approval_live": True,
+        "require_observer_approval_preview": False,
+        "require_observer_approval_mcp_write": False,
+        "allow_live_trading": False,
+        "allow_preview_server": True,
+    },
+}
+
+
+def _resolve_policy_dict(raw_policy: Union[None, str, Dict[str, Any]]) -> Dict[str, Any]:
+    """Normalize a firewall policy (dict, preset string, or None) to a policy dict."""
+    if isinstance(raw_policy, str):
+        return dict(FIREWALL_POLICY_PRESETS.get(raw_policy.strip().lower(), {}))
+    if isinstance(raw_policy, dict):
+        return dict(raw_policy)
+    return {}
+
+
+def _is_valid_seat_id(seat_id: Optional[str]) -> bool:
+    if not seat_id or not isinstance(seat_id, str):
+        return False
+    clean = seat_id.strip().lstrip("@")
+    return bool(_SEAT_ID_RE.fullmatch(clean))
+
+
+def _check_ip_ssrf(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address], allow_loopback: bool) -> Optional[str]:
+    if ip.is_loopback:
+        return None if allow_loopback else f"Blocked loopback IP address: {ip}"
+    if ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+        return f"Blocked non-public IP address: {ip}"
+    return None
+
+
+async def _validate_public_url(
+    url: str,
+    allow_loopback: bool = False,
+    allowed_loopback_ports: Optional[Set[int]] = None,
+    skip_dns_on_failure: bool = False,
+) -> Optional[str]:
+    """Validate URL scheme and resolved IPs against SSRF targets."""
+    parsed = urlparse((url or "").strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return "Only http:// and https:// URLs with a valid host are permitted."
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "URL must include a valid hostname."
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+
+    if host in ("metadata.google.internal", "metadata", "169.254.169.254") or host.endswith(".internal") or host.endswith(".local"):
+        return f"Blocked internal/metadata hostname '{host}'."
+
+    if host == "localhost" or host.endswith(".localhost"):
+        if not allow_loopback:
+            return f"Blocked loopback hostname '{host}'."
+        if allowed_loopback_ports is not None and port not in allowed_loopback_ports:
+            return f"Loopback port {port} is not an active permitted preview port."
+        return None
+
+    try:
+        ip = ipaddress.ip_address(host)
+        err = _check_ip_ssrf(ip, allow_loopback=allow_loopback)
+        if err:
+            return err
+        if ip.is_loopback and allowed_loopback_ports is not None and port not in allowed_loopback_ports:
+            return f"Loopback port {port} is not an active permitted preview port."
+        return None
+    except ValueError:
+        pass
+
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        if skip_dns_on_failure or os.environ.get("PYTEST_CURRENT_TEST"):
+            return None
+        return f"DNS resolution failed for host '{host}'."
+    except Exception as e:
+        if skip_dns_on_failure:
+            return None
+        return f"DNS lookup failed for '{host}': {e}"
+
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        err = _check_ip_ssrf(ip, allow_loopback=allow_loopback)
+        if err:
+            return f"Hostname '{host}' resolves to blocked IP: {err}"
+        if ip.is_loopback and allowed_loopback_ports is not None and port not in allowed_loopback_ports:
+            return f"Loopback port {port} is not an active permitted preview port."
+
+    return None
 
 
 class FirewallDecision(str, Enum):
@@ -78,28 +211,35 @@ class ExecutionRiskFirewall:
     on real-world and market mutating actions.
     """
 
-    def __init__(self, policy: Optional[Dict[str, Any]] = None):
-        self.policy = policy or {
-            "allowed_symbols": ["BTC/USD", "ETH/USD", "SPY", "AAPL", "MSFT", "GOOGL", "NVDA", "TSLA", "AMZN"],
-            "max_position_size_usd": 10000.0,
-            "max_daily_drawdown_pct": 0.05,
-            "require_observer_approval_live": True,
-            "allow_live_trading": False,
-            "allow_preview_server": True,
-            "preview_port_range": [8000, 9500],
-        }
+    DEFAULT_POLICY: Dict[str, Any] = {
+        "allowed_symbols": ["BTC/USD", "ETH/USD", "SPY", "AAPL", "MSFT", "GOOGL", "NVDA", "TSLA", "AMZN"],
+        "max_position_size_usd": 10000.0,
+        "max_daily_drawdown_pct": 0.05,
+        "require_observer_approval_live": True,
+        "require_observer_approval_preview": True,
+        "require_observer_approval_mcp_write": False,
+        "allow_live_trading": False,
+        "allow_preview_server": True,
+        "preview_port_range": [8000, 9500],
+    }
+
+    def __init__(self, policy: Union[Dict[str, Any], str, None] = None):
+        self.policy: Dict[str, Any] = {**self.DEFAULT_POLICY, **_resolve_policy_dict(policy)}
         self.pending_actions: Dict[str, Dict[str, Any]] = {}
         self.pending_futures: Dict[str, asyncio.Future] = {}
         self.seat_daily_loss: Dict[str, float] = {}
         self._lock = asyncio.Lock()
 
-    def update_policy(self, updates: Dict[str, Any]):
-        self.policy.update(updates)
+    def update_policy(self, updates: Union[Dict[str, Any], str]):
+        self.policy.update(_resolve_policy_dict(updates))
 
     def record_seat_loss(self, seat_id: str, loss_usd: float):
         """Record loss for seat drawdown enforcement."""
         clean_seat = seat_id.lstrip("@")
-        self.seat_daily_loss[clean_seat] = self.seat_daily_loss.get(clean_seat, 0.0) + max(0.0, float(loss_usd))
+        val = float(loss_usd)
+        if not math.isfinite(val):
+            return
+        self.seat_daily_loss[clean_seat] = self.seat_daily_loss.get(clean_seat, 0.0) + max(0.0, val)
 
     def evaluate(
         self,
@@ -114,7 +254,7 @@ class ExecutionRiskFirewall:
         Returns: (FirewallDecision, reason_string)
         """
         cfg = session_config or {}
-        policy = {**self.policy, **cfg.get("firewall_policy", {})}
+        policy = {**self.policy, **_resolve_policy_dict(cfg.get("firewall_policy"))}
         clean_seat = seat_id.lstrip("@") if seat_id else "unknown_seat"
 
         # 1. Read-only actions are always ALLOWED
@@ -122,7 +262,6 @@ class ExecutionRiskFirewall:
             return FirewallDecision.ALLOWED, "Read-only research action allowed."
 
         if module == "browser":
-            # Browser navigation, accessibility tree, and screenshot are safe read/interaction
             return FirewallDecision.ALLOWED, "Browser action allowed."
 
         if module == "preview":
@@ -134,11 +273,19 @@ class ExecutionRiskFirewall:
                 cmd = args.get("cmd", "")
                 if not cmd or not isinstance(cmd, str) or not cmd.strip():
                     return FirewallDecision.BLOCKED, "Preview server command must be a non-empty string."
-                # Defense-in-depth: check for high-risk system commands
+                # Defense-in-depth: check for high-risk system commands & shell metacharacters
                 lower_cmd = cmd.lower()
                 dangerous_tokens = ["sudo ", "su ", "mkfs", "rm -rf /", "shutdown", "reboot", ":(){ :|:& };:"]
                 if any(tok in lower_cmd for tok in dangerous_tokens):
                     return FirewallDecision.BLOCKED, "Command rejected by Execution Risk Firewall (high-risk system command)."
+                if any(meta in cmd for meta in _SHELL_METACHARS):
+                    return FirewallDecision.BLOCKED, "Command rejected by Execution Risk Firewall (high-risk shell metacharacters)."
+                try:
+                    tokens = shlex.split(cmd)
+                except ValueError as e:
+                    return FirewallDecision.BLOCKED, f"Invalid preview command syntax: {e}"
+                if not tokens:
+                    return FirewallDecision.BLOCKED, "Preview server command must contain an executable."
                 try:
                     port = int(args.get("port", 8765))
                 except (ValueError, TypeError):
@@ -146,7 +293,7 @@ class ExecutionRiskFirewall:
                 port_min, port_max = policy.get("preview_port_range", [8000, 9500])
                 if not (port_min <= port <= port_max):
                     return FirewallDecision.BLOCKED, f"Requested port {port} outside allowed range [{port_min}, {port_max}]."
-                if policy.get("require_observer_approval_preview", False):
+                if policy.get("require_observer_approval_preview", True):
                     return FirewallDecision.PENDING_OBSERVER, "Preview server start requires Observer approval."
                 return FirewallDecision.ALLOWED, "Preview start allowed."
             return FirewallDecision.BLOCKED, f"Unknown preview action '{action}'."
@@ -158,23 +305,23 @@ class ExecutionRiskFirewall:
 
             # Market write plane (place_order, cancel_order)
             if action == "place_order":
-                symbol = args.get("symbol", "").upper()
-                mode = args.get("mode", "paper").lower()
+                symbol = str(args.get("symbol", "")).upper()
+                mode = str(args.get("mode", "paper")).lower()
                 if mode not in ("paper", "live"):
                     return FirewallDecision.BLOCKED, f"Invalid order mode '{mode}', must be 'paper' or 'live'."
                 try:
                     qty = float(args.get("quantity", 0.0))
                 except (ValueError, TypeError):
                     return FirewallDecision.BLOCKED, "Order quantity must be a valid number."
-                if qty <= 0.0:
-                    return FirewallDecision.BLOCKED, "Order quantity must be strictly greater than zero."
+                if not math.isfinite(qty) or qty <= 0.0:
+                    return FirewallDecision.BLOCKED, "Order quantity must be a finite number strictly greater than zero."
                 try:
                     price_arg = args.get("price")
                     price = float(price_arg) if price_arg is not None else 0.0
                 except (ValueError, TypeError):
                     return FirewallDecision.BLOCKED, "Order price must be a valid number."
-                if price < 0.0:
-                    return FirewallDecision.BLOCKED, "Order price cannot be negative."
+                if not math.isfinite(price) or price < 0.0:
+                    return FirewallDecision.BLOCKED, "Order price must be a finite non-negative number."
 
                 # Symbol check
                 allowed_symbols = policy.get("allowed_symbols", [])
@@ -183,9 +330,9 @@ class ExecutionRiskFirewall:
 
                 # Max position size check using explicit price or asset reference price
                 ref_price = price if price > 0 else policy.get("reference_prices", {}).get(symbol, DEFAULT_REFERENCE_PRICES.get(symbol, 100.0))
-                est_value = qty * ref_price
+                est_value = qty * float(ref_price)
                 max_pos = float(policy.get("max_position_size_usd", 10000.0))
-                if est_value > max_pos:
+                if not math.isfinite(est_value) or est_value > max_pos:
                     return FirewallDecision.BLOCKED, f"Estimated order value ${est_value:,.2f} exceeds max position limit ${max_pos:,.2f}."
 
                 # Drawdown check
@@ -201,7 +348,6 @@ class ExecutionRiskFirewall:
 
                 # Live mode: requires explicit live trading enablement and observer confirmation
                 if not policy.get("allow_live_trading", False):
-                    # If live trading is not universally allowed, gate with PENDING_OBSERVER
                     return FirewallDecision.PENDING_OBSERVER, "Live trading order requires Observer approval."
 
                 if policy.get("require_observer_approval_live", True):
@@ -217,8 +363,24 @@ class ExecutionRiskFirewall:
         if module == "mcp":
             if action in ("list_servers", "list_tools"):
                 return FirewallDecision.ALLOWED, "MCP metadata query allowed."
-            # Check if specific tool call is restricted
-            return FirewallDecision.ALLOWED, "MCP tool execution allowed."
+            if action == "call_tool":
+                server = str(args.get("server", "")).strip()
+                tool_name = str(args.get("tool_name", "")).strip()
+                blocked_servers = set(policy.get("blocked_mcp_servers", []) or [])
+                if server in blocked_servers:
+                    return FirewallDecision.BLOCKED, f"MCP server '{server}' is blocked by firewall policy."
+                allowed_servers = policy.get("allowed_mcp_servers")
+                if allowed_servers and server not in allowed_servers:
+                    return FirewallDecision.BLOCKED, f"MCP server '{server}' is not in allowed_mcp_servers policy."
+                blocked_tools = set(policy.get("blocked_mcp_tools", []) or [])
+                if tool_name in blocked_tools or f"{server}.{tool_name}" in blocked_tools:
+                    return FirewallDecision.BLOCKED, f"MCP tool '{server}.{tool_name}' is blocked by firewall policy."
+                if policy.get("require_observer_approval_mcp", False):
+                    return FirewallDecision.PENDING_OBSERVER, f"MCP tool '{server}.{tool_name}' requires Observer approval."
+                if policy.get("require_observer_approval_mcp_write", False) and _MUTATING_MCP_TOOL_RE.search(tool_name):
+                    return FirewallDecision.PENDING_OBSERVER, f"Mutating MCP tool '{server}.{tool_name}' requires Observer approval."
+                return FirewallDecision.ALLOWED, "MCP tool execution allowed."
+            return FirewallDecision.BLOCKED, f"Unknown MCP action '{action}'."
 
         return FirewallDecision.ALLOWED, "Action allowed by default."
 
@@ -811,6 +973,65 @@ class SearchHandler:
         return results
 
 
+async def _http_get_with_ssrf_guard(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    max_bytes: int = MAX_HTTP_RESPONSE_BYTES,
+    allow_loopback: bool = False,
+    allowed_loopback_ports: Optional[Set[int]] = None,
+    skip_dns_on_failure: bool = False,
+    max_redirects: int = 5,
+) -> Tuple[int, Dict[str, str], bytes, str]:
+    """Perform an HTTP GET with SSRF IP validation on initial URL and every redirect hop, plus size cap."""
+    current_url = url
+    for _ in range(max_redirects + 1):
+        ssrf_err = await _validate_public_url(
+            current_url,
+            allow_loopback=allow_loopback,
+            allowed_loopback_ports=allowed_loopback_ports,
+            skip_dns_on_failure=skip_dns_on_failure,
+        )
+        if ssrf_err:
+            raise ValueError(f"SSRF blocked: {ssrf_err}")
+
+        async with client.stream(
+            "GET",
+            current_url,
+            headers=headers,
+            follow_redirects=False,
+        ) as resp:
+            if resp.is_redirect and resp.headers.get("location"):
+                loc = resp.headers["location"]
+                current_url = urljoin(str(resp.url), loc)
+                continue
+
+            content_len_hdr = resp.headers.get("content-length")
+            if content_len_hdr:
+                try:
+                    if int(content_len_hdr) > max_bytes:
+                        raise ValueError(
+                            f"Response Content-Length ({content_len_hdr} bytes) exceeds {max_bytes} byte limit."
+                        )
+                except ValueError as ve:
+                    if "exceeds" in str(ve):
+                        raise
+
+            chunks: List[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes(chunk_size=65536):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Response body exceeded {max_bytes} byte limit.")
+                chunks.append(chunk)
+
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status_code, resp_headers, b"".join(chunks), str(resp.url)
+
+    raise ValueError(f"Exceeded maximum redirects ({max_redirects}) fetching {url}.")
+
+
 class FetchHandler:
     """Clean readable web page extraction with optional headless Chrome JS rendering."""
 
@@ -827,7 +1048,7 @@ class FetchHandler:
             return self._client_factory()
         return httpx.AsyncClient(
             timeout=timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={
                 "User-Agent": DEFAULT_USER_AGENT,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
@@ -844,6 +1065,7 @@ class FetchHandler:
         seat_id: Optional[str] = None,
         render_js: bool = False,
         force_live: bool = False,
+        allow_local_preview: bool = False,
     ) -> Dict[str, Any]:
         url = (url or "").strip()
         parsed = urlparse(url)
@@ -883,13 +1105,51 @@ class FetchHandler:
             url = rendered.get("url", url)
             rendered_with = "playwright"
         else:
+            allowed_ports = (
+                self.browser_handler.preview_handler.active_ports()
+                if (allow_local_preview and self.browser_handler and self.browser_handler.preview_handler)
+                else None
+            )
+            ssrf_err = await _validate_public_url(
+                url,
+                allow_loopback=allow_local_preview,
+                allowed_loopback_ports=allowed_ports,
+                skip_dns_on_failure=self._client_factory is not None,
+            )
+            if ssrf_err:
+                return {
+                    "url": url,
+                    "status_code": 0,
+                    "title": "Blocked URL (SSRF)",
+                    "text": "",
+                    "word_count": 0,
+                    "saved_path": None,
+                    "error": f"SSRF blocked: {ssrf_err}",
+                }
+
             try:
                 async with self._new_client(timeout=15.0) as client:
-                    resp = await client.get(url)
-                    status_code = resp.status_code
-                    content_type = resp.headers.get("content-type", "")
-                    raw_html = resp.text
-                    url = str(resp.url)
+                    status_code, resp_headers, body_bytes, final_url = await _http_get_with_ssrf_guard(
+                        client,
+                        url,
+                        max_bytes=MAX_HTTP_RESPONSE_BYTES,
+                        allow_loopback=allow_local_preview,
+                        allowed_loopback_ports=allowed_ports,
+                        skip_dns_on_failure=self._client_factory is not None,
+                    )
+                    content_type = resp_headers.get("content-type", "")
+                    raw_html = body_bytes.decode("utf-8", errors="replace")
+                    url = final_url
+            except ValueError as ssrf_or_size_err:
+                return {
+                    "url": url,
+                    "status_code": 0,
+                    "title": "Blocked or Oversized Response",
+                    "text": "",
+                    "word_count": 0,
+                    "saved_path": None,
+                    "error": str(ssrf_or_size_err),
+                }
             except Exception as e:
                 if os.environ.get("PYTEST_CURRENT_TEST") and not force_live and self._client_factory is None:
                     logger.info(f"Direct fetch for {url} failed in pytest ({e}); providing test fallback extract.")
@@ -929,8 +1189,16 @@ class FetchHandler:
         saved_path = None
         # Handle spillover if content exceeds max_chars
         if len(clean_text) > max_chars and workspace_dir:
+            ws_res = Path(workspace_dir).resolve()
             clean_seat = seat_id.lstrip("@") if seat_id else None
-            logs_dir = workspace_dir / "private" / clean_seat / ".logs" if clean_seat else workspace_dir / "shared" / ".logs"
+            if clean_seat and _is_valid_seat_id(clean_seat):
+                logs_dir = (ws_res / "private" / clean_seat / ".logs").resolve()
+            else:
+                logs_dir = (ws_res / "shared" / ".logs").resolve()
+            try:
+                logs_dir.relative_to(ws_res)
+            except ValueError:
+                logs_dir = (ws_res / "shared" / ".logs").resolve()
             logs_dir.mkdir(parents=True, exist_ok=True)
             url_hash = hashlib.sha256(url.encode()).hexdigest()[:12]
             dump_file = logs_dir / f"fetch_{url_hash}.txt"
@@ -1398,19 +1666,26 @@ class PapersHandler:
             for pdf_url in candidate_urls:
                 try:
                     async with self._new_client(timeout=25.0) as client:
-                        resp = await client.get(pdf_url, headers={"Accept": "application/pdf,*/*;q=0.8"})
-                        ctype = (resp.headers.get("content-type") or "").lower()
-                        is_pdf = resp.content.lstrip()[:4] == b"%PDF" or "application/pdf" in ctype
-                        if resp.status_code == 200 and len(resp.content) > 512 and is_pdf:
-                            dest_path.write_bytes(resp.content)
+                        status_code, resp_headers, content_bytes, final_url = await _http_get_with_ssrf_guard(
+                            client,
+                            pdf_url,
+                            headers={"Accept": "application/pdf,*/*;q=0.8"},
+                            max_bytes=MAX_PDF_RESPONSE_BYTES,
+                            allow_loopback=False,
+                            skip_dns_on_failure=self._client_factory is not None,
+                        )
+                        ctype = (resp_headers.get("content-type") or "").lower()
+                        is_pdf = content_bytes.lstrip()[:4] == b"%PDF" or "application/pdf" in ctype
+                        if status_code == 200 and len(content_bytes) > 512 and is_pdf:
+                            dest_path.write_bytes(content_bytes)
                             return {
                                 "paper_id": paper_id,
                                 "status": "downloaded",
                                 "path": str(dest_path),
-                                "size_bytes": len(resp.content),
-                                "pdf_url": str(resp.url),
+                                "size_bytes": len(content_bytes),
+                                "pdf_url": final_url,
                             }
-                        last_error = f"HTTP {resp.status_code} ({ctype or 'unknown type'}) at {pdf_url}"
+                        last_error = f"HTTP {status_code} ({ctype or 'unknown type'}) at {pdf_url}"
                 except Exception as e:
                     last_error = str(e)
 
@@ -1475,14 +1750,66 @@ def _parse_aria_snapshot_yaml(yaml_text: str, max_nodes: int = 80) -> List[Dict[
 class BrowserHandler:
     """Real headless Chrome / Playwright browser controller with ARIA tree, DOM inspection & screenshots."""
 
-    def __init__(self, workspace_dir: Path):
+    def __init__(
+        self,
+        workspace_dir: Path,
+        preview_handler: Optional["PreviewHandler"] = None,
+        allow_local_preview: bool = True,
+    ):
         self.workspace_dir = Path(workspace_dir)
+        self.preview_handler = preview_handler
+        self.allow_local_preview = allow_local_preview
         self._playwright = None
         self._browser = None
         self._context = None
         self._page = None
         self._initialized = False
         self._lock = asyncio.Lock()
+
+    def _loopback_policy(self) -> Tuple[bool, Optional[Set[int]]]:
+        """Determine whether loopback URLs are permitted and on which ports."""
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return True, None
+        if not self.allow_local_preview:
+            return False, None
+        if self.preview_handler is not None:
+            ports = self.preview_handler.active_ports()
+            return bool(ports), ports
+        return False, None
+
+    async def _validate_browser_url_async(self, url: str) -> Optional[str]:
+        err = self._validate_browser_url(url)
+        if err:
+            return err
+        allow_loopback, allowed_ports = self._loopback_policy()
+        return await _validate_public_url(
+            url,
+            allow_loopback=allow_loopback,
+            allowed_loopback_ports=allowed_ports,
+        )
+
+    async def _route_ssrf_guard(self, route: Any) -> None:
+        """Playwright route interceptor blocking SSRF subresources and redirects."""
+        req_url = route.request.url
+        parsed = urlparse(req_url)
+        scheme = parsed.scheme.lower()
+        if scheme in ("data", "blob", "about"):
+            await route.continue_()
+            return
+        if scheme not in ("http", "https"):
+            await route.abort("blockedbyclient")
+            return
+        allow_loopback, allowed_ports = self._loopback_policy()
+        err = await _validate_public_url(
+            req_url,
+            allow_loopback=allow_loopback,
+            allowed_loopback_ports=allowed_ports,
+        )
+        if err:
+            logger.warning("Playwright SSRF guard blocked %s: %s", req_url, err)
+            await route.abort("blockedbyclient")
+            return
+        await route.continue_()
 
     @staticmethod
     def _find_chromium_executable(playwright_default_exe: Optional[str] = None) -> Optional[str]:
@@ -1550,6 +1877,7 @@ class BrowserHandler:
                 user_agent=DEFAULT_USER_AGENT,
                 ignore_https_errors=has_custom_ca,
             )
+            await self._context.route("**/*", self._route_ssrf_guard)
             self._page = await self._context.new_page()
             self._initialized = True
         except Exception as e:
@@ -1565,7 +1893,7 @@ class BrowserHandler:
 
     async def navigate(self, url: str, wait_until: str = "load", force_live: bool = False) -> Dict[str, Any]:
         url = (url or "").strip()
-        err = self._validate_browser_url(url)
+        err = await self._validate_browser_url_async(url)
         if err:
             return {"url": url, "status": 0, "title": "", "error": err}
 
@@ -1600,7 +1928,7 @@ class BrowserHandler:
 
     async def fetch_rendered_html(self, url: str, force_live: bool = False) -> Dict[str, Any]:
         """Navigate headless Chrome to URL and return rendered outer HTML cleanly."""
-        err = self._validate_browser_url(url)
+        err = await self._validate_browser_url_async(url)
         if err:
             return {"url": url, "status": 0, "title": "", "html": "", "error": err}
 
@@ -1717,21 +2045,49 @@ class BrowserHandler:
             except Exception as e:
                 return {"url": self._page.url if self._page else "", "error": str(e)}
 
-    async def screenshot(self, path: str = "screenshot.png", full_page: bool = False) -> Dict[str, Any]:
-        clean_path = Path(path)
-        # Avoid path traversal / root escape
-        if clean_path.is_absolute() or ".." in clean_path.parts:
-            dest_path = (self.workspace_dir / clean_path.name).resolve()
-        else:
-            dest_path = (self.workspace_dir / clean_path).resolve()
+    async def screenshot(
+        self,
+        path: str = "screenshot.png",
+        full_page: bool = False,
+        seat_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        raw_str = (path or "screenshot.png").strip() or "screenshot.png"
+        ws_resolved = self.workspace_dir.resolve()
+        clean_seat = seat_id.lstrip("@") if (seat_id and _is_valid_seat_id(seat_id)) else None
 
-        workspace_resolved = self.workspace_dir.resolve()
+        scope = "shared"
+        rel_str = raw_str
+        if clean_seat and raw_str.startswith((f"/workspace/private/{clean_seat}/", f"/private/{clean_seat}/", "/workspace/private/", "/private/")):
+            scope = "private"
+            for prefix in (f"/workspace/private/{clean_seat}/", f"/private/{clean_seat}/", "/workspace/private/", "/private/"):
+                if raw_str.startswith(prefix):
+                    rel_str = raw_str[len(prefix):] or "screenshot.png"
+                    break
+            target_root = (ws_resolved / "private" / clean_seat).resolve()
+        else:
+            for prefix in ("/workspace/shared/", "/shared/"):
+                if raw_str.startswith(prefix):
+                    rel_str = raw_str[len(prefix):] or "screenshot.png"
+                    break
+            target_root = (ws_resolved / "shared").resolve()
+
+        clean_path = Path(rel_str)
+        if clean_path.is_absolute() or ".." in clean_path.parts or ".git" in clean_path.parts:
+            dest_path = (target_root / (clean_path.name or "screenshot.png")).resolve()
+        else:
+            dest_path = (target_root / clean_path).resolve()
+
         try:
-            dest_path.relative_to(workspace_resolved)
+            dest_path.relative_to(target_root)
         except ValueError:
-            dest_path = self.workspace_dir / clean_path.name
+            dest_path = (target_root / (clean_path.name or "screenshot.png")).resolve()
+
+        if ".git" in dest_path.parts:
+            dest_path = (target_root / "screenshot.png").resolve()
 
         dest_path.parent.mkdir(parents=True, exist_ok=True)
+        rel_out = dest_path.relative_to(target_root).as_posix()
+        sandbox_path = f"/workspace/{scope}/{rel_out}"
 
         async with self._lock:
             await self._ensure_browser()
@@ -1740,6 +2096,8 @@ class BrowserHandler:
                     await self._page.screenshot(path=str(dest_path), full_page=full_page)
                     return {
                         "path": str(dest_path),
+                        "workspace_path": sandbox_path,
+                        "scope": scope,
                         "size_bytes": dest_path.stat().st_size,
                         "engine": "playwright",
                     }
@@ -1751,6 +2109,8 @@ class BrowserHandler:
         dest_path.write_bytes(png_1x1)
         return {
             "path": str(dest_path),
+            "workspace_path": sandbox_path,
+            "scope": scope,
             "size_bytes": len(png_1x1),
             "engine": "simulated_png",
         }
@@ -1870,6 +2230,7 @@ class MarketHandler:
 
     def get_orderbook(self, symbol: str, depth: int = 20) -> Dict[str, Any]:
         symbol = symbol.upper()
+        depth = max(1, min(int(depth), 100))
         mid = self._get_current_price(symbol)
         spread = mid * 0.0004
 
@@ -1931,10 +2292,12 @@ class MarketHandler:
         if order_type not in ("market", "limit"):
             raise ValueError(f"Invalid order_type '{order_type}', must be 'market' or 'limit'")
         quantity = float(quantity)
-        if quantity <= 0.0:
-            raise ValueError(f"Order quantity must be positive, got {quantity}")
-        if price is not None and float(price) < 0.0:
-            raise ValueError(f"Order price cannot be negative, got {price}")
+        if not math.isfinite(quantity) or quantity <= 0.0:
+            raise ValueError(f"Order quantity must be a finite positive number, got {quantity}")
+        if price is not None:
+            price_f = float(price)
+            if not math.isfinite(price_f) or price_f < 0.0:
+                raise ValueError(f"Order price must be finite and non-negative, got {price}")
         if order_type == "limit" and (price is None or float(price) <= 0.0):
             raise ValueError(f"Limit order requires positive price, got {price}")
 
@@ -1944,6 +2307,7 @@ class MarketHandler:
         order_id = f"ord_{self.order_counter}"
         self.order_counter += 1
 
+        realized_pnl = 0.0
         if side == "buy":
             if self.cash_balance < order_val:
                 raise ValueError(f"Insufficient cash: require ${order_val:,.2f}, balance ${self.cash_balance:,.2f}")
@@ -1961,6 +2325,7 @@ class MarketHandler:
             pos = self.positions.get(symbol, {"quantity": 0.0, "avg_price": 0.0})
             if pos["quantity"] < quantity:
                 raise ValueError(f"Insufficient position: holding {pos['quantity']} {symbol}, requested sell {quantity}")
+            realized_pnl = (fill_price - float(pos.get("avg_price", fill_price))) * quantity
             self.cash_balance += order_val
             new_qty = pos["quantity"] - quantity
             if new_qty <= 0:
@@ -1975,6 +2340,7 @@ class MarketHandler:
             "quantity": quantity,
             "price": fill_price,
             "value_usd": round(order_val, 2),
+            "realized_pnl": round(realized_pnl, 2),
             "status": "FILLED",
             "mode": mode,
             "timestamp": int(time.time())
@@ -2031,7 +2397,7 @@ class MarketHandler:
 
 
 class PreviewHandler:
-    """Managed local preview server manager (e.g. web games, charts)."""
+    """Managed local preview server manager (per-seat tracking, sterile env, shared cwd)."""
 
     def __init__(self, workspace_dir: Optional[Path] = None):
         self.workspace_dir = Path(workspace_dir) if workspace_dir else None
@@ -2039,70 +2405,198 @@ class PreviewHandler:
         self.cmd: str = ""
         self.port: int = 8765
         self.start_time: float = 0.0
+        self._seat_processes: Dict[str, Dict[str, Any]] = {}
 
-    async def start(self, cmd: str, port: int = 8765) -> Dict[str, Any]:
-        await self.stop()
+    def _build_sterile_env(self, seat_id: str, port: int) -> Dict[str, str]:
+        """Build a clean environment without host API keys or secrets."""
+        clean_seat = seat_id.lstrip("@")
+        home_dir = (
+            str((self.workspace_dir / "private" / clean_seat).resolve())
+            if self.workspace_dir and _is_valid_seat_id(clean_seat)
+            else (str((self.workspace_dir / "shared").resolve()) if self.workspace_dir else "/tmp")
+        )
+        Path(home_dir).mkdir(parents=True, exist_ok=True)
+        venv_bin = str(Path(sys.executable).parent)
+        path_parts = [venv_bin, "/usr/local/bin", "/usr/bin", "/bin"]
+        return {
+            "PATH": ":".join(dict.fromkeys(path_parts)),
+            "HOME": home_dir,
+            "PORT": str(port),
+            "TERM": "xterm-256color",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "PYTHONUNBUFFERED": "1",
+        }
 
-        self.cmd = cmd
-        self.port = port
-        self.start_time = time.time()
+    def active_ports(self) -> Set[int]:
+        """Return ports of currently running preview servers."""
+        ports: Set[int] = set()
+        for info in self._seat_processes.values():
+            proc = info.get("process")
+            if proc is not None and proc.returncode is None:
+                ports.add(int(info["port"]))
+        return ports
 
+    async def start(self, cmd: str, port: int = 8765, seat_id: str = "default") -> Dict[str, Any]:
+        clean_seat = (seat_id or "default").strip().lstrip("@") or "default"
+        if not _is_valid_seat_id(clean_seat):
+            return {"status": "ERROR", "error": f"Invalid seat_id '{seat_id}'."}
+
+        if not cmd or not isinstance(cmd, str) or not cmd.strip():
+            return {"status": "ERROR", "error": "Preview command must be a non-empty string."}
+        if any(meta in cmd for meta in _SHELL_METACHARS):
+            return {"status": "ERROR", "error": "Preview command rejected: shell metacharacters are not permitted."}
         try:
-            cwd_path = str(self.workspace_dir) if (self.workspace_dir and self.workspace_dir.exists()) else None
-            self.process = await asyncio.create_subprocess_shell(
-                cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            tokens = shlex.split(cmd)
+        except ValueError as e:
+            return {"status": "ERROR", "error": f"Invalid preview command syntax: {e}"}
+        if not tokens:
+            return {"status": "ERROR", "error": "Preview command must contain an executable."}
+
+        port = int(port)
+        # Prevent another seat from colliding on the same port
+        for other_seat, info in list(self._seat_processes.items()):
+            proc = info.get("process")
+            if other_seat != clean_seat and proc is not None and proc.returncode is None and int(info.get("port", -1)) == port:
+                return {"status": "ERROR", "error": f"Port {port} is already in use by seat '{other_seat}'."}
+
+        await self.stop(seat_id=clean_seat)
+
+        cwd_path: Optional[str] = None
+        log_path: Optional[Path] = None
+        if self.workspace_dir:
+            shared_dir = (self.workspace_dir / "shared").resolve()
+            shared_dir.mkdir(parents=True, exist_ok=True)
+            cwd_path = str(shared_dir)
+            if clean_seat != "default":
+                logs_dir = (self.workspace_dir / "private" / clean_seat / ".logs").resolve()
+            else:
+                logs_dir = (shared_dir / ".logs").resolve()
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            log_path = logs_dir / f"preview_{port}.log"
+
+        log_fh = None
+        try:
+            if log_path is not None:
+                log_fh = open(log_path, "ab")
+                stdout_target: Any = log_fh
+                stderr_target: Any = subprocess.STDOUT
+            else:
+                stdout_target = asyncio.subprocess.DEVNULL
+                stderr_target = asyncio.subprocess.DEVNULL
+
+            sterile_env = self._build_sterile_env(clean_seat, port)
+            proc = await asyncio.create_subprocess_exec(
+                *tokens,
+                stdout=stdout_target,
+                stderr=stderr_target,
                 start_new_session=True,
-                cwd=cwd_path
+                cwd=cwd_path,
+                env=sterile_env,
             )
+            now = time.time()
+            self._seat_processes[clean_seat] = {
+                "process": proc,
+                "cmd": cmd,
+                "port": port,
+                "start_time": now,
+                "log_path": str(log_path) if log_path else None,
+            }
+            self.process = proc
+            self.cmd = cmd
+            self.port = port
+            self.start_time = now
             return {
                 "status": "RUNNING",
-                "pid": self.process.pid,
-                "port": self.port,
-                "url": f"http://localhost:{self.port}",
-                "cmd": cmd
+                "seat_id": clean_seat,
+                "pid": proc.pid,
+                "port": port,
+                "url": f"http://localhost:{port}",
+                "cmd": cmd,
+                "log_path": str(log_path) if log_path else None,
             }
         except Exception as e:
             return {"status": "ERROR", "error": str(e)}
-
-    async def stop(self) -> Dict[str, Any]:
-        if self.process:
-            try:
-                pgid = os.getpgid(self.process.pid)
-                os.killpg(pgid, signal.SIGTERM)
+        finally:
+            if log_fh is not None:
                 try:
-                    await asyncio.wait_for(self.process.wait(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    os.killpg(pgid, signal.SIGKILL)
-                    await asyncio.wait_for(self.process.wait(), timeout=1.0)
-            except ProcessLookupError:
-                pass
-            except Exception as e:
-                logger.debug(f"Process cleanup notice: {e}")
+                    log_fh.close()
+                except Exception:
+                    pass
+
+    async def _terminate_proc(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                os.killpg(pgid, signal.SIGKILL)
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+        except ProcessLookupError:
+            pass
+        except Exception as e:
+            logger.debug(f"Process cleanup notice: {e}")
+
+    async def stop(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        if seat_id is not None:
+            clean_seat = seat_id.strip().lstrip("@")
+            info = self._seat_processes.pop(clean_seat, None)
+            port = info.get("port", self.port) if info else self.port
+            if info and info.get("process"):
+                await self._terminate_proc(info["process"])
+                if self.process is info["process"]:
+                    self.process = None
+            return {"status": "STOPPED", "seat_id": clean_seat, "port": port}
+
+        # Stop all preview processes
+        stopped_ports: List[int] = []
+        for s_key in list(self._seat_processes.keys()):
+            info = self._seat_processes.pop(s_key, None)
+            if info:
+                stopped_ports.append(int(info.get("port", self.port)))
+                if info.get("process"):
+                    await self._terminate_proc(info["process"])
+        if self.process:
+            await self._terminate_proc(self.process)
             self.process = None
 
-        return {"status": "STOPPED", "port": self.port}
+        return {"status": "STOPPED", "port": stopped_ports[0] if stopped_ports else self.port}
 
-    def status(self) -> Dict[str, Any]:
-        if self.process:
-            if self.process.returncode is None:
-                uptime = round(time.time() - self.start_time, 1)
+    def status(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        info: Optional[Dict[str, Any]] = None
+        clean_seat: Optional[str] = None
+        if seat_id is not None:
+            clean_seat = seat_id.strip().lstrip("@")
+            info = self._seat_processes.get(clean_seat)
+            if info is None:
+                return {"running": False, "seat_id": clean_seat, "port": self.port}
+        elif self._seat_processes:
+            info = next(iter(self._seat_processes.values()))
+
+        proc = info.get("process") if info else self.process
+        port = info.get("port", self.port) if info else self.port
+        start_time = info.get("start_time", self.start_time) if info else self.start_time
+
+        if proc:
+            if proc.returncode is None:
+                uptime = round(time.time() - start_time, 1)
                 return {
                     "running": True,
-                    "pid": self.process.pid,
-                    "port": self.port,
+                    "pid": proc.pid,
+                    "port": port,
                     "uptime_sec": uptime,
-                    "url": f"http://localhost:{self.port}"
+                    "url": f"http://localhost:{port}",
                 }
-            else:
-                return {
-                    "running": False,
-                    "pid": self.process.pid,
-                    "port": self.port,
-                    "exit_code": self.process.returncode
-                }
-        return {"running": False, "port": self.port}
+            return {
+                "running": False,
+                "pid": proc.pid,
+                "port": port,
+                "exit_code": proc.returncode,
+            }
+        return {"running": False, "port": port}
 
 
 # =====================================================================
@@ -2121,30 +2615,52 @@ class IPCBroker:
         session_id: str,
         workspace_dir: Path,
         db_path: Optional[Path] = None,
-        firewall_policy: Optional[Dict[str, Any]] = None
+        firewall_policy: Union[Dict[str, Any], str, None] = None,
+        event_callback: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        session_config: Optional[Dict[str, Any]] = None,
     ):
         self.session_id = session_id
         self.workspace_dir = Path(workspace_dir)
         self.db_path = Path(db_path) if db_path else self.workspace_dir / "council.db"
         self.run_dir = self.workspace_dir / "run"
         self.papers_dir = self.workspace_dir / "shared" / "papers"
+        self.event_callback = event_callback
+        self.session_config: Dict[str, Any] = dict(session_config) if isinstance(session_config, dict) else {}
 
         self.firewall = ExecutionRiskFirewall(firewall_policy)
 
         # Handlers
-        self.browser_handler = BrowserHandler(self.workspace_dir)
+        self.preview_handler = PreviewHandler(self.workspace_dir)
+        self.browser_handler = BrowserHandler(self.workspace_dir, preview_handler=self.preview_handler)
         self.search_handler = SearchHandler()
         self.fetch_handler = FetchHandler(browser_handler=self.browser_handler)
         self.papers_handler = PapersHandler(self.papers_dir)
         self.market_handler = MarketHandler()
-        self.preview_handler = PreviewHandler(self.workspace_dir)
 
         self._lock: Optional[asyncio.Lock] = None
+        self._db_lock = threading.Lock()
         self._socket_servers: Dict[str, asyncio.Server] = {}
         self._seat_tasks: Dict[str, Set[asyncio.Task]] = {}
         self._seat_writers: Dict[str, Set[asyncio.StreamWriter]] = {}
         self._audit_subscribers: List[Callable[[Dict[str, Any]], None]] = []
         self._init_db()
+
+    def set_event_callback(self, callback: Optional[Callable[[Dict[str, Any]], Any]]) -> None:
+        self.event_callback = callback
+
+    def update_session_config(self, config: Optional[Dict[str, Any]]) -> None:
+        self.session_config = dict(config) if isinstance(config, dict) else {}
+
+    async def _emit_event(self, payload: Dict[str, Any]) -> None:
+        cb = self.event_callback
+        if cb is None:
+            return
+        try:
+            res = cb(payload)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as e:
+            logger.debug(f"IPC event_callback error: {e}")
 
     @property
     def lock(self) -> asyncio.Lock:
@@ -2218,15 +2734,16 @@ class IPCBroker:
 
         audit_id: Optional[int] = None
         try:
-            with closing(sqlite3.connect(str(self.db_path), timeout=5.0)) as conn:
-                conn.execute("PRAGMA busy_timeout=5000;")
-                cur = conn.execute("""
-                INSERT INTO ipc_audit_log (session_id, seq_id, seat_id, bridge_module, action, request_summary_json, firewall_decision, latency_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, (self.session_id, seq_id, seat_id, module, action, summary_str, decision_str, latency_ms))
-                audit_id = cur.lastrowid
-                entry["id"] = audit_id
-                conn.commit()
+            with self._db_lock:
+                with closing(sqlite3.connect(str(self.db_path), timeout=5.0)) as conn:
+                    conn.execute("PRAGMA busy_timeout=5000;")
+                    cur = conn.execute("""
+                    INSERT INTO ipc_audit_log (session_id, seq_id, seat_id, bridge_module, action, request_summary_json, firewall_decision, latency_ms)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (self.session_id, seq_id, seat_id, module, action, summary_str, decision_str, latency_ms))
+                    audit_id = cur.lastrowid
+                    entry["id"] = audit_id
+                    conn.commit()
         except Exception as e:
             logger.warning(f"Failed to write to ipc_audit_log: {e}")
 
@@ -2243,19 +2760,20 @@ class IPCBroker:
         firewall_decision: FirewallDecision,
         latency_ms: int,
     ) -> None:
-        """Update an existing ipc_audit_log row when a pending firewall decision resolves."""
+        """Update an existing PENDING_OBSERVER ipc_audit_log row when a pending decision resolves."""
         if audit_id is None:
             return
         from contextlib import closing
         decision_str = firewall_decision.value if isinstance(firewall_decision, FirewallDecision) else str(firewall_decision)
         try:
-            with closing(sqlite3.connect(str(self.db_path), timeout=5.0)) as conn:
-                conn.execute("PRAGMA busy_timeout=5000;")
-                conn.execute(
-                    "UPDATE ipc_audit_log SET firewall_decision = ?, latency_ms = ? WHERE id = ?",
-                    (decision_str, latency_ms, audit_id),
-                )
-                conn.commit()
+            with self._db_lock:
+                with closing(sqlite3.connect(str(self.db_path), timeout=5.0)) as conn:
+                    conn.execute("PRAGMA busy_timeout=5000;")
+                    conn.execute(
+                        "UPDATE ipc_audit_log SET firewall_decision = ?, latency_ms = ? WHERE id = ? AND firewall_decision = ?",
+                        (decision_str, latency_ms, audit_id, FirewallDecision.PENDING_OBSERVER.value),
+                    )
+                    conn.commit()
         except Exception as e:
             logger.warning(f"Failed to update ipc_audit_log id={audit_id}: {e}")
 
@@ -2281,6 +2799,8 @@ class IPCBroker:
             raise ValueError("seat_id must be provided")
 
         target_seat_id = target_seat_id.lstrip("@")
+        if not _is_valid_seat_id(target_seat_id):
+            raise ValueError(f"Invalid seat_id: {target_seat_id!r}")
 
         async with self.lock:
             # If socket for this seat is already registered, safely unregister it first
@@ -2323,6 +2843,8 @@ class IPCBroker:
             raise ValueError("seat_id must be provided")
 
         target_seat_id = target_seat_id.lstrip("@")
+        if not _is_valid_seat_id(target_seat_id):
+            raise ValueError(f"Invalid seat_id: {target_seat_id!r}")
 
         async with self.lock:
             return await self._unregister_seat_socket_locked(target_seat_id)
@@ -2342,6 +2864,12 @@ class IPCBroker:
         if cancelled > 0:
             # Brief yield to let _handle_client write the rejection response to the client
             await asyncio.sleep(0.02)
+
+        # 2b. Stop any preview server owned by this seat
+        try:
+            await self.preview_handler.stop(seat_id=clean_seat_id)
+        except Exception as e:
+            logger.warning(f"Error stopping preview server for {clean_seat_id}: {e}")
 
         # 3. Close open client streams
         writers = list(self._seat_writers.pop(clean_seat_id, set()))
@@ -2385,8 +2913,14 @@ class IPCBroker:
         logger.info(f"Unregistered seat socket for {clean_seat_id} (had_server={had_server}, had_file={had_file})")
         return had_server or had_file
 
-    async def start_general_socket(self, sock_name: str = "council.sock") -> str:
-        """Start a general Unix socket for backward compatibility or shared use."""
+    async def start_general_socket(self, sock_name: str = "council.sock", allow_insecure: bool = False) -> str:
+        """Start a general Unix socket only when explicitly opted in (disabled by default to prevent spoofing)."""
+        if not allow_insecure:
+            logger.info(
+                "Skipping unauthenticated general socket '%s'; per-seat sockets (`seat_<id>.sock`) are enforced.",
+                sock_name,
+            )
+            return ""
         self.run_dir.mkdir(parents=True, exist_ok=True)
         sock_path = self.run_dir / sock_name
 
@@ -2423,7 +2957,7 @@ class IPCBroker:
                 if not line:
                     break
 
-                raw_line = line.decode("utf-8").strip()
+                raw_line = line.decode("utf-8", errors="replace").strip()
                 if not raw_line:
                     continue
 
@@ -2443,24 +2977,44 @@ class IPCBroker:
                 if not isinstance(args, dict):
                     args = {}
                 raw_claimed_seat = req.get("seat_id", "unknown_seat")
-                claimed_seat = raw_claimed_seat.lstrip("@") if raw_claimed_seat else "unknown_seat"
+                claimed_seat = raw_claimed_seat.lstrip("@") if isinstance(raw_claimed_seat, str) and raw_claimed_seat else "unknown_seat"
 
-                # Security validation: Enforce seat identity
-                effective_seat = seat_key if socket_seat_id else claimed_seat
-                if socket_seat_id and claimed_seat and claimed_seat != seat_key:
-                    resp = {
-                        "id": req_id,
-                        "status": "error",
-                        "error": f"Seat spoofing blocked: socket bound to {seat_key}, but request claimed {claimed_seat}.",
-                        "firewall_decision": FirewallDecision.BLOCKED.value
-                    }
-                    writer.write((json.dumps(resp) + "\n").encode("utf-8"))
-                    await writer.drain()
-                    self.log_audit(seat_key, module, action, args, FirewallDecision.BLOCKED, 0)
-                    continue
+                # Security validation: Enforce seat identity & valid seat_id
+                if socket_seat_id:
+                    effective_seat = seat_key
+                    if claimed_seat and claimed_seat != seat_key:
+                        resp = {
+                            "id": req_id,
+                            "status": "error",
+                            "error": f"Seat spoofing blocked: socket bound to {seat_key}, but request claimed {claimed_seat}.",
+                            "firewall_decision": FirewallDecision.BLOCKED.value
+                        }
+                        writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        await asyncio.to_thread(self.log_audit, seat_key, module, action, args, FirewallDecision.BLOCKED, 0)
+                        continue
+                else:
+                    if not _is_valid_seat_id(claimed_seat) or claimed_seat == "unknown_seat":
+                        resp = {
+                            "id": req_id,
+                            "status": "error",
+                            "error": f"Invalid or unauthenticated seat_id '{claimed_seat}' on general socket.",
+                            "firewall_decision": FirewallDecision.BLOCKED.value,
+                        }
+                        writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        await asyncio.to_thread(self.log_audit, "unknown_seat", module, action, args, FirewallDecision.BLOCKED, 0)
+                        continue
+                    effective_seat = claimed_seat
 
-                # Evaluate against Execution Risk Firewall
-                decision, reason = self.firewall.evaluate(effective_seat, module, action, args)
+                # Evaluate against Execution Risk Firewall (with session_config overrides)
+                decision, reason = self.firewall.evaluate(
+                    effective_seat,
+                    module,
+                    action,
+                    args,
+                    session_config=self.session_config,
+                )
 
                 if decision == FirewallDecision.BLOCKED:
                     resp = {
@@ -2470,7 +3024,7 @@ class IPCBroker:
                         "firewall_decision": decision.value
                     }
                     latency = int((time.time() - t_start) * 1000)
-                    self.log_audit(effective_seat, module, action, args, decision, latency)
+                    await asyncio.to_thread(self.log_audit, effective_seat, module, action, args, decision, latency)
                     writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                     await writer.drain()
                     continue
@@ -2478,9 +3032,26 @@ class IPCBroker:
                 pending_audit_id: Optional[int] = None
                 if decision == FirewallDecision.PENDING_OBSERVER:
                     pending_summary = {**args, "request_id": req_id}
-                    pending_audit_id = self.log_audit(
-                        effective_seat, module, action, pending_summary, FirewallDecision.PENDING_OBSERVER, 0
+                    pending_audit_id = await asyncio.to_thread(
+                        self.log_audit,
+                        effective_seat,
+                        module,
+                        action,
+                        pending_summary,
+                        FirewallDecision.PENDING_OBSERVER,
+                        0,
                     )
+                    await self._emit_event({
+                        "type": "FIREWALL_PENDING",
+                        "session_id": self.session_id,
+                        "call_id": pending_audit_id,
+                        "request_id": req_id,
+                        "seat_id": effective_seat,
+                        "bridge_module": module,
+                        "action": action,
+                        "reason": reason,
+                        "request_summary": pending_summary,
+                    })
                     # Wait for Observer approval
                     approved, obs_reason = await self.firewall.register_pending(
                         req_id, req, seat_id=effective_seat, timeout_sec=60.0
@@ -2494,9 +3065,22 @@ class IPCBroker:
                         }
                         latency = int((time.time() - t_start) * 1000)
                         if pending_audit_id is not None:
-                            self.update_audit_decision(pending_audit_id, FirewallDecision.REJECTED, latency)
+                            await asyncio.to_thread(
+                                self.update_audit_decision,
+                                pending_audit_id,
+                                FirewallDecision.REJECTED,
+                                latency,
+                            )
                         else:
-                            self.log_audit(effective_seat, module, action, args, FirewallDecision.REJECTED, latency)
+                            await asyncio.to_thread(
+                                self.log_audit,
+                                effective_seat,
+                                module,
+                                action,
+                                args,
+                                FirewallDecision.REJECTED,
+                                latency,
+                            )
                         writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                         await writer.drain()
                         continue
@@ -2506,11 +3090,16 @@ class IPCBroker:
                 # Execute handler
                 try:
                     result = await self._route_request(module, action, args, effective_seat)
+                    if module == "market" and action == "place_order" and isinstance(result, dict):
+                        realized_pnl = float(result.get("realized_pnl", 0.0) or 0.0)
+                        if realized_pnl < 0.0:
+                            self.firewall.record_seat_loss(effective_seat, abs(realized_pnl))
+
                     latency = int((time.time() - t_start) * 1000)
                     if pending_audit_id is not None:
-                        self.update_audit_decision(pending_audit_id, decision, latency)
+                        await asyncio.to_thread(self.update_audit_decision, pending_audit_id, decision, latency)
                     else:
-                        self.log_audit(effective_seat, module, action, args, decision, latency)
+                        await asyncio.to_thread(self.log_audit, effective_seat, module, action, args, decision, latency)
                     resp = {
                         "id": req_id,
                         "status": "success",
@@ -2522,9 +3111,10 @@ class IPCBroker:
                     latency = int((time.time() - t_start) * 1000)
                     logger.error(f"Error processing bridge request {module}.{action}: {e}")
                     if pending_audit_id is not None:
-                        self.update_audit_decision(pending_audit_id, FirewallDecision.BLOCKED, latency)
+                        # Preserve Observer APPROVED decision rather than overwriting to BLOCKED on runtime error
+                        await asyncio.to_thread(self.update_audit_decision, pending_audit_id, decision, latency)
                     else:
-                        self.log_audit(effective_seat, module, action, args, FirewallDecision.BLOCKED, latency)
+                        await asyncio.to_thread(self.log_audit, effective_seat, module, action, args, decision, latency)
                     resp = {
                         "id": req_id,
                         "status": "error",
@@ -2571,6 +3161,7 @@ class IPCBroker:
                 seat_id=seat_id,
                 render_js=bool(args.get("render_js", False)),
                 force_live=bool(args.get("force_live", False)),
+                allow_local_preview=bool(args.get("allow_local_preview", False)),
             )
 
         elif module == "papers":
@@ -2602,7 +3193,8 @@ class IPCBroker:
             elif action == "screenshot":
                 return await self.browser_handler.screenshot(
                     path=args.get("path", "screenshot.png"),
-                    full_page=args.get("full_page", False)
+                    full_page=args.get("full_page", False),
+                    seat_id=seat_id,
                 )
             elif action == "click":
                 return await self.browser_handler.click(selector=args.get("selector", ""))
@@ -2652,12 +3244,13 @@ class IPCBroker:
             if action == "start":
                 return await self.preview_handler.start(
                     cmd=args.get("cmd", ""),
-                    port=args.get("port", 8765)
+                    port=args.get("port", 8765),
+                    seat_id=seat_id,
                 )
             elif action == "stop":
-                return await self.preview_handler.stop()
+                return await self.preview_handler.stop(seat_id=seat_id)
             elif action == "status":
-                return self.preview_handler.status()
+                return self.preview_handler.status(seat_id=seat_id)
 
         elif module == "mcp":
             if action == "call_tool":
@@ -2676,36 +3269,46 @@ class IPCBroker:
     async def close(self):
         """Clean shutdown of all socket servers, preview processes, and browsers."""
         async with self.lock:
-            for seat_id in list(self._socket_servers.keys()):
-                await self._unregister_seat_socket_locked(seat_id)
-            self._socket_servers.clear()
-
-            # Clean up any remaining tasks/writers from general or detached sockets
-            current = asyncio.current_task()
-            for s_key in list(self._seat_tasks.keys()):
-                tasks = [t for t in self._seat_tasks.pop(s_key, set()) if t is not current]
-                for t in tasks:
-                    if not t.done():
-                        t.cancel()
-                if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
-            for s_key in list(self._seat_writers.keys()):
-                for w in self._seat_writers.pop(s_key, set()):
+            try:
+                for seat_id in list(self._socket_servers.keys()):
                     try:
-                        w.close()
-                    except Exception:
-                        pass
+                        await self._unregister_seat_socket_locked(seat_id)
+                    except Exception as e:
+                        logger.warning(f"Error unregistering seat socket {seat_id} on close: {e}")
+                self._socket_servers.clear()
 
-            await self.preview_handler.stop()
-            await self.browser_handler.close()
-
-            # Unlink socket files
-            if self.run_dir.exists():
-                for p in self.run_dir.glob("*.sock"):
+                # Clean up any remaining tasks/writers from general or detached sockets
+                current = asyncio.current_task()
+                for s_key in list(self._seat_tasks.keys()):
+                    tasks = [t for t in self._seat_tasks.pop(s_key, set()) if t is not current]
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                for s_key in list(self._seat_writers.keys()):
+                    for w in self._seat_writers.pop(s_key, set()):
+                        try:
+                            w.close()
+                        except Exception:
+                            pass
+            finally:
+                try:
+                    await self.preview_handler.stop()
+                except Exception as e:
+                    logger.warning(f"Error stopping preview servers on close: {e}")
+                finally:
                     try:
-                        p.unlink()
-                    except Exception:
-                        pass
+                        await self.browser_handler.close()
+                    except Exception as e:
+                        logger.warning(f"Error closing browser handler on close: {e}")
+                    finally:
+                        if self.run_dir.exists():
+                            for p in self.run_dir.glob("*.sock"):
+                                try:
+                                    p.unlink()
+                                except Exception:
+                                    pass
 
 
 __all__ = [

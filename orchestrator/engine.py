@@ -41,10 +41,47 @@ from orchestrator.providers import (
     get_provider_adapter,
     parse_tool_arguments,
 )
-from orchestrator.tools import dispatch_tool
+from orchestrator.tools import dispatch_tool, dispatch_tool_async
 from orchestrator.watchdog import Watchdog
 
 logger = logging.getLogger("council.engine")
+
+_ORIG_DISPATCH_TOOL = dispatch_tool
+
+_MEMORY_CHECKPOINT_RE = re.compile(
+    r"<memory_checkpoint>(.*?)</memory_checkpoint>",
+    re.DOTALL | re.IGNORECASE,
+)
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_-]+)(?!(?:\.[A-Za-z0-9_])|[A-Za-z0-9_(/\-])"
+)
+
+
+def _extract_body_mentions(text: str) -> List[str]:
+    """Extract @mentions from prose while ignoring emails, decorators, and code spans."""
+    if not text:
+        return []
+    scrubbed = _FENCED_CODE_RE.sub(" ", text)
+    scrubbed = _INLINE_CODE_RE.sub(" ", scrubbed)
+    return _MENTION_RE.findall(scrubbed)
+
+
+def _strip_memory_checkpoints(text: str) -> Tuple[str, List[str]]:
+    """Strip <memory_checkpoint>...</memory_checkpoint> blocks and return (clean_text, blocks)."""
+    if not text:
+        return "", []
+    blocks: List[str] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        inner = (match.group(1) or "").strip()
+        if inner:
+            blocks.append(inner)
+        return ""
+
+    cleaned = _MEMORY_CHECKPOINT_RE.sub(_collect, text).strip()
+    return cleaned, blocks
 
 
 @dataclass
@@ -93,6 +130,7 @@ class CouncilEngine:
         # Concurrency & roster management locks
         self.roster_lock = asyncio.Lock()
         self._roster_locks: Dict[str, asyncio.Lock] = {}
+        self._closing_locks: Dict[str, asyncio.Lock] = {}
 
         self.context_builder = ContextBuilder(workspace_dir=self.workspace_dir)
         self.watchdog = Watchdog(event_callback=self._handle_watchdog_event)
@@ -100,7 +138,9 @@ class CouncilEngine:
         # Active session runtime tracking
         self._session_tasks: Dict[str, asyncio.Task] = {}
         self._coalesce_queues: Dict[str, Set[str]] = {}
+        self._paused_coalesce_queues: Dict[str, Set[str]] = {}
         self._coalesce_timer_tasks: Dict[str, asyncio.Task] = {}
+        self._flush_tasks: Dict[str, Set[asyncio.Task]] = {}
         self._pause_events: Dict[str, asyncio.Event] = {}
         self._current_wave_ids: Dict[str, int] = {}
         self._active_wave_locks: Dict[str, asyncio.Lock] = {}
@@ -112,6 +152,31 @@ class CouncilEngine:
         self._queued_state_tasks: Dict[Tuple[str, str], asyncio.Task] = {}
         self._pending_wave_flushes: Dict[str, int] = {}
         self._wave_posted_seats: Dict[Tuple[str, int], Set[str]] = {}
+        self._wave_ineligible_close_seats: Dict[Tuple[str, int], Set[str]] = {}
+        self._handoff_in_progress: Set[str] = set()
+        self._budget_paused_notified: Set[str] = set()
+
+    def _get_closing_lock(self, session_id: str) -> asyncio.Lock:
+        """Return the per-session lock protecting CLOSING_WINDOW state transitions."""
+        if session_id not in self._closing_locks:
+            self._closing_locks[session_id] = asyncio.Lock()
+        return self._closing_locks[session_id]
+
+    def _track_flush_task(self, session_id: str, coro: Any) -> asyncio.Task:
+        """Create and track a background wave-flush task for clean session cancellation."""
+        task = asyncio.create_task(coro)
+        bucket = self._flush_tasks.setdefault(session_id, set())
+        bucket.add(task)
+
+        def _cleanup(done_task: asyncio.Task, sid: str = session_id) -> None:
+            tasks = self._flush_tasks.get(sid)
+            if tasks is not None:
+                tasks.discard(done_task)
+                if not tasks:
+                    self._flush_tasks.pop(sid, None)
+
+        task.add_done_callback(_cleanup)
+        return task
 
     def _pending_waves_count(self, session_id: str) -> int:
         """Count queued seats, in-flight wave flushes, and active debounce timers."""
@@ -121,22 +186,107 @@ class CouncilEngine:
         has_timer = 1 if (timer is not None and not timer.done()) else 0
         return queued + flushes + has_timer
 
+    def prune_session_state(self, session_id: str, keep_wave_count: bool = True) -> None:
+        """Prune per-session runtime dictionaries after teardown/shutdown."""
+        self._coalesce_queues.pop(session_id, None)
+        self._paused_coalesce_queues.pop(session_id, None)
+        self._pending_wave_flushes.pop(session_id, None)
+        self._pause_events.pop(session_id, None)
+        self._closing_states.pop(session_id, None)
+        self._handoff_in_progress.discard(session_id)
+        self._budget_paused_notified.discard(session_id)
+        self._flush_tasks.pop(session_id, None)
+        self._session_tasks.pop(session_id, None)
+        self._coalesce_timer_tasks.pop(session_id, None)
+
+        for key in [k for k in list(self._wave_posted_seats.keys()) if k[0] == session_id]:
+            self._wave_posted_seats.pop(key, None)
+        for key in [k for k in list(self._wave_ineligible_close_seats.keys()) if k[0] == session_id]:
+            self._wave_ineligible_close_seats.pop(key, None)
+
+        wave_lock = self._active_wave_locks.get(session_id)
+        if wave_lock is None or not wave_lock.locked():
+            self._active_wave_locks.pop(session_id, None)
+        roster_lock = self._roster_locks.get(session_id)
+        if roster_lock is None or not roster_lock.locked():
+            self._roster_locks.pop(session_id, None)
+        closing_lock = self._closing_locks.get(session_id)
+        if closing_lock is None or not closing_lock.locked():
+            self._closing_locks.pop(session_id, None)
+
+        if not keep_wave_count:
+            self._current_wave_ids.pop(session_id, None)
+            self._removed_seats.pop(session_id, None)
+
+    async def cancel_session_tasks(self, session_id: str) -> None:
+        """Cancel and await all active/queued/timer/flush tasks for a session."""
+        to_await: List[asyncio.Task] = []
+
+        sess_task = self._session_tasks.pop(session_id, None)
+        if sess_task is not None and not sess_task.done():
+            sess_task.cancel()
+            to_await.append(sess_task)
+
+        timer_task = self._coalesce_timer_tasks.pop(session_id, None)
+        if timer_task is not None and not timer_task.done():
+            timer_task.cancel()
+            to_await.append(timer_task)
+
+        for flush_task in list(self._flush_tasks.pop(session_id, set())):
+            if flush_task is not None and not flush_task.done():
+                flush_task.cancel()
+                to_await.append(flush_task)
+
+        for key in [k for k in list(self._active_seat_tasks.keys()) if k[0] == session_id]:
+            t = self._active_seat_tasks.pop(key, None)
+            if t is not None and not t.done():
+                t.cancel()
+                to_await.append(t)
+
+        for key in [k for k in list(self._queued_state_tasks.keys()) if k[0] == session_id]:
+            t = self._queued_state_tasks.pop(key, None)
+            if t is not None and not t.done():
+                t.cancel()
+                to_await.append(t)
+
+        if to_await:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*to_await, return_exceptions=True),
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
+
+        self.prune_session_state(session_id, keep_wave_count=True)
+
     async def shutdown(self) -> None:
-        """Cancel pending coalesce timers and active seat turn tasks cleanly."""
-        for task in list(self._coalesce_timer_tasks.values()):
-            if not task.done():
-                task.cancel()
+        """Cancel and await all pending timers, flush tasks, and active seat turn tasks cleanly."""
+        session_ids: Set[str] = set()
+        session_ids.update(self._session_tasks.keys())
+        session_ids.update(self._coalesce_timer_tasks.keys())
+        session_ids.update(self._flush_tasks.keys())
+        session_ids.update(self._coalesce_queues.keys())
+        session_ids.update(self._paused_coalesce_queues.keys())
+        session_ids.update(self._pause_events.keys())
+        session_ids.update(self._closing_states.keys())
+        session_ids.update(self._active_wave_locks.keys())
+        session_ids.update(self._roster_locks.keys())
+        session_ids.update(self._closing_locks.keys())
+        session_ids.update(self._current_wave_ids.keys())
+        session_ids.update(self._removed_seats.keys())
+        session_ids.update(k[0] for k in self._active_seat_tasks.keys())
+        session_ids.update(k[0] for k in self._queued_state_tasks.keys())
+
+        for sid in list(session_ids):
+            await self.cancel_session_tasks(sid)
+            self.prune_session_state(sid, keep_wave_count=False)
+
         self._coalesce_timer_tasks.clear()
-
-        for task in list(self._active_seat_tasks.values()):
-            if not task.done():
-                task.cancel()
         self._active_seat_tasks.clear()
-
-        for task in list(self._queued_state_tasks.values()):
-            if not task.done():
-                task.cancel()
         self._queued_state_tasks.clear()
+        self._flush_tasks.clear()
+        self._session_tasks.clear()
 
     def get_roster_lock(self, session_id: Optional[str] = None) -> asyncio.Lock:
         """Return the roster lock for a session or the default engine roster lock."""
@@ -197,36 +347,97 @@ class CouncilEngine:
         self._removed_seats.setdefault(session_id, set()).add(clean_id)
         if session_id in self._coalesce_queues:
             self._coalesce_queues[session_id].discard(clean_id)
+        if session_id in self._paused_coalesce_queues:
+            self._paused_coalesce_queues[session_id].discard(clean_id)
+        q_task = self._queued_state_tasks.pop((session_id, clean_id), None)
+        if q_task and not q_task.done():
+            q_task.cancel()
         task = self._active_seat_tasks.get((session_id, clean_id))
         if task and not task.done():
             task.cancel()
 
     async def remove_seat(self, session_id: str, seat_id: str, reason: str = "") -> Dict[str, Any]:
-        """Hot-remove a seat: cancel active task, set status='REMOVED', unlink socket."""
+        """Hot-remove a seat: cancel active task, kill sandbox processes, set status='REMOVED', unlink socket."""
         clean_id = seat_id.lstrip("@")
         async with self.get_roster_lock(session_id):
+            to_await: List[asyncio.Task] = []
+            q_task = self._queued_state_tasks.pop((session_id, clean_id), None)
+            if q_task and not q_task.done():
+                q_task.cancel()
+                to_await.append(q_task)
+            active_task = self._active_seat_tasks.get((session_id, clean_id))
+            if active_task and not active_task.done():
+                active_task.cancel()
+                to_await.append(active_task)
+
             self.mark_seat_removed(session_id, clean_id)
+
+            if to_await:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*to_await, return_exceptions=True),
+                        timeout=1.5,
+                    )
+                except Exception:
+                    pass
 
             if hasattr(self.storage, "soft_remove_seat"):
                 await self._storage_call(self.storage.soft_remove_seat, clean_id, session_id=session_id)
             elif hasattr(self.storage, "async_update_seat_state"):
                 await self.storage.async_update_seat_state(clean_id, "PARKED", session_id=session_id)
 
-            if hasattr(self, "ipc_broker") and self.ipc_broker and hasattr(self.ipc_broker, "unregister_seat_socket"):
+            if hasattr(self, "sandbox_runner") and self.sandbox_runner and hasattr(self.sandbox_runner, "kill_seat_processes"):
                 try:
-                    self.ipc_broker.unregister_seat_socket(session_id, clean_id)
+                    res = self.sandbox_runner.kill_seat_processes(session_id, clean_id)
+                    if inspect.isawaitable(res):
+                        await res
                 except Exception as e:
-                    logger.error(f"Error unregistering socket for {clean_id}: {e}")
+                    logger.error(f"Error killing sandbox processes for {clean_id}: {e}")
+
+            if hasattr(self, "ipc_broker") and self.ipc_broker:
+                preview_handler = getattr(self.ipc_broker, "preview_handler", None)
+                if preview_handler and hasattr(preview_handler, "stop"):
+                    try:
+                        sig = inspect.signature(preview_handler.stop)
+                        if "seat_id" in sig.parameters:
+                            stop_res = preview_handler.stop(seat_id=clean_id)
+                            if inspect.isawaitable(stop_res):
+                                await stop_res
+                    except Exception as e:
+                        logger.debug(f"Error stopping preview server for {clean_id}: {e}")
+
+                if hasattr(self.ipc_broker, "unregister_seat_socket"):
+                    try:
+                        res = self.ipc_broker.unregister_seat_socket(session_id, clean_id)
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception as e:
+                        logger.error(f"Error unregistering socket for {clean_id}: {e}")
 
             # Check if closing window pending seats need updating
-            closing_state = self._closing_states.get(session_id)
-            if closing_state:
-                closing_state.pending_seat_ids.discard(clean_id)
-                closing_state.agreed_seat_ids.discard(clean_id)
-                all_seats = await self._list_seats(session_id)
-                active_seats = [s for s in all_seats if not self.is_seat_removed(session_id, getattr(s, "id", ""))]
-                if len(closing_state.pending_seat_ids) == 0 and len(closing_state.agreed_seat_ids) >= len(active_seats) and len(active_seats) > 0:
-                    await self._complete_handoff(session_id, closing_state)
+            async with self._get_closing_lock(session_id):
+                closing_state = self._closing_states.get(session_id)
+                if closing_state:
+                    closing_state.pending_seat_ids.discard(clean_id)
+                    closing_state.agreed_seat_ids.discard(clean_id)
+                    all_seats = await self._list_seats(session_id)
+                    active_id_set = {
+                        getattr(s, "id", "")
+                        for s in all_seats
+                        if getattr(s, "id", "")
+                        and getattr(s, "status", "ACTIVE") != "REMOVED"
+                        and not self.is_seat_removed(session_id, getattr(s, "id", ""))
+                    }
+                    closing_state.pending_seat_ids.intersection_update(active_id_set)
+                    agreed_active = closing_state.agreed_seat_ids & active_id_set
+                    if (
+                        len(active_id_set) > 0
+                        and len(closing_state.pending_seat_ids) == 0
+                        and len(agreed_active) >= len(active_id_set)
+                    ):
+                        await self._complete_handoff(session_id, closing_state)
+                    elif len(active_id_set) == 0:
+                        self._closing_states.pop(session_id, None)
 
             ev = await self._log_event(
                 session_id=session_id,
@@ -250,11 +461,31 @@ class CouncilEngine:
     # -----------------------------------------------------------------------
 
     async def start_session(self, session_id: str) -> bool:
-        """Start or unpause a council session."""
+        """Start, resume, or unpause a council session."""
         session = await self._get_session(session_id)
         if not session:
             logger.error(f"Cannot start session {session_id}: not found in storage.")
             return False
+
+        prev_status = getattr(session, "status", "PAUSED")
+        if prev_status in ("COMPLETED", "TERMINATED", "AWAITING_REVIEW"):
+            logger.warning(f"Cannot start session {session_id}: status is terminal/review ({prev_status}).")
+            return False
+
+        current_cost = float(getattr(session, "total_cost_usd", 0.0) or 0.0)
+        budget_limit = float(getattr(session, "budget_limit_usd", 10.0) or 0.0)
+        if not self.watchdog.check_budget_limit(current_cost, budget_limit):
+            if session_id in self._pause_events:
+                self._pause_events[session_id].clear()
+            if prev_status != "BUDGET_PAUSED":
+                await self.watchdog.evaluate(session_id, self.storage)
+                self._budget_paused_notified.add(session_id)
+            else:
+                await self._sync_budget_paused_state(session_id, current_cost, budget_limit)
+            return False
+
+        self._budget_paused_notified.discard(session_id)
+        self._handoff_in_progress.discard(session_id)
 
         # Ensure pause event is set
         if session_id not in self._pause_events:
@@ -271,6 +502,13 @@ class CouncilEngine:
         # Initialize wave counter
         if session_id not in self._current_wave_ids:
             self._current_wave_ids[session_id] = 0
+
+        # Re-arm any coalesced wakes preserved across pause_session
+        paused_queued = self._paused_coalesce_queues.pop(session_id, set())
+        if paused_queued:
+            valid_paused = {sid for sid in paused_queued if sid and not self.is_seat_removed(session_id, sid)}
+            if valid_paused:
+                self._coalesce_queues.setdefault(session_id, set()).update(valid_paused)
 
         # Check if session needs Tick-0 Blind Opening
         events = await self._get_events(session_id)
@@ -289,22 +527,39 @@ class CouncilEngine:
             ]
             # Queue all active seats to wake in parallel with empty board
             self._coalesce_queues.setdefault(session_id, set()).update(all_seat_ids)
-            asyncio.create_task(self._flush_coalesced_wave(session_id))
+            self._track_flush_task(session_id, self._flush_coalesced_wave(session_id))
+        elif self._coalesce_queues.get(session_id):
+            timer = self._coalesce_timer_tasks.get(session_id)
+            if timer is None or timer.done():
+                self._track_flush_task(session_id, self._flush_coalesced_wave(session_id))
         else:
-            # If already running or resumed, check watchdog
-            await self._run_watchdog(session_id)
+            # Explicit resume/reopen with no queued seats: defer quiet-room park so session stays RUNNING
+            logger.debug(f"Session {session_id} started/resumed cleanly (prev_status={prev_status}); deferring quiet-room park.")
 
         return True
 
     async def pause_session(self, session_id: str) -> None:
-        """Pause a running council session."""
+        """Pause a running council session and preserve pending wakes cleanly."""
         if session_id in self._pause_events:
             self._pause_events[session_id].clear()
 
         # Cancel any pending coalesce timer
-        if session_id in self._coalesce_timer_tasks:
-            self._coalesce_timer_tasks[session_id].cancel()
-            self._coalesce_timer_tasks.pop(session_id, None)
+        timer = self._coalesce_timer_tasks.pop(session_id, None)
+        if timer and not timer.done():
+            timer.cancel()
+
+        # Cancel any pending QUEUED state writes for this session
+        for key in [k for k in list(self._queued_state_tasks.keys()) if k[0] == session_id]:
+            q_task = self._queued_state_tasks.pop(key, None)
+            if q_task and not q_task.done():
+                q_task.cancel()
+
+        # Clear _coalesce_queues so pending_waves_count drops to 0 while paused, preserving for resume
+        queued = self._coalesce_queues.pop(session_id, set())
+        if queued:
+            valid_queued = {sid for sid in queued if sid and not self.is_seat_removed(session_id, sid)}
+            if valid_queued:
+                self._paused_coalesce_queues.setdefault(session_id, set()).update(valid_queued)
 
         await self._update_session_status(session_id, "PAUSED")
         await self._broadcast({"type": "SESSION_STATUS", "session_id": session_id, "status": "PAUSED"})
@@ -312,34 +567,94 @@ class CouncilEngine:
 
     async def step_session(self, session_id: str, count: int = 1) -> None:
         """Execute a fixed number of waves and pause."""
+        if count <= 0:
+            return
         session = await self._get_session(session_id)
         if not session:
             return
 
+        prev_status = getattr(session, "status", "PAUSED")
+        if prev_status in ("COMPLETED", "TERMINATED", "AWAITING_REVIEW"):
+            return
+
+        current_cost = float(getattr(session, "total_cost_usd", 0.0) or 0.0)
+        budget_limit = float(getattr(session, "budget_limit_usd", 10.0) or 0.0)
+        if not self.watchdog.check_budget_limit(current_cost, budget_limit):
+            if prev_status != "BUDGET_PAUSED":
+                await self.watchdog.evaluate(session_id, self.storage)
+                self._budget_paused_notified.add(session_id)
+            else:
+                await self._sync_budget_paused_state(session_id, current_cost, budget_limit)
+            return
+
+        self._budget_paused_notified.discard(session_id)
         if session_id not in self._pause_events:
             self._pause_events[session_id] = asyncio.Event()
         self._pause_events[session_id].set()
 
+        # Cancel any pending debounce timer and re-arm paused wakes for stepping
+        timer = self._coalesce_timer_tasks.pop(session_id, None)
+        if timer and not timer.done():
+            timer.cancel()
+        paused_queued = self._paused_coalesce_queues.pop(session_id, set())
+        if paused_queued:
+            self._coalesce_queues.setdefault(session_id, set()).update(paused_queued)
+
         lock = self._active_wave_locks.setdefault(session_id, asyncio.Lock())
         await self._update_session_status(session_id, "RUNNING")
-        for _ in range(count):
-            async with lock:
-                queued_seats = [
-                    sid for sid in self._coalesce_queues.get(session_id, set())
-                    if not self.is_seat_removed(session_id, sid)
-                ]
-                if not queued_seats:
-                    # If no queued seats, wake all active parked seats
-                    seats = await self._list_seats(session_id)
-                    queued_seats = [
-                        getattr(s, "id", "")
-                        for s in seats
-                        if getattr(s, "id", "") and not self.is_seat_removed(session_id, getattr(s, "id", ""))
-                    ]
 
-                self._coalesce_queues.pop(session_id, None)
-                if queued_seats:
-                    await self._execute_wave(session_id, queued_seats)
+        held_pending = False
+        if count > 1:
+            self._pending_wave_flushes[session_id] = self._pending_wave_flushes.get(session_id, 0) + 1
+            held_pending = True
+
+        try:
+            for wave_idx in range(count):
+                if wave_idx > 0:
+                    cur_sess = await self._get_session(session_id)
+                    cur_status = getattr(cur_sess, "status", "RUNNING") if cur_sess else "TERMINATED"
+                    if cur_status in ("PAUSED", "BUDGET_PAUSED", "QUIET_PARKED", "COMPLETED", "AWAITING_REVIEW", "TERMINATED"):
+                        break
+                    if cur_sess and not self.watchdog.check_budget_limit(
+                        float(getattr(cur_sess, "total_cost_usd", 0.0) or 0.0),
+                        float(getattr(cur_sess, "budget_limit_usd", 10.0) or 0.0),
+                    ):
+                        break
+
+                if held_pending and wave_idx == count - 1:
+                    rem = self._pending_wave_flushes.get(session_id, 1) - 1
+                    if rem <= 0:
+                        self._pending_wave_flushes.pop(session_id, None)
+                    else:
+                        self._pending_wave_flushes[session_id] = rem
+                    held_pending = False
+
+                async with lock:
+                    queued_seats = [
+                        sid for sid in self._coalesce_queues.get(session_id, set())
+                        if not self.is_seat_removed(session_id, sid)
+                    ]
+                    if not queued_seats:
+                        # If no queued seats, wake all active parked seats
+                        seats = await self._list_seats(session_id)
+                        queued_seats = [
+                            getattr(s, "id", "")
+                            for s in seats
+                            if getattr(s, "id", "")
+                            and getattr(s, "status", "ACTIVE") != "REMOVED"
+                            and not self.is_seat_removed(session_id, getattr(s, "id", ""))
+                        ]
+
+                    self._coalesce_queues.pop(session_id, None)
+                    if queued_seats:
+                        await self._execute_wave(session_id, queued_seats)
+        finally:
+            if held_pending:
+                rem = self._pending_wave_flushes.get(session_id, 1) - 1
+                if rem <= 0:
+                    self._pending_wave_flushes.pop(session_id, None)
+                else:
+                    self._pending_wave_flushes[session_id] = rem
 
         latest_session = await self._get_session(session_id)
         latest_status = getattr(latest_session, "status", "RUNNING") if latest_session else "RUNNING"
@@ -355,10 +670,24 @@ class CouncilEngine:
         
         Wakes strictly the target seat without posting to the board.
         """
-        clean_target = target_seat_id.lstrip("@")
-        if self.is_seat_removed(session_id, clean_target):
-            logger.warning(f"send_user_dm blocked by Bounce Guard: {clean_target} is REMOVED.")
+        seats = await self._list_seats(session_id)
+        seat_infos = [self._to_seat_info(s) for s in seats]
+        clean_target = self._resolve_seat_id(target_seat_id, seat_infos)
+        if not clean_target or self.is_seat_removed(session_id, clean_target):
+            logger.warning(f"send_user_dm blocked by Bounce Guard: {clean_target or target_seat_id} is REMOVED.")
             return
+
+        session = await self._get_session(session_id)
+        if session and getattr(session, "status", "RUNNING") == "QUIET_PARKED":
+            if self.watchdog.check_budget_limit(
+                float(getattr(session, "total_cost_usd", 0.0) or 0.0),
+                float(getattr(session, "budget_limit_usd", 10.0) or 0.0),
+            ):
+                if session_id not in self._pause_events:
+                    self._pause_events[session_id] = asyncio.Event()
+                self._pause_events[session_id].set()
+                await self._update_session_status(session_id, "RUNNING")
+                await self._broadcast({"type": "SESSION_STATUS", "session_id": session_id, "status": "RUNNING"})
 
         payload = {"message": message, "from": "Observer"}
         event = await self._log_event(
@@ -390,6 +719,21 @@ class CouncilEngine:
     ) -> None:
         """Broadcast message from Observer to the public council board."""
         mentions = mentions or []
+        seats = await self._list_seats(session_id)
+        seat_infos = [self._to_seat_info(s) for s in seats]
+
+        session = await self._get_session(session_id)
+        if session and getattr(session, "status", "RUNNING") == "QUIET_PARKED":
+            if self.watchdog.check_budget_limit(
+                float(getattr(session, "total_cost_usd", 0.0) or 0.0),
+                float(getattr(session, "budget_limit_usd", 10.0) or 0.0),
+            ):
+                if session_id not in self._pause_events:
+                    self._pause_events[session_id] = asyncio.Event()
+                self._pause_events[session_id].set()
+                await self._update_session_status(session_id, "RUNNING")
+                await self._broadcast({"type": "SESSION_STATUS", "session_id": session_id, "status": "RUNNING"})
+
         payload = {"message": message, "mentions": mentions, "from": "Observer"}
         event = await self._log_event(
             session_id=session_id,
@@ -409,20 +753,24 @@ class CouncilEngine:
         })
 
         # Routing: mentions determine wake targets (filtered for active seats)
-        if not mentions or "@all" in mentions:
-            seats = await self._list_seats(session_id)
+        has_all = any(str(m).strip().lower() in ("@all", "all") for m in mentions)
+        if not mentions or has_all:
             all_ids = [
                 getattr(s, "id", "")
                 for s in seats
-                if getattr(s, "id", "") and not self.is_seat_removed(session_id, getattr(s, "id", ""))
+                if getattr(s, "id", "")
+                and getattr(s, "status", "ACTIVE") != "REMOVED"
+                and not self.is_seat_removed(session_id, getattr(s, "id", ""))
             ]
             self.queue_seat_wake(session_id, all_ids)
         else:
-            clean_targets = [
-                m.lstrip("@")
-                for m in mentions
-                if m and not self.is_seat_removed(session_id, m.lstrip("@"))
-            ]
+            clean_targets: List[str] = []
+            for m in mentions:
+                if not m:
+                    continue
+                resolved = self._resolve_seat_id(m, seat_infos)
+                if resolved and not self.is_seat_removed(session_id, resolved) and resolved not in clean_targets:
+                    clean_targets.append(resolved)
             self.queue_seat_wake(session_id, clean_targets)
 
     # -----------------------------------------------------------------------
@@ -436,9 +784,9 @@ class CouncilEngine:
         """
         clean_ids = []
         for s in seat_ids:
-            if not s or s == "@all":
+            if not s or str(s).strip().lower() in ("@all", "all"):
                 continue
-            clean_s = s.lstrip("@")
+            clean_s = str(s).strip().lstrip("@")
             if self.is_seat_removed(session_id, clean_s):
                 logger.info(f"Bounce Guard: seat '{clean_s}' is REMOVED; skipping wake.")
                 continue
@@ -447,14 +795,23 @@ class CouncilEngine:
         if not clean_ids:
             return
 
+        pause_event = self._pause_events.get(session_id)
+        is_paused = pause_event is not None and not pause_event.is_set()
+        if is_paused:
+            self._paused_coalesce_queues.setdefault(session_id, set()).update(clean_ids)
+            return
+
         if session_id not in self._coalesce_queues:
             self._coalesce_queues[session_id] = set()
 
         self._coalesce_queues[session_id].update(clean_ids)
 
-        # Mark seats as QUEUED in storage & UI (tracked to prevent out-of-order overwrites)
+        # Mark non-running seats as QUEUED in storage & UI (never clobber active THINKING/EXECUTING seats mid-wave)
         for sid in clean_ids:
             key = (session_id, sid)
+            active_task = self._active_seat_tasks.get(key)
+            if active_task is not None and not active_task.done():
+                continue
             prev_task = self._queued_state_tasks.get(key)
             if prev_task and not prev_task.done():
                 prev_task.cancel()
@@ -501,6 +858,10 @@ class CouncilEngine:
                 if pause_event and not pause_event.is_set():
                     return
 
+                session = await self._get_session(session_id)
+                if session and getattr(session, "status", "RUNNING") in ("PAUSED", "BUDGET_PAUSED", "QUIET_PARKED", "COMPLETED", "AWAITING_REVIEW", "TERMINATED"):
+                    return
+
                 raw_seats = list(self._coalesce_queues.pop(session_id, set()))
                 seats_to_wake = []
                 for sid in raw_seats:
@@ -523,6 +884,12 @@ class CouncilEngine:
     # Wave & Seat Turn Execution
     # -----------------------------------------------------------------------
 
+    def _mark_wave_seat_ineligible(self, session_id: str, wave_id: int, seat_id: str) -> None:
+        """Mark a seat as ineligible for silent closing-window concurrence in this wave."""
+        bucket = self._wave_ineligible_close_seats.get((session_id, wave_id))
+        if bucket is not None:
+            bucket.add(seat_id)
+
     async def _execute_wave(self, session_id: str, seat_ids: List[str]) -> None:
         """Execute a wave of parallel seat turns with concurrency control."""
         # Filter active seats only
@@ -530,18 +897,18 @@ class CouncilEngine:
         if not active_seat_ids:
             return
 
-        # Check budget limit before firing wave
+        # Check budget limit and session status before firing wave
         session = await self._get_session(session_id)
         if not session:
             return
         status_str = getattr(session, "status", "RUNNING")
-        if status_str in ("BUDGET_PAUSED", "PAUSED", "COMPLETED", "AWAITING_REVIEW", "TERMINATED"):
+        if status_str in ("BUDGET_PAUSED", "PAUSED", "QUIET_PARKED", "COMPLETED", "AWAITING_REVIEW", "TERMINATED"):
             return
 
-        current_cost = getattr(session, "total_cost_usd", 0.0)
-        budget_limit = getattr(session, "budget_limit_usd", 10.0)
+        current_cost = float(getattr(session, "total_cost_usd", 0.0) or 0.0)
+        budget_limit = float(getattr(session, "budget_limit_usd", 10.0) or 0.0)
         if not self.watchdog.check_budget_limit(current_cost, budget_limit):
-            await self.watchdog.evaluate(session_id, self.storage)
+            await self._sync_budget_paused_state(session_id, current_cost, budget_limit)
             return
 
         self._current_wave_ids[session_id] = self._current_wave_ids.get(session_id, 0) + 1
@@ -557,6 +924,7 @@ class CouncilEngine:
 
         # Launch turns in parallel bounded by semaphore
         self._wave_posted_seats[(session_id, wave_id)] = set()
+        self._wave_ineligible_close_seats[(session_id, wave_id)] = set()
         tasks = [
             self._execute_seat_turn_guarded(session_id, sid, wave_id)
             for sid in active_seat_ids
@@ -565,6 +933,7 @@ class CouncilEngine:
             await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             posted_in_wave = self._wave_posted_seats.pop((session_id, wave_id), set())
+            ineligible_in_wave = self._wave_ineligible_close_seats.pop((session_id, wave_id), set())
 
         logger.info(f"Session {session_id}: Finished Wave {wave_id}.")
         await self._broadcast({
@@ -574,51 +943,76 @@ class CouncilEngine:
         })
 
         # Check closing window consensus after wave execution:
-        # Only evaluate silent concurrence in waves strictly AFTER the closing ticket was issued
-        # and only for seats that did not post a new board/whisper message in this wave.
-        closing_state = self._closing_states.get(session_id)
-        if closing_state and wave_id > closing_state.wave_id:
-            sess = await self._get_session(session_id)
-            if sess and getattr(sess, "status", "") == "CLOSING_WINDOW":
-                for sid in active_seat_ids:
-                    if sid in closing_state.pending_seat_ids and sid not in posted_in_wave:
-                        closing_state.agreed_seat_ids.add(sid)
-                        closing_state.pending_seat_ids.discard(sid)
-                all_seats = await self._list_seats(session_id)
-                active_ids_now = {
-                    getattr(s, "id", "")
-                    for s in all_seats
-                    if getattr(s, "id", "") and not self.is_seat_removed(session_id, getattr(s, "id", ""))
-                }
-                for aid in active_ids_now:
-                    if aid not in closing_state.agreed_seat_ids:
-                        closing_state.pending_seat_ids.add(aid)
-                if len(closing_state.pending_seat_ids) == 0 and len(closing_state.agreed_seat_ids) >= len(active_ids_now) and len(active_ids_now) > 0:
-                    await self._complete_handoff(session_id, closing_state)
+        # Only evaluate silent concurrence in waves strictly AFTER the closing ticket was issued,
+        # and NEVER mark errored, tool-step-exhausted, aborted, or posting seats as agreeing.
+        async with self._get_closing_lock(session_id):
+            closing_state = self._closing_states.get(session_id)
+            if closing_state and wave_id > closing_state.wave_id:
+                sess = await self._get_session(session_id)
+                if sess and getattr(sess, "status", "") == "CLOSING_WINDOW":
+                    all_seats = await self._list_seats(session_id)
+                    seat_state_map = {
+                        getattr(s, "id", ""): str(getattr(s, "state", "PARKED")).upper()
+                        for s in all_seats
+                        if getattr(s, "id", "")
+                    }
+                    active_ids_now = {
+                        getattr(s, "id", "")
+                        for s in all_seats
+                        if getattr(s, "id", "")
+                        and getattr(s, "status", "ACTIVE") != "REMOVED"
+                        and not self.is_seat_removed(session_id, getattr(s, "id", ""))
+                    }
+                    for sid in active_seat_ids:
+                        if (
+                            sid in active_ids_now
+                            and sid in closing_state.pending_seat_ids
+                            and sid not in posted_in_wave
+                            and sid not in ineligible_in_wave
+                            and seat_state_map.get(sid) != "ERROR"
+                        ):
+                            closing_state.agreed_seat_ids.add(sid)
+                            closing_state.pending_seat_ids.discard(sid)
+
+                    closing_state.pending_seat_ids.intersection_update(active_ids_now)
+                    for aid in active_ids_now:
+                        if aid not in closing_state.agreed_seat_ids:
+                            closing_state.pending_seat_ids.add(aid)
+
+                    agreed_active = closing_state.agreed_seat_ids & active_ids_now
+                    if (
+                        len(active_ids_now) > 0
+                        and len(closing_state.pending_seat_ids) == 0
+                        and len(agreed_active) >= len(active_ids_now)
+                    ):
+                        await self._complete_handoff(session_id, closing_state)
 
         # Run watchdog evaluation after wave completion
-        pending_waves = self._pending_waves_count(session_id)
-        await self.watchdog.evaluate(session_id, self.storage, pending_waves=pending_waves)
+        await self._run_watchdog(session_id)
 
     async def _execute_seat_turn_guarded(self, session_id: str, seat_id: str, wave_id: int) -> None:
         """Execute a seat turn guarded by concurrency semaphore."""
         if self.is_seat_removed(session_id, seat_id):
             logger.info(f"Skipping turn for removed seat {seat_id} in session {session_id}")
+            self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
             return
 
         current_task = asyncio.current_task()
         if current_task:
             self._active_seat_tasks[(session_id, seat_id)] = current_task
 
-        async with self.semaphore:
-            try:
+        try:
+            async with self.semaphore:
                 await self._execute_seat_turn(session_id, seat_id, wave_id)
-            except asyncio.CancelledError:
-                logger.info(f"Turn for seat {seat_id} cancelled (likely removed mid-session).")
-            except Exception as e:
-                logger.error(f"Error in turn for seat {seat_id} (wave {wave_id}): {e}", exc_info=True)
-                await self._update_seat_state(seat_id, "ERROR", session_id)
-            finally:
+        except asyncio.CancelledError:
+            self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
+            logger.info(f"Turn for seat {seat_id} cancelled (likely removed mid-session).")
+        except Exception as e:
+            self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
+            logger.error(f"Error in turn for seat {seat_id} (wave {wave_id}): {e}", exc_info=True)
+            await self._update_seat_state(seat_id, "ERROR", session_id)
+        finally:
+            if current_task is None or self._active_seat_tasks.get((session_id, seat_id)) is current_task:
                 self._active_seat_tasks.pop((session_id, seat_id), None)
 
     def _resolve_seat_id(self, identifier: str, seat_infos: Sequence[SeatInfo]) -> str:
@@ -635,7 +1029,7 @@ class CouncilEngine:
                 return s.id
         for s in seat_infos:
             dn = (s.display_name or "").strip().lower()
-            if dn and (dn == clean_lower or dn.replace(" ", "_") == clean_lower):
+            if dn and (dn == clean_lower or dn.replace(" ", "_") == clean_lower or dn.replace(" ", "-") == clean_lower):
                 return s.id
         return clean
 
@@ -679,13 +1073,14 @@ class CouncilEngine:
             "wave_id": wave_id,
             "git_head_sha": git_head,
         }
-        if max_context_tokens:
-            try:
-                sig = inspect.signature(self.context_builder.build_prompt_package)
-                if "max_context_tokens" in sig.parameters:
-                    kwargs["max_context_tokens"] = int(max_context_tokens)
-            except (TypeError, ValueError):
-                pass
+        try:
+            sig = inspect.signature(self.context_builder.build_prompt_package)
+            if max_context_tokens and "max_context_tokens" in sig.parameters:
+                kwargs["max_context_tokens"] = int(max_context_tokens)
+            if "exclusive_checkpoint" in sig.parameters:
+                kwargs["exclusive_checkpoint"] = True
+        except (TypeError, ValueError):
+            pass
         return await asyncio.to_thread(self.context_builder.build_prompt_package, **kwargs)
 
     async def _dispatch_tool_async(
@@ -696,7 +1091,7 @@ class CouncilEngine:
         seq_id: int,
         session_id: str,
     ) -> Dict[str, Any]:
-        """Dispatch tool execution off the event loop while staying compatible with sync/async mocks."""
+        """Dispatch tool execution natively async so cancellation propagates to subprocesses."""
         kwargs: Dict[str, Any] = {
             "workspace_dir": self.workspace_dir,
             "seat_id": seat_id,
@@ -706,22 +1101,51 @@ class CouncilEngine:
             "git_ledger": self.git_ledger,
             "seq_id": seq_id,
         }
+        target_fn = dispatch_tool if dispatch_tool is not _ORIG_DISPATCH_TOOL else dispatch_tool_async
         try:
-            sig = inspect.signature(dispatch_tool)
+            sig = inspect.signature(target_fn)
             accepts_kwargs = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
             if accepts_kwargs or "session_id" in sig.parameters:
                 kwargs["session_id"] = session_id
         except (TypeError, ValueError):
-            pass
+            kwargs["session_id"] = session_id
 
-        if inspect.iscoroutinefunction(dispatch_tool):
-            return await dispatch_tool(**kwargs)
-        res = await asyncio.to_thread(dispatch_tool, **kwargs)
+        if inspect.iscoroutinefunction(target_fn):
+            return await target_fn(**kwargs)
+        res = await asyncio.to_thread(target_fn, **kwargs)
         if inspect.isawaitable(res):
             return await res
         return res
+
+    async def _save_seat_checkpoint(
+        self,
+        session_id: str,
+        seat_id: str,
+        latest_seq: int,
+        checkpoint_text: str,
+        target_info: SeatInfo,
+    ) -> None:
+        """Persist rolling memory distillation checkpoint and update in-memory SeatInfo."""
+        logger.info(f"Seat {seat_id} authored rolling memory checkpoint at seq_{latest_seq}")
+        if hasattr(self.storage, "async_update_seat_checkpoint"):
+            await self.storage.async_update_seat_checkpoint(
+                seat_id=seat_id,
+                checkpoint_seq_id=latest_seq,
+                memory_checkpoint_text=checkpoint_text,
+                session_id=session_id,
+            )
+        elif hasattr(self.storage, "update_seat_checkpoint"):
+            await self._storage_call(
+                self.storage.update_seat_checkpoint,
+                seat_id=seat_id,
+                checkpoint_seq_id=latest_seq,
+                memory_checkpoint_text=checkpoint_text,
+                session_id=session_id,
+            )
+        target_info.context_checkpoint_seq_id = latest_seq
+        target_info.memory_checkpoint_text = checkpoint_text
 
     async def _execute_seat_turn(self, session_id: str, seat_id: str, wave_id: int) -> None:
         """Execute a single seat turn supporting multi-step private scratchpad bursts."""
@@ -734,23 +1158,43 @@ class CouncilEngine:
                 pass
 
         if self.is_seat_removed(session_id, seat_id):
+            self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
             return
 
         seat = await self._get_seat(seat_id, session_id)
         if not seat:
+            self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
             logger.error(f"Seat {seat_id} not found in session {session_id}")
             return
 
         if getattr(seat, "status", "ACTIVE") == "REMOVED":
             self.mark_seat_removed(session_id, seat_id)
+            self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
             return
 
-        # Pre-check budget
+        # Pre-check session existence, status, and budget
         session = await self._get_session(session_id)
-        cost_now = getattr(session, "total_cost_usd", 0.0)
-        limit_now = getattr(session, "budget_limit_usd", 10.0)
+        if not session:
+            self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
+            logger.error(f"Session {session_id} not found during turn for seat {seat_id}")
+            return
+
+        init_status = getattr(session, "status", "RUNNING")
+        if init_status in ("PAUSED", "BUDGET_PAUSED", "QUIET_PARKED", "COMPLETED", "AWAITING_REVIEW", "TERMINATED"):
+            if init_status == "BUDGET_PAUSED":
+                await self._sync_budget_paused_state(
+                    session_id,
+                    float(getattr(session, "total_cost_usd", 0.0) or 0.0),
+                    float(getattr(session, "budget_limit_usd", 10.0) or 0.0),
+                )
+            self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
+            return
+
+        cost_now = float(getattr(session, "total_cost_usd", 0.0) or 0.0)
+        limit_now = float(getattr(session, "budget_limit_usd", 10.0) or 0.0)
         if not self.watchdog.check_budget_limit(cost_now, limit_now):
-            await self.watchdog.evaluate(session_id, self.storage)
+            await self._sync_budget_paused_state(session_id, cost_now, limit_now)
+            self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
             return
 
         await self._update_seat_state(seat_id, "THINKING", session_id)
@@ -758,10 +1202,13 @@ class CouncilEngine:
         # Multi-Step Scratchpad Burst Loop
         step = 0
         all_seats = await self._list_seats(session_id)
-        active_seats = [s for s in all_seats if not self.is_seat_removed(session_id, getattr(s, "id", ""))]
-        seat_infos = [self._to_seat_info(s) for s in active_seats]
-        target_info = next((s for s in seat_infos if s.id == seat_id), None)
+        seat_infos = [self._to_seat_info(s) for s in all_seats]
+        target_info = next(
+            (s for s in seat_infos if s.id == seat_id and str(getattr(s, "status", "ACTIVE")).upper() != "REMOVED"),
+            None,
+        )
         if not target_info:
+            self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
             return
 
         objective = getattr(session, "objective", "Sovereign Council Objective")
@@ -781,25 +1228,54 @@ class CouncilEngine:
         nudged_empty = False
         parse_error_streak = 0
         bounce_hits = 0
+        aborted_turn = False
 
         while step < self.max_tool_steps_per_turn and not turn_ended:
             step += 1
 
             if self.is_seat_removed(session_id, seat_id):
+                self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
                 return
 
+            # Check session status and budget on ALL steps (step >= 1)
+            sess_check = await self._get_session(session_id)
+            if not sess_check:
+                self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
+                aborted_turn = True
+                break
+            sess_status = getattr(sess_check, "status", "RUNNING")
+            if sess_status in ("PAUSED", "BUDGET_PAUSED", "QUIET_PARKED", "COMPLETED", "AWAITING_REVIEW", "TERMINATED"):
+                if sess_status == "BUDGET_PAUSED":
+                    await self._sync_budget_paused_state(
+                        session_id,
+                        float(getattr(sess_check, "total_cost_usd", 0.0) or 0.0),
+                        float(getattr(sess_check, "budget_limit_usd", 10.0) or 0.0),
+                    )
+                self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
+                aborted_turn = True
+                break
+            chk_cost = float(getattr(sess_check, "total_cost_usd", 0.0) or 0.0)
+            chk_limit = float(getattr(sess_check, "budget_limit_usd", 10.0) or 0.0)
+            if not self.watchdog.check_budget_limit(chk_cost, chk_limit):
+                await self._sync_budget_paused_state(session_id, chk_cost, chk_limit)
+                self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
+                aborted_turn = True
+                break
+
             if step > 1:
-                sess_check = await self._get_session(session_id)
-                if sess_check:
-                    sess_status = getattr(sess_check, "status", "RUNNING")
-                    if sess_status in ("PAUSED", "BUDGET_PAUSED", "COMPLETED", "AWAITING_REVIEW", "TERMINATED"):
-                        break
-                    if not self.watchdog.check_budget_limit(
-                        getattr(sess_check, "total_cost_usd", 0.0),
-                        getattr(sess_check, "budget_limit_usd", 10.0),
-                    ):
-                        await self.watchdog.evaluate(session_id, self.storage)
-                        break
+                latest_seats = await self._list_seats(session_id)
+                seat_infos = [self._to_seat_info(s) for s in latest_seats]
+                refreshed_target = next(
+                    (s for s in seat_infos if s.id == seat_id and str(getattr(s, "status", "ACTIVE")).upper() != "REMOVED"),
+                    None,
+                )
+                if not refreshed_target:
+                    self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
+                    return
+                if target_info.context_checkpoint_seq_id > refreshed_target.context_checkpoint_seq_id:
+                    refreshed_target.context_checkpoint_seq_id = target_info.context_checkpoint_seq_id
+                    refreshed_target.memory_checkpoint_text = target_info.memory_checkpoint_text
+                target_info = refreshed_target
 
             # 1. Stale-Turn Protection: Pull latest committed SQLite events right before dispatch
             raw_events = await self._get_events(session_id)
@@ -826,8 +1302,8 @@ class CouncilEngine:
                 config=seat_config,
             )
 
-            # 4. Record token costs
-            await self._record_cost(
+            # 4. Record token costs once; subsequent event logs pass charge_cost=False
+            cost_res = await self._record_cost(
                 session_id=session_id,
                 seat_id=seat_id,
                 cost_usd=response.cost_usd,
@@ -835,12 +1311,45 @@ class CouncilEngine:
                 cached_tokens=response.cached_tokens,
                 output_tokens=response.output_tokens,
             )
+            budget_hit_on_step = bool(isinstance(cost_res, dict) and cost_res.get("is_budget_exceeded"))
 
             if self.is_seat_removed(session_id, seat_id):
+                self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
                 return
 
-            # 5. Handle model thought trace or scratchpad reasoning if provided
-            thought_content = response.thought or (response.content.strip() if response.tool_calls and response.content and response.content.strip() else None)
+            step_cost_logged = False
+
+            def _consume_step_cost_kwargs() -> Dict[str, Any]:
+                nonlocal step_cost_logged
+                if step_cost_logged:
+                    return {}
+                step_cost_logged = True
+                return {
+                    "input_tokens": response.input_tokens,
+                    "cached_tokens": response.cached_tokens,
+                    "output_tokens": response.output_tokens,
+                    "cost_usd": response.cost_usd,
+                    "charge_cost": False,
+                }
+
+            # 5. Strip private <memory_checkpoint> blocks from response.content before public handling
+            raw_content = response.content or ""
+            clean_content, content_ckpts = _strip_memory_checkpoints(raw_content)
+            _, thought_ckpts = _strip_memory_checkpoints(response.thought or "")
+
+            think_ckpts: List[str] = []
+            if response.tool_calls:
+                for tc in response.tool_calls:
+                    if tc.name == "think":
+                        tc_args = parse_tool_arguments(tc.arguments)
+                        _, t_blocks = _strip_memory_checkpoints(str(tc_args.get("content", "")))
+                        think_ckpts.extend(t_blocks)
+
+            all_ckpts = thought_ckpts or content_ckpts or think_ckpts
+            checkpoint_match = "\n".join(all_ckpts).strip() if all_ckpts else None
+
+            # 5a. Log model thought trace or scratchpad reasoning if provided
+            thought_content = response.thought or (clean_content if response.tool_calls and clean_content else None)
             if thought_content:
                 await self._log_event(
                     session_id=session_id,
@@ -849,48 +1358,26 @@ class CouncilEngine:
                     event_type="THOUGHT",
                     visibility="PRIVATE",
                     payload={"content": thought_content},
-                    input_tokens=response.input_tokens,
-                    cached_tokens=response.cached_tokens,
-                    output_tokens=response.output_tokens,
-                    cost_usd=response.cost_usd,
+                    **_consume_step_cost_kwargs(),
                 )
 
-            # 5b. Handle rolling memory distillation checkpoint
-            checkpoint_match = None
-            text_sources = [response.thought or "", response.content or ""]
-            if response.tool_calls:
-                for tc in response.tool_calls:
-                    if tc.name == "think":
-                        tc_args = parse_tool_arguments(tc.arguments)
-                        text_sources.append(str(tc_args.get("content", "")))
+            if content_ckpts:
+                ckpt_blob = "\n".join(f"<memory_checkpoint>{c}</memory_checkpoint>" for c in content_ckpts)
+                if not thought_content or ckpt_blob not in thought_content:
+                    await self._log_event(
+                        session_id=session_id,
+                        wave_id=wave_id,
+                        seat_id=seat_id,
+                        event_type="THOUGHT",
+                        visibility="PRIVATE",
+                        payload={"content": ckpt_blob},
+                        **_consume_step_cost_kwargs(),
+                    )
 
-            for txt in text_sources:
-                m = re.search(r"<memory_checkpoint>(.*?)</memory_checkpoint>", txt, re.DOTALL | re.IGNORECASE)
-                if m:
-                    checkpoint_match = m.group(1).strip()
-                    break
-
+            # 5b. Persist rolling memory distillation checkpoint
             if checkpoint_match:
                 latest_seq = max((e.seq_id for e in events), default=0)
-                logger.info(f"Seat {seat_id} authored rolling memory checkpoint at seq_{latest_seq}")
-                if hasattr(self.storage, "async_update_seat_checkpoint"):
-                    await self.storage.async_update_seat_checkpoint(
-                        seat_id=seat_id,
-                        checkpoint_seq_id=latest_seq,
-                        memory_checkpoint_text=checkpoint_match,
-                        session_id=session_id,
-                    )
-                elif hasattr(self.storage, "update_seat_checkpoint"):
-                    await self._storage_call(
-                        self.storage.update_seat_checkpoint,
-                        seat_id=seat_id,
-                        checkpoint_seq_id=latest_seq,
-                        memory_checkpoint_text=checkpoint_match,
-                        session_id=session_id,
-                    )
-                # Keep in-memory SeatInfo synchronized for subsequent steps in the same turn
-                target_info.context_checkpoint_seq_id = latest_seq
-                target_info.memory_checkpoint_text = checkpoint_match
+                await self._save_seat_checkpoint(session_id, seat_id, latest_seq, checkpoint_match, target_info)
 
             # 6. Process Tool Calls or Content
             if response.tool_calls:
@@ -913,8 +1400,10 @@ class CouncilEngine:
                             event_type="TOOL_RESULT",
                             visibility="PRIVATE",
                             payload={"tool_name": tname, "result": err_payload},
+                            **_consume_step_cost_kwargs(),
                         )
                         if parse_error_streak >= 2:
+                            self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
                             turn_ended = True
                             break
                         continue
@@ -930,12 +1419,45 @@ class CouncilEngine:
                             event_type="THOUGHT",
                             visibility="PRIVATE",
                             payload={"content": targs.get("content", "")},
+                            **_consume_step_cost_kwargs(),
                         )
                         # Continues scratchpad burst!
 
                     # B. Public Board Post via post_board()
                     elif tname == "post_board":
-                        msg = str(targs.get("message", "") or "")
+                        raw_msg = str(targs.get("message", "") or "")
+                        msg, msg_ckpts = _strip_memory_checkpoints(raw_msg)
+                        if msg_ckpts:
+                            msg_ckpt_text = "\n".join(msg_ckpts).strip()
+                            latest_seq = max((e.seq_id for e in events), default=0)
+                            await self._log_event(
+                                session_id=session_id,
+                                wave_id=wave_id,
+                                seat_id=seat_id,
+                                event_type="THOUGHT",
+                                visibility="PRIVATE",
+                                payload={"content": "\n".join(f"<memory_checkpoint>{c}</memory_checkpoint>" for c in msg_ckpts)},
+                                **_consume_step_cost_kwargs(),
+                            )
+                            await self._save_seat_checkpoint(session_id, seat_id, latest_seq, msg_ckpt_text, target_info)
+                            if not msg:
+                                await self._log_event(
+                                    session_id=session_id,
+                                    wave_id=wave_id,
+                                    seat_id=seat_id,
+                                    event_type="TOOL_RESULT",
+                                    visibility="PRIVATE",
+                                    payload={
+                                        "tool_name": "post_board",
+                                        "result": {
+                                            "status": "success",
+                                            "private_only": True,
+                                            "message": "Memory checkpoint recorded privately; no public message remained to post.",
+                                        },
+                                    },
+                                )
+                                continue
+
                         raw_mentions = targs.get("mentions", [])
                         if isinstance(raw_mentions, str):
                             raw_mentions = [raw_mentions] if raw_mentions.strip() else []
@@ -957,6 +1479,7 @@ class CouncilEngine:
                                         "message": "post_board requires a non-empty 'message' string.",
                                     },
                                 },
+                                **_consume_step_cost_kwargs(),
                             )
                             continue
 
@@ -983,10 +1506,16 @@ class CouncilEngine:
                             resolved_mentions.append(resolved_id)
 
                         if not bounce_target:
-                            body_mentions = re.findall(r"@([a-zA-Z0-9_-]+)", msg)
+                            body_mentions = _extract_body_mentions(msg)
                             for bm in body_mentions:
-                                if bm.lower() != "all" and self.is_seat_removed(session_id, bm):
+                                if bm.lower() == "all":
+                                    continue
+                                resolved_bm = self._resolve_seat_id(bm, seat_infos)
+                                if self.is_seat_removed(session_id, bm):
                                     bounce_target = bm
+                                    break
+                                if self.is_seat_removed(session_id, resolved_bm):
+                                    bounce_target = resolved_bm
                                     break
 
                         if bounce_target:
@@ -1006,8 +1535,10 @@ class CouncilEngine:
                                 event_type="TOOL_RESULT",
                                 visibility="PRIVATE",
                                 payload={"tool_name": "post_board", "result": bounce_payload},
+                                **_consume_step_cost_kwargs(),
                             )
                             if bounce_hits >= 2:
+                                self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
                                 turn_ended = True
                                 break
                             continue
@@ -1020,6 +1551,7 @@ class CouncilEngine:
                             visibility="PUBLIC",
                             target_seats=resolved_mentions,
                             payload={"message": msg, "mentions": resolved_mentions},
+                            **_consume_step_cost_kwargs(),
                         )
                         await self._broadcast({
                             "type": "BOARD_POST",
@@ -1067,6 +1599,7 @@ class CouncilEngine:
                                         "message": "whisper requires non-empty 'to_seats' list and 'message' string.",
                                     },
                                 },
+                                **_consume_step_cost_kwargs(),
                             )
                             continue
 
@@ -1103,8 +1636,10 @@ class CouncilEngine:
                                 event_type="TOOL_RESULT",
                                 visibility="PRIVATE",
                                 payload={"tool_name": "whisper", "result": bounce_payload},
+                                **_consume_step_cost_kwargs(),
                             )
                             if bounce_hits >= 2:
+                                self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
                                 turn_ended = True
                                 break
                             continue
@@ -1121,6 +1656,7 @@ class CouncilEngine:
                             visibility="WHISPER",
                             target_seats=active_recipients,
                             payload={"message": msg, "to_seats": active_recipients},
+                            **_consume_step_cost_kwargs(),
                         )
                         await self._broadcast({
                             "type": "WHISPER",
@@ -1139,7 +1675,8 @@ class CouncilEngine:
 
                     # D. Voluntary Silence via pass_turn()
                     elif tname == "pass_turn":
-                        reason = str(targs.get("reason", "") or "")
+                        raw_reason = str(targs.get("reason", "") or "")
+                        reason, _ = _strip_memory_checkpoints(raw_reason)
                         await self._log_event(
                             session_id=session_id,
                             wave_id=wave_id,
@@ -1147,8 +1684,9 @@ class CouncilEngine:
                             event_type="PASS",
                             visibility="PRIVATE",
                             payload={"reason": reason},
+                            **_consume_step_cost_kwargs(),
                         )
-                        await self._handle_seat_passed(session_id, seat_id, reason=reason)
+                        await self._handle_seat_passed(session_id, seat_id, reason=reason, wave_id=wave_id)
                         turn_ended = True
                         break
 
@@ -1161,24 +1699,44 @@ class CouncilEngine:
                             artifacts = []
 
                         if sig_type in ("OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE"):
-                            await self._handle_objective_complete(
+                            res = await self._handle_objective_complete(
                                 session_id=session_id,
                                 seat_id=seat_id,
                                 summary=summary,
                                 artifact_paths=artifacts,
                                 wave_id=wave_id,
                                 signal_type=sig_type,
+                                step_cost_kwargs=_consume_step_cost_kwargs(),
                             )
+                            if res.get("status") != "success":
+                                await self._log_event(
+                                    session_id=session_id,
+                                    wave_id=wave_id,
+                                    seat_id=seat_id,
+                                    event_type="TOOL_RESULT",
+                                    visibility="PRIVATE",
+                                    payload={"tool_name": tname, "result": res},
+                                )
                             turn_ended = True
                             break
 
                         elif sig_type == "OBJECT_TO_CLOSE":
-                            await self._handle_object_to_close(
+                            res = await self._handle_object_to_close(
                                 session_id=session_id,
                                 seat_id=seat_id,
                                 summary=summary,
                                 wave_id=wave_id,
+                                step_cost_kwargs=_consume_step_cost_kwargs(),
                             )
+                            if res.get("status") != "success":
+                                await self._log_event(
+                                    session_id=session_id,
+                                    wave_id=wave_id,
+                                    seat_id=seat_id,
+                                    event_type="TOOL_RESULT",
+                                    visibility="PRIVATE",
+                                    payload={"tool_name": tname, "result": res},
+                                )
                             turn_ended = True
                             break
 
@@ -1189,6 +1747,7 @@ class CouncilEngine:
                                 summary=summary,
                                 artifact_paths=artifacts,
                                 wave_id=wave_id,
+                                step_cost_kwargs=_consume_step_cost_kwargs(),
                             )
                             await self._log_event(
                                 session_id=session_id,
@@ -1215,28 +1774,39 @@ class CouncilEngine:
                                         "message": f"Unknown signal_type '{sig_type}'. Expected OBJECTIVE_COMPLETE, AGREE_TO_CLOSE, OBJECT_TO_CLOSE, or REQUEST_ASSISTANCE.",
                                     },
                                 },
+                                **_consume_step_cost_kwargs(),
                             )
 
                     # F. Workspace & Compute Tools (list_files, read_file, write_file, patch_file, git_inspect, run_command, inspect_image, discover_tools)
                     else:
                         await self._update_seat_state(seat_id, "EXECUTING", session_id)
                         # Log tool invocation
-                        await self._log_event(
+                        tc_ev = await self._log_event(
                             session_id=session_id,
                             wave_id=wave_id,
                             seat_id=seat_id,
                             event_type="TOOL_CALL",
                             visibility="PRIVATE",
                             payload={"tool_name": tname, "arguments": targs},
+                            **_consume_step_cost_kwargs(),
                         )
 
-                        # Execute tool off the event loop
+                        # Execute tool asynchronously so task cancellation aborts running subprocesses immediately
+                        call_seq_id = getattr(tc_ev, "seq_id", None) or (events[-1].seq_id if events else step)
                         tool_res = await self._dispatch_tool_async(
                             seat_id=seat_id,
                             tool_name=tname,
                             arguments=targs,
-                            seq_id=events[-1].seq_id if events else step,
+                            seq_id=call_seq_id,
                             session_id=session_id,
+                        )
+
+                        tool_git_sha = (
+                            tool_res.get("git_commit_sha")
+                            if isinstance(tool_res, dict)
+                            and isinstance(tool_res.get("git_commit_sha"), str)
+                            and tool_res.get("git_commit_sha")
+                            else None
                         )
 
                         # Log tool result
@@ -1247,20 +1817,57 @@ class CouncilEngine:
                             event_type="TOOL_RESULT",
                             visibility="PRIVATE",
                             payload={"tool_name": tname, "result": tool_res},
+                            git_commit_sha=tool_git_sha,
                         )
+
+                        if tool_git_sha and isinstance(tool_res, dict) and tool_res.get("status") != "error":
+                            edit_path = str(tool_res.get("path") or targs.get("path") or "")
+                            edit_scope = str(tool_res.get("scope") or targs.get("scope") or "shared")
+                            commit_msg = f"{tname} committed {edit_path}".strip()
+                            git_ev = await self._log_event(
+                                session_id=session_id,
+                                wave_id=wave_id,
+                                seat_id=seat_id,
+                                event_type="GIT_COMMIT",
+                                visibility="PUBLIC",
+                                payload={
+                                    "git_commit_sha": tool_git_sha,
+                                    "tool_name": tname,
+                                    "scope": edit_scope,
+                                    "path": edit_path,
+                                    "message": commit_msg,
+                                },
+                                git_commit_sha=tool_git_sha,
+                            )
+                            await self._broadcast({
+                                "type": "GIT_COMMIT",
+                                "session_id": session_id,
+                                "seat_id": seat_id,
+                                "git_commit_sha": tool_git_sha,
+                                "scope": edit_scope,
+                                "path": edit_path,
+                                "message": commit_msg,
+                                "seq_id": getattr(git_ev, "seq_id", 0),
+                            })
 
                         await self._update_seat_state(seat_id, "THINKING", session_id)
 
             else:
                 # No tool calls made; model emitted plain text (or empty response)
-                content = (response.content or "").strip()
+                content = clean_content
                 if content:
-                    # Check bounce guard for raw post mentions
-                    body_mentions = re.findall(r"@([a-zA-Z0-9_-]+)", content)
+                    # Check bounce guard for raw post mentions (ignoring emails/decorators/code)
+                    body_mentions = _extract_body_mentions(content)
                     bounce_target = None
                     for bm in body_mentions:
-                        if bm.lower() != "all" and self.is_seat_removed(session_id, bm):
+                        if bm.lower() == "all":
+                            continue
+                        resolved_bm = self._resolve_seat_id(bm, seat_infos)
+                        if self.is_seat_removed(session_id, bm):
                             bounce_target = bm
+                            break
+                        if self.is_seat_removed(session_id, resolved_bm):
+                            bounce_target = resolved_bm
                             break
 
                     if bounce_target:
@@ -1279,7 +1886,9 @@ class CouncilEngine:
                             event_type="TOOL_RESULT",
                             visibility="PRIVATE",
                             payload={"tool_name": "post_board", "result": bounce_payload},
+                            **_consume_step_cost_kwargs(),
                         )
+                        self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
                         turn_ended = True
                     else:
                         # Honor explicit @seat_id mentions in pure prose when valid active peers are targeted
@@ -1300,6 +1909,7 @@ class CouncilEngine:
                             visibility="PUBLIC",
                             target_seats=explicit_targets,
                             payload={"message": content, "mentions": explicit_targets},
+                            **_consume_step_cost_kwargs(),
                         )
                         await self._broadcast({
                             "type": "BOARD_POST",
@@ -1318,6 +1928,10 @@ class CouncilEngine:
                             all_peer_ids = [s.id for s in seat_infos if s.id != seat_id and not self.is_seat_removed(session_id, s.id)]
                             self.queue_seat_wake(session_id, all_peer_ids)
                         turn_ended = True
+                elif content_ckpts or thought_content:
+                    # Purely private memory checkpoint / thought step: handled privately without public broadcast
+                    self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
+                    turn_ended = True
                 else:
                     # Empty response (neither tool calls nor prose): nudge at most once, then park cleanly
                     if not nudged_empty and step < self.max_tool_steps_per_turn:
@@ -1331,6 +1945,7 @@ class CouncilEngine:
                             payload={
                                 "content": "Your previous response contained no text and no tool calls. Invoke a tool (e.g. post_board, write_file, run_command, signal_coordinator, or pass_turn) to act or park."
                             },
+                            **_consume_step_cost_kwargs(),
                         )
                     else:
                         await self._log_event(
@@ -1340,11 +1955,31 @@ class CouncilEngine:
                             event_type="PASS",
                             visibility="PRIVATE",
                             payload={"reason": "Empty model response; parking gracefully."},
+                            **_consume_step_cost_kwargs(),
                         )
                         turn_ended = True
 
-        # Transition cleanly to Zero-Token Parked state
-        await self._update_seat_state(seat_id, "PARKED", session_id)
+            if budget_hit_on_step:
+                await self._sync_budget_paused_state(
+                    session_id,
+                    cost_res.get("total_cost_usd"),
+                    cost_res.get("budget_limit_usd"),
+                )
+                self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
+                aborted_turn = True
+                break
+
+        if not turn_ended or aborted_turn:
+            self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
+
+        # Transition cleanly to Zero-Token Parked state (or QUEUED if already queued for next wave)
+        if not self.is_seat_removed(session_id, seat_id):
+            next_state = "PARKED"
+            if seat_id in self._coalesce_queues.get(session_id, set()):
+                sess_now = await self._get_session(session_id)
+                if sess_now and getattr(sess_now, "status", "RUNNING") in ("RUNNING", "CLOSING_WINDOW"):
+                    next_state = "QUEUED"
+            await self._update_seat_state(seat_id, next_state, session_id)
 
     # -----------------------------------------------------------------------
     # 1-Tick CLOSING_WINDOW State Machine & Upward Handoff Handlers
@@ -1358,26 +1993,140 @@ class CouncilEngine:
         artifact_paths: List[str],
         wave_id: int,
         signal_type: str = "OBJECTIVE_COMPLETE",
+        step_cost_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Handle signal_coordinator(OBJECTIVE_COMPLETE / AGREE_TO_CLOSE): initiate or confirm closing window."""
-        closing_state = self._closing_states.get(session_id)
-        if closing_state:
-            closing_state.agreed_seat_ids.add(seat_id)
-            closing_state.pending_seat_ids.discard(seat_id)
+        cost_kw = dict(step_cost_kwargs or {})
+        async with self._get_closing_lock(session_id):
+            if self.is_seat_removed(session_id, seat_id):
+                return {
+                    "status": "error",
+                    "code": "SEAT_REMOVED",
+                    "message": f"{seat_id} is no longer in this council",
+                }
 
+            sess = await self._get_session(session_id)
+            sess_status = getattr(sess, "status", "") if sess else ""
+            if not sess or sess_status in ("COMPLETED", "TERMINATED", "AWAITING_REVIEW", "BUDGET_PAUSED"):
+                return {
+                    "status": "error",
+                    "code": "INVALID_SESSION_STATUS",
+                    "message": f"Cannot signal {signal_type} when session status is '{sess_status or 'NOT_FOUND'}'.",
+                }
+
+            closing_state = self._closing_states.get(session_id)
+            if closing_state:
+                closing_state.agreed_seat_ids.add(seat_id)
+                closing_state.pending_seat_ids.discard(seat_id)
+
+                all_seats = await self._list_seats(session_id)
+                active_seats = [
+                    s for s in all_seats
+                    if getattr(s, "status", "ACTIVE") != "REMOVED"
+                    and not self.is_seat_removed(session_id, getattr(s, "id", ""))
+                ]
+                active_id_set = {getattr(s, "id", "") for s in active_seats if getattr(s, "id", "")}
+                for aid in active_id_set:
+                    if aid not in closing_state.agreed_seat_ids:
+                        closing_state.pending_seat_ids.add(aid)
+                closing_state.pending_seat_ids.intersection_update(active_id_set)
+
+                total_active = len(active_seats)
+                agreed_count = len(closing_state.agreed_seat_ids & active_id_set)
+                logger.info(f"Seat {seat_id} agreed to closing ({agreed_count}/{total_active}). Pending: {closing_state.pending_seat_ids}")
+
+                ev = await self._log_event(
+                    session_id=session_id,
+                    wave_id=wave_id,
+                    seat_id=seat_id,
+                    event_type="SIGNAL_COORDINATOR",
+                    visibility="PUBLIC",
+                    payload={
+                        "signal_type": signal_type,
+                        "summary": summary,
+                        "artifact_paths": artifact_paths,
+                        "agreed_count": agreed_count,
+                        "total_active": total_active,
+                    },
+                    **cost_kw,
+                )
+
+                seat_obj = next((s for s in active_seats if s.id == seat_id), None)
+                display_name = getattr(seat_obj, "display_name", seat_id) if seat_obj else seat_id
+                progress_msg = f"[ROOM] Seat '{display_name}' agreed to the Closing Ticket ({agreed_count}/{total_active} members agreed)."
+                await self._log_event(
+                    session_id=session_id,
+                    wave_id=wave_id,
+                    seat_id=None,
+                    event_type="SYSTEM_NOTE",
+                    visibility="PUBLIC",
+                    payload={"message": progress_msg, "agreed_count": agreed_count, "total_active": total_active},
+                )
+                await self._broadcast({
+                    "type": "ROOM_EVENT",
+                    "session_id": session_id,
+                    "message": progress_msg,
+                    "agreed_count": agreed_count,
+                    "total_active": total_active,
+                })
+
+                if total_active > 0 and agreed_count >= total_active and len(closing_state.pending_seat_ids) == 0:
+                    consensus_msg = (
+                        f"[ROOM] All council members ({agreed_count}/{total_active}) have unanimously agreed "
+                        f"to the Closing Ticket. Asking Coordinator to handle from here."
+                    )
+                    await self._log_event(
+                        session_id=session_id,
+                        wave_id=wave_id,
+                        seat_id=None,
+                        event_type="SYSTEM_NOTE",
+                        visibility="PUBLIC",
+                        payload={"message": consensus_msg},
+                    )
+                    await self._broadcast({
+                        "type": "ROOM_EVENT",
+                        "session_id": session_id,
+                        "message": consensus_msg,
+                    })
+                    await self._complete_handoff(session_id, closing_state)
+
+                return {
+                    "status": "success",
+                    "signal_type": signal_type,
+                    "message": f"Closing confirmation recorded ({agreed_count}/{total_active} members agreed).",
+                    "seq_id": getattr(ev, "seq_id", 0),
+                }
+
+            # 1. Transition session to CLOSING_WINDOW and record closing_initiator_seat_id
+            if hasattr(self.storage, "set_closing_window"):
+                await self._storage_call(self.storage.set_closing_window, session_id, seat_id)
+            elif hasattr(self.storage, "update_session_status"):
+                await self._storage_call(self.storage.update_session_status, "CLOSING_WINDOW", session_id, seat_id)
+            elif hasattr(self.storage, "update_session"):
+                await self._storage_call(self.storage.update_session, session_id=session_id, status="CLOSING_WINDOW", closing_initiator_seat_id=seat_id)
+            else:
+                await self._update_session_status(session_id, "CLOSING_WINDOW")
+
+            await self._broadcast({
+                "type": "SESSION_STATUS",
+                "session_id": session_id,
+                "status": "CLOSING_WINDOW",
+                "closing_initiator_seat_id": seat_id,
+            })
+
+            # 2. Get active seats to determine other seats to wake
             all_seats = await self._list_seats(session_id)
-            active_seats = [s for s in all_seats if not self.is_seat_removed(session_id, getattr(s, "id", ""))]
-            active_id_set = {getattr(s, "id", "") for s in active_seats if getattr(s, "id", "")}
-            for aid in active_id_set:
-                if aid not in closing_state.agreed_seat_ids:
-                    closing_state.pending_seat_ids.add(aid)
-            closing_state.pending_seat_ids.intersection_update(active_id_set)
+            active_seats = [
+                s for s in all_seats
+                if getattr(s, "status", "ACTIVE") != "REMOVED"
+                and not self.is_seat_removed(session_id, getattr(s, "id", ""))
+            ]
+            initiator_seat = next((s for s in active_seats if s.id == seat_id), None)
+            initiator_display = getattr(initiator_seat, "display_name", seat_id) if initiator_seat else seat_id
+            other_active_ids = {s.id for s in active_seats if s.id != seat_id}
 
-            total_active = len(active_seats)
-            agreed_count = len(closing_state.agreed_seat_ids & active_id_set)
-            logger.info(f"Seat {seat_id} agreed to closing ({agreed_count}/{total_active}). Pending: {closing_state.pending_seat_ids}")
-
-            ev = await self._log_event(
+            # 3. Log initiator's signal event
+            sig_ev = await self._log_event(
                 session_id=session_id,
                 wave_id=wave_id,
                 seat_id=seat_id,
@@ -1387,167 +2136,92 @@ class CouncilEngine:
                     "signal_type": signal_type,
                     "summary": summary,
                     "artifact_paths": artifact_paths,
-                    "agreed_count": agreed_count,
-                    "total_active": total_active,
                 },
+                **cost_kw,
             )
 
-            seat_obj = next((s for s in active_seats if s.id == seat_id), None)
-            display_name = getattr(seat_obj, "display_name", seat_id) if seat_obj else seat_id
-            progress_msg = f"[ROOM] Seat '{display_name}' agreed to the Closing Ticket ({agreed_count}/{total_active} members agreed)."
-            await self._log_event(
+            # 4. Post neutral room event
+            room_msg = (
+                f"[ROOM] Seat '{initiator_display}' signaled OBJECTIVE_COMPLETE and issued a Closing Ticket. "
+                f"All {len(active_seats)} members must agree before asking the Coordinator to handle from here. "
+                f"Call signal_coordinator('OBJECT_TO_CLOSE') to keep the session open, "
+                f"or call signal_coordinator('OBJECTIVE_COMPLETE' or 'AGREE_TO_CLOSE') / pass_turn to confirm closure."
+            )
+            room_ev = await self._log_event(
                 session_id=session_id,
                 wave_id=wave_id,
                 seat_id=None,
                 event_type="SYSTEM_NOTE",
                 visibility="PUBLIC",
-                payload={"message": progress_msg, "agreed_count": agreed_count, "total_active": total_active},
+                payload={
+                    "message": room_msg,
+                    "signal_type": signal_type,
+                    "initiator_seat_id": seat_id,
+                    "summary": summary,
+                    "artifact_paths": artifact_paths,
+                },
             )
             await self._broadcast({
                 "type": "ROOM_EVENT",
                 "session_id": session_id,
-                "message": progress_msg,
-                "agreed_count": agreed_count,
-                "total_active": total_active,
-            })
-
-            if total_active > 0 and agreed_count >= total_active and len(closing_state.pending_seat_ids) == 0:
-                consensus_msg = (
-                    f"[ROOM] All council members ({agreed_count}/{total_active}) have unanimously agreed "
-                    f"to the Closing Ticket. Asking Coordinator to handle from here."
-                )
-                await self._log_event(
-                    session_id=session_id,
-                    wave_id=wave_id,
-                    seat_id=None,
-                    event_type="SYSTEM_NOTE",
-                    visibility="PUBLIC",
-                    payload={"message": consensus_msg},
-                )
-                await self._broadcast({
-                    "type": "ROOM_EVENT",
-                    "session_id": session_id,
-                    "message": consensus_msg,
-                })
-                await self._complete_handoff(session_id, closing_state)
-
-            return {
-                "status": "success",
-                "signal_type": signal_type,
-                "message": f"Closing confirmation recorded ({agreed_count}/{total_active} members agreed).",
-                "seq_id": getattr(ev, "seq_id", 0),
-            }
-
-        # 1. Transition session to CLOSING_WINDOW and record closing_initiator_seat_id
-        if hasattr(self.storage, "set_closing_window"):
-            await self._storage_call(self.storage.set_closing_window, session_id, seat_id)
-        elif hasattr(self.storage, "update_session_status"):
-            await self._storage_call(self.storage.update_session_status, "CLOSING_WINDOW", session_id, seat_id)
-        elif hasattr(self.storage, "update_session"):
-            await self._storage_call(self.storage.update_session, session_id=session_id, status="CLOSING_WINDOW", closing_initiator_seat_id=seat_id)
-        else:
-            await self._update_session_status(session_id, "CLOSING_WINDOW")
-
-        await self._broadcast({
-            "type": "SESSION_STATUS",
-            "session_id": session_id,
-            "status": "CLOSING_WINDOW",
-            "closing_initiator_seat_id": seat_id,
-        })
-
-        # 2. Get active seats to determine other seats to wake
-        all_seats = await self._list_seats(session_id)
-        active_seats = [s for s in all_seats if not self.is_seat_removed(session_id, getattr(s, "id", ""))]
-        initiator_seat = next((s for s in active_seats if s.id == seat_id), None)
-        initiator_display = getattr(initiator_seat, "display_name", seat_id) if initiator_seat else seat_id
-        other_active_ids = {s.id for s in active_seats if s.id != seat_id}
-
-        # 3. Log initiator's signal event
-        sig_ev = await self._log_event(
-            session_id=session_id,
-            wave_id=wave_id,
-            seat_id=seat_id,
-            event_type="SIGNAL_COORDINATOR",
-            visibility="PUBLIC",
-            payload={
-                "signal_type": signal_type,
-                "summary": summary,
-                "artifact_paths": artifact_paths,
-            },
-        )
-
-        # 4. Post neutral room event:
-        # All members must agree before asking the Coordinator to handle from here
-        room_msg = (
-            f"[ROOM] Seat '{initiator_display}' signaled OBJECTIVE_COMPLETE and issued a Closing Ticket. "
-            f"All {len(active_seats)} members must agree before asking the Coordinator to handle from here. "
-            f"Call signal_coordinator('OBJECT_TO_CLOSE') to keep the session open, "
-            f"or call signal_coordinator('OBJECTIVE_COMPLETE' or 'AGREE_TO_CLOSE') / pass_turn to confirm closure."
-        )
-        room_ev = await self._log_event(
-            session_id=session_id,
-            wave_id=wave_id,
-            seat_id=None,
-            event_type="SYSTEM_NOTE",
-            visibility="PUBLIC",
-            payload={
                 "message": room_msg,
                 "signal_type": signal_type,
-                "initiator_seat_id": seat_id,
-                "summary": summary,
-                "artifact_paths": artifact_paths,
-            },
-        )
-        await self._broadcast({
-            "type": "ROOM_EVENT",
-            "session_id": session_id,
-            "message": room_msg,
-            "signal_type": signal_type,
-            "initiator": seat_id,
-            "seq_id": getattr(room_ev, "seq_id", 0),
-        })
+                "initiator": seat_id,
+                "seq_id": getattr(room_ev, "seq_id", 0),
+            })
 
-        # 5. Check if no other active seats (e.g. single-seat council)
-        new_state = ClosingWindowState(
-            session_id=session_id,
-            initiator_seat_id=seat_id,
-            initiator_display_name=initiator_display,
-            summary=summary,
-            artifact_paths=artifact_paths,
-            pending_seat_ids=set(other_active_ids),
-            agreed_seat_ids={seat_id},
-            wave_id=wave_id,
-        )
+            # 5. Check if no other active seats (e.g. single-seat council)
+            new_state = ClosingWindowState(
+                session_id=session_id,
+                initiator_seat_id=seat_id,
+                initiator_display_name=initiator_display,
+                summary=summary,
+                artifact_paths=artifact_paths,
+                pending_seat_ids=set(other_active_ids),
+                agreed_seat_ids={seat_id},
+                wave_id=wave_id,
+            )
 
-        if len(other_active_ids) == 0:
-            logger.info(f"Session {session_id}: Single-seat council; all members agreed; completing handoff immediately.")
-            await self._complete_handoff(session_id, new_state)
+            if len(other_active_ids) == 0:
+                logger.info(f"Session {session_id}: Single-seat council; all members agreed; completing handoff immediately.")
+                await self._complete_handoff(session_id, new_state)
+                return {
+                    "status": "success",
+                    "signal_type": signal_type,
+                    "message": "Single active seat handoff completed with unanimous consensus.",
+                    "seq_id": getattr(sig_ev, "seq_id", 0),
+                }
+
+            # 6. Record state and wake all other ACTIVE seats once
+            self._closing_states[session_id] = new_state
+            self.queue_seat_wake(session_id, list(other_active_ids))
+
             return {
                 "status": "success",
                 "signal_type": signal_type,
-                "message": "Single active seat handoff completed with unanimous consensus.",
+                "message": f"Closing ticket issued (1/{len(active_seats)} agreed). Waking active peers for confirmation.",
                 "seq_id": getattr(sig_ev, "seq_id", 0),
             }
 
-        # 6. Record state and wake all other ACTIVE seats once
-        self._closing_states[session_id] = new_state
-        self.queue_seat_wake(session_id, list(other_active_ids))
-
-        return {
-            "status": "success",
-            "signal_type": signal_type,
-            "message": f"Closing ticket issued (1/{len(active_seats)} agreed). Waking active peers for confirmation.",
-            "seq_id": getattr(sig_ev, "seq_id", 0),
-        }
-
-    async def _handle_object_to_close(
+    async def _handle_object_to_close_locked(
         self,
         session_id: str,
         seat_id: str,
         summary: str,
         wave_id: int,
+        step_cost_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Handle signal_coordinator(OBJECT_TO_CLOSE): abort closing window immediately and revert to RUNNING."""
+        """Locked implementation of OBJECT_TO_CLOSE transition."""
+        sess = await self._get_session(session_id)
+        sess_status = getattr(sess, "status", "") if sess else ""
+        if not sess or sess_status in ("COMPLETED", "TERMINATED", "AWAITING_REVIEW"):
+            return {
+                "status": "error",
+                "code": "INVALID_SESSION_STATUS",
+                "message": f"Cannot object to closing when session status is '{sess_status or 'NOT_FOUND'}'.",
+            }
+
+        cost_kw = dict(step_cost_kwargs or {})
         sig_ev = await self._log_event(
             session_id=session_id,
             wave_id=wave_id,
@@ -1558,6 +2232,7 @@ class CouncilEngine:
                 "signal_type": "OBJECT_TO_CLOSE",
                 "summary": summary,
             },
+            **cost_kw,
         )
 
         # Cancel closing window state
@@ -1612,6 +2287,24 @@ class CouncilEngine:
             "seq_id": getattr(sig_ev, "seq_id", 0),
         }
 
+    async def _handle_object_to_close(
+        self,
+        session_id: str,
+        seat_id: str,
+        summary: str,
+        wave_id: int,
+        step_cost_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Handle signal_coordinator(OBJECT_TO_CLOSE): abort closing window immediately and revert to RUNNING."""
+        async with self._get_closing_lock(session_id):
+            return await self._handle_object_to_close_locked(
+                session_id=session_id,
+                seat_id=seat_id,
+                summary=summary,
+                wave_id=wave_id,
+                step_cost_kwargs=step_cost_kwargs,
+            )
+
     async def _handle_request_assistance(
         self,
         session_id: str,
@@ -1619,8 +2312,10 @@ class CouncilEngine:
         summary: str,
         artifact_paths: List[str],
         wave_id: int,
+        step_cost_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Handle non-blocking REQUEST_ASSISTANCE petition."""
+        cost_kw = dict(step_cost_kwargs or {})
         payload = {
             "session_id": session_id,
             "seat_id": seat_id,
@@ -1637,6 +2332,7 @@ class CouncilEngine:
             event_type="COORDINATOR_PETITION",
             visibility="PUBLIC",
             payload=payload,
+            **cost_kw,
         )
 
         # Broadcast petition event to UI / WebSocket
@@ -1674,167 +2370,207 @@ class CouncilEngine:
             "seq_id": getattr(ev, "seq_id", 0),
         }
 
-    async def _handle_seat_passed(self, session_id: str, seat_id: str, reason: str = "") -> None:
+    async def _handle_seat_passed(
+        self,
+        session_id: str,
+        seat_id: str,
+        reason: str = "",
+        wave_id: Optional[int] = None,
+    ) -> None:
         """Handle seat pass turn during CLOSING_WINDOW state machine."""
-        closing_state = self._closing_states.get(session_id)
-        if not closing_state:
-            return
+        async with self._get_closing_lock(session_id):
+            closing_state = self._closing_states.get(session_id)
+            if not closing_state:
+                return
 
-        # Check if the pass reason explicitly indicates an objection or unreadiness
-        if reason and re.search(r"\b(object|disagree|not ready|do not close|veto|incomplete|unfinished)\b", reason, re.I):
-            logger.info(f"Seat {seat_id} objected to closing during pass_turn: {reason}")
-            await self._handle_object_to_close(
-                session_id=session_id,
-                seat_id=seat_id,
-                summary=f"Objected to closing during pass_turn: {reason}",
-                wave_id=closing_state.wave_id,
-            )
-            return
+            sess = await self._get_session(session_id)
+            if not sess or getattr(sess, "status", "") != "CLOSING_WINDOW":
+                return
 
-        closing_state.agreed_seat_ids.add(seat_id)
-        closing_state.pending_seat_ids.discard(seat_id)
+            if self.is_seat_removed(session_id, seat_id):
+                return
 
-        all_seats = await self._list_seats(session_id)
-        active_seats = [s for s in all_seats if not self.is_seat_removed(session_id, getattr(s, "id", ""))]
-        active_id_set = {getattr(s, "id", "") for s in active_seats if getattr(s, "id", "")}
-        for aid in active_id_set:
-            if aid not in closing_state.agreed_seat_ids:
-                closing_state.pending_seat_ids.add(aid)
-        closing_state.pending_seat_ids.intersection_update(active_id_set)
+            # Check if the pass reason explicitly indicates an objection or unreadiness
+            if reason and re.search(r"\b(object|disagree|not ready|do not close|veto|incomplete|unfinished)\b", reason, re.I):
+                logger.info(f"Seat {seat_id} objected to closing during pass_turn: {reason}")
+                await self._handle_object_to_close_locked(
+                    session_id=session_id,
+                    seat_id=seat_id,
+                    summary=f"Objected to closing during pass_turn: {reason}",
+                    wave_id=closing_state.wave_id,
+                )
+                return
 
-        total_active = len(active_seats)
-        agreed_count = len(closing_state.agreed_seat_ids & active_id_set)
+            # Same-wave pass_turn inside an active wave cannot confirm a ticket issued in that same wave
+            if wave_id is not None and wave_id <= closing_state.wave_id:
+                logger.info(
+                    f"Seat {seat_id} passed in wave {wave_id} <= closing ticket wave {closing_state.wave_id}; "
+                    f"deferring close agreement until peer sees the ticket."
+                )
+                return
 
-        logger.info(f"Seat {seat_id} concurred in CLOSING_WINDOW ({agreed_count}/{total_active}). Pending: {closing_state.pending_seat_ids}")
+            closing_state.agreed_seat_ids.add(seat_id)
+            closing_state.pending_seat_ids.discard(seat_id)
 
-        seat_obj = next((s for s in active_seats if s.id == seat_id), None)
-        display_name = getattr(seat_obj, "display_name", seat_id) if seat_obj else seat_id
-        progress_msg = f"[ROOM] Seat '{display_name}' agreed to the Closing Ticket ({agreed_count}/{total_active} members agreed)."
-        await self._log_event(
-            session_id=session_id,
-            wave_id=closing_state.wave_id,
-            seat_id=None,
-            event_type="SYSTEM_NOTE",
-            visibility="PUBLIC",
-            payload={"message": progress_msg, "agreed_count": agreed_count, "total_active": total_active},
-        )
-        await self._broadcast({
-            "type": "ROOM_EVENT",
-            "session_id": session_id,
-            "message": progress_msg,
-            "agreed_count": agreed_count,
-            "total_active": total_active,
-        })
+            all_seats = await self._list_seats(session_id)
+            active_seats = [
+                s for s in all_seats
+                if getattr(s, "status", "ACTIVE") != "REMOVED"
+                and not self.is_seat_removed(session_id, getattr(s, "id", ""))
+            ]
+            active_id_set = {getattr(s, "id", "") for s in active_seats if getattr(s, "id", "")}
+            for aid in active_id_set:
+                if aid not in closing_state.agreed_seat_ids:
+                    closing_state.pending_seat_ids.add(aid)
+            closing_state.pending_seat_ids.intersection_update(active_id_set)
 
-        # Check if ALL active members have agreed
-        if total_active > 0 and agreed_count >= total_active and len(closing_state.pending_seat_ids) == 0:
-            consensus_msg = (
-                f"[ROOM] All council members ({agreed_count}/{total_active}) have unanimously agreed "
-                f"to the Closing Ticket. Asking Coordinator to handle from here."
-            )
+            total_active = len(active_seats)
+            agreed_count = len(closing_state.agreed_seat_ids & active_id_set)
+
+            logger.info(f"Seat {seat_id} concurred in CLOSING_WINDOW ({agreed_count}/{total_active}). Pending: {closing_state.pending_seat_ids}")
+
+            seat_obj = next((s for s in active_seats if s.id == seat_id), None)
+            display_name = getattr(seat_obj, "display_name", seat_id) if seat_obj else seat_id
+            progress_msg = f"[ROOM] Seat '{display_name}' agreed to the Closing Ticket ({agreed_count}/{total_active} members agreed)."
             await self._log_event(
                 session_id=session_id,
                 wave_id=closing_state.wave_id,
                 seat_id=None,
                 event_type="SYSTEM_NOTE",
                 visibility="PUBLIC",
-                payload={"message": consensus_msg},
+                payload={"message": progress_msg, "agreed_count": agreed_count, "total_active": total_active},
             )
             await self._broadcast({
                 "type": "ROOM_EVENT",
                 "session_id": session_id,
-                "message": consensus_msg,
+                "message": progress_msg,
+                "agreed_count": agreed_count,
+                "total_active": total_active,
             })
-            await self._complete_handoff(session_id, closing_state)
+
+            # Check if ALL active members have agreed
+            if total_active > 0 and agreed_count >= total_active and len(closing_state.pending_seat_ids) == 0:
+                consensus_msg = (
+                    f"[ROOM] All council members ({agreed_count}/{total_active}) have unanimously agreed "
+                    f"to the Closing Ticket. Asking Coordinator to handle from here."
+                )
+                await self._log_event(
+                    session_id=session_id,
+                    wave_id=closing_state.wave_id,
+                    seat_id=None,
+                    event_type="SYSTEM_NOTE",
+                    visibility="PUBLIC",
+                    payload={"message": consensus_msg},
+                )
+                await self._broadcast({
+                    "type": "ROOM_EVENT",
+                    "session_id": session_id,
+                    "message": consensus_msg,
+                })
+                await self._complete_handoff(session_id, closing_state)
 
     async def _complete_handoff(
         self,
         session_id: str,
         closing_state: Optional[ClosingWindowState] = None,
     ) -> None:
-        """Complete upward handoff transition when closing window is uncontested."""
-        session = await self._get_session(session_id)
-        auto_close = getattr(session, "auto_close_on_handoff", False)
-        if not auto_close and hasattr(session, "config"):
-            auto_close = session.config.get("auto_close_on_handoff", False)
-        if not auto_close and hasattr(session, "config_json"):
-            try:
-                cfg = json.loads(session.config_json) if isinstance(session.config_json, str) else session.config_json
-                auto_close = cfg.get("auto_close_on_handoff", False)
-            except Exception:
-                pass
+        """Complete upward handoff transition idempotently when closing window is uncontested."""
+        # Idempotency guard BEFORE any await so concurrent callers cannot fire duplicate handoffs
+        if session_id in self._handoff_in_progress:
+            return
+        self._handoff_in_progress.add(session_id)
+        popped_state = self._closing_states.pop(session_id, None)
+        effective_state = closing_state or popped_state
 
-        final_status = "COMPLETED" if auto_close else "AWAITING_REVIEW"
+        try:
+            session = await self._get_session(session_id)
+            if not session:
+                return
+            current_status = getattr(session, "status", "")
+            if current_status in ("COMPLETED", "AWAITING_REVIEW", "TERMINATED"):
+                return
 
-        # Update session status in storage
-        if final_status == "COMPLETED" and hasattr(self.storage, "set_completed"):
-            await self._storage_call(self.storage.set_completed, session_id=session_id)
-        elif final_status == "AWAITING_REVIEW" and hasattr(self.storage, "set_awaiting_review"):
-            await self._storage_call(self.storage.set_awaiting_review, session_id=session_id)
-        elif hasattr(self.storage, "update_session_status"):
-            await self._storage_call(self.storage.update_session_status, final_status, session_id=session_id)
-        elif hasattr(self.storage, "update_session"):
-            await self._storage_call(self.storage.update_session, session_id=session_id, status=final_status)
-        else:
-            await self._update_session_status(session_id, final_status)
+            auto_close = getattr(session, "auto_close_on_handoff", False)
+            if not auto_close and hasattr(session, "config"):
+                auto_close = session.config.get("auto_close_on_handoff", False)
+            if not auto_close and hasattr(session, "config_json"):
+                try:
+                    cfg = json.loads(session.config_json) if isinstance(session.config_json, str) else session.config_json
+                    auto_close = cfg.get("auto_close_on_handoff", False)
+                except Exception:
+                    pass
 
-        # Pause all seats in the engine
-        if session_id in self._pause_events:
-            self._pause_events[session_id].clear()
-        if session_id in self._coalesce_timer_tasks:
-            self._coalesce_timer_tasks[session_id].cancel()
-            self._coalesce_timer_tasks.pop(session_id, None)
-        self._coalesce_queues.pop(session_id, None)
+            final_status = "COMPLETED" if auto_close else "AWAITING_REVIEW"
 
-        # Park all active seats
-        seats = await self._list_seats(session_id)
-        for s in seats:
-            sid = getattr(s, "id", "")
-            if sid and not self.is_seat_removed(session_id, sid):
-                await self._update_seat_state(sid, "PARKED", session_id)
+            # Pause all seats and clear pending wake queues in the engine
+            if session_id in self._pause_events:
+                self._pause_events[session_id].clear()
+            timer = self._coalesce_timer_tasks.pop(session_id, None)
+            if timer and not timer.done():
+                timer.cancel()
+            self._coalesce_queues.pop(session_id, None)
+            self._paused_coalesce_queues.pop(session_id, None)
 
-        # Clear closing window state
-        self._closing_states.pop(session_id, None)
+            # Update session status in storage
+            if final_status == "COMPLETED" and hasattr(self.storage, "set_completed"):
+                await self._storage_call(self.storage.set_completed, session_id=session_id)
+            elif final_status == "AWAITING_REVIEW" and hasattr(self.storage, "set_awaiting_review"):
+                await self._storage_call(self.storage.set_awaiting_review, session_id=session_id)
+            elif hasattr(self.storage, "update_session_status"):
+                await self._storage_call(self.storage.update_session_status, final_status, session_id=session_id)
+            elif hasattr(self.storage, "update_session"):
+                await self._storage_call(self.storage.update_session, session_id=session_id, status=final_status)
+            else:
+                await self._update_session_status(session_id, final_status)
 
-        # Broadcast session status
-        await self._broadcast({
-            "type": "SESSION_STATUS",
-            "session_id": session_id,
-            "status": final_status,
-        })
+            # Park all active seats
+            seats = await self._list_seats(session_id)
+            for s in seats:
+                sid = getattr(s, "id", "")
+                if sid and getattr(s, "status", "ACTIVE") != "REMOVED" and not self.is_seat_removed(session_id, sid):
+                    await self._update_seat_state(sid, "PARKED", session_id)
 
-        # Log handoff event
-        initiator = closing_state.initiator_seat_id if closing_state else getattr(session, "closing_initiator_seat_id", "council")
-        summary = closing_state.summary if closing_state else ""
-        artifacts = closing_state.artifact_paths if closing_state else []
+            # Broadcast session status
+            await self._broadcast({
+                "type": "SESSION_STATUS",
+                "session_id": session_id,
+                "status": final_status,
+            })
 
-        handoff_payload = {
-            "session_id": session_id,
-            "status": final_status,
-            "initiator_seat_id": initiator,
-            "summary": summary,
-            "artifact_paths": artifacts,
-            "auto_closed": bool(auto_close),
-        }
+            # Log handoff event
+            initiator = effective_state.initiator_seat_id if effective_state else getattr(session, "closing_initiator_seat_id", "council")
+            summary = effective_state.summary if effective_state else ""
+            artifacts = effective_state.artifact_paths if effective_state else []
 
-        await self._log_event(
-            session_id=session_id,
-            wave_id=self._current_wave_ids.get(session_id, 0),
-            seat_id=initiator,
-            event_type="HANDOFF",
-            visibility="PUBLIC",
-            payload=handoff_payload,
-        )
+            handoff_payload = {
+                "session_id": session_id,
+                "status": final_status,
+                "initiator_seat_id": initiator,
+                "summary": summary,
+                "artifact_paths": artifacts,
+                "auto_closed": bool(auto_close),
+            }
 
-        await self._broadcast({
-            "type": "HANDOFF_AWAITING_REVIEW" if final_status == "AWAITING_REVIEW" else "COUNCIL_COMPLETED",
-            "session_id": session_id,
-            "payload": handoff_payload,
-        })
+            await self._log_event(
+                session_id=session_id,
+                wave_id=self._current_wave_ids.get(session_id, 0),
+                seat_id=initiator,
+                event_type="HANDOFF",
+                visibility="PUBLIC",
+                payload=handoff_payload,
+            )
 
-        # Notify Coordinator / CouncilManager
-        await self._notify_handoff(session_id, handoff_payload)
-        logger.info(f"Session {session_id}: Upward handoff complete -> {final_status}. Initiator: {initiator}")
+            await self._broadcast({
+                "type": "HANDOFF_AWAITING_REVIEW" if final_status == "AWAITING_REVIEW" else "COUNCIL_COMPLETED",
+                "session_id": session_id,
+                "payload": handoff_payload,
+            })
+
+            # Notify Coordinator / CouncilManager
+            await self._notify_handoff(session_id, handoff_payload)
+            logger.info(f"Session {session_id}: Upward handoff complete -> {final_status}. Initiator: {initiator}")
+        finally:
+            self._handoff_in_progress.discard(session_id)
 
     async def _notify_handoff(self, session_id: str, payload: Dict[str, Any]) -> None:
         """Notify Coordinator and/or CouncilManager about council handoff."""
@@ -1919,25 +2655,45 @@ class CouncilEngine:
         message: str,
         mentions: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Post a public message to council board with bounce checking."""
+        """Post a public message to council board with normalized bounce checking."""
         mentions = mentions or []
+        all_seats = await self._list_seats(session_id)
+        seat_infos = [self._to_seat_info(s) for s in all_seats]
+
+        resolved_mentions: List[str] = []
+        has_all = False
         for m in mentions:
-            clean_m = m.lstrip("@")
-            if self.is_seat_removed(session_id, clean_m):
+            m_str = str(m or "").strip()
+            if not m_str:
+                continue
+            if m_str.lower() in ("@all", "all"):
+                has_all = True
+                resolved_mentions.append("@all")
+                continue
+            clean_m = m_str.lstrip("@")
+            resolved_id = self._resolve_seat_id(clean_m, seat_infos)
+            if self.is_seat_removed(session_id, clean_m) or self.is_seat_removed(session_id, resolved_id):
+                target_err = resolved_id if self.is_seat_removed(session_id, resolved_id) else clean_m
                 return {
                     "status": "error",
                     "code": "SEAT_REMOVED",
-                    "error": f"{clean_m} is no longer in this council",
-                    "message": f"{clean_m} is no longer in this council",
+                    "error": f"{target_err} is no longer in this council",
+                    "message": f"{target_err} is no longer in this council",
                 }
-        body_mentions = re.findall(r"@([a-zA-Z0-9_-]+)", message)
+            resolved_mentions.append(resolved_id)
+
+        body_mentions = _extract_body_mentions(message)
         for bm in body_mentions:
-            if bm != "all" and self.is_seat_removed(session_id, bm):
+            if bm.lower() == "all":
+                continue
+            resolved_bm = self._resolve_seat_id(bm, seat_infos)
+            if self.is_seat_removed(session_id, bm) or self.is_seat_removed(session_id, resolved_bm):
+                target_err = resolved_bm if self.is_seat_removed(session_id, resolved_bm) else bm
                 return {
                     "status": "error",
                     "code": "SEAT_REMOVED",
-                    "error": f"{bm} is no longer in this council",
-                    "message": f"{bm} is no longer in this council",
+                    "error": f"{target_err} is no longer in this council",
+                    "message": f"{target_err} is no longer in this council",
                 }
 
         wave_id = self._current_wave_ids.get(session_id, 0)
@@ -1947,24 +2703,32 @@ class CouncilEngine:
             seat_id=seat_id,
             event_type="BOARD_POST",
             visibility="PUBLIC",
-            target_seats=mentions,
-            payload={"message": message, "mentions": mentions},
+            target_seats=resolved_mentions,
+            payload={"message": message, "mentions": resolved_mentions},
         )
         await self._broadcast({
             "type": "BOARD_POST",
             "session_id": session_id,
             "seat_id": seat_id,
             "message": message,
-            "mentions": mentions,
+            "mentions": resolved_mentions,
             "seq_id": getattr(ev, "seq_id", 0),
         })
 
-        if not mentions or "@all" in mentions:
-            seats = await self._list_seats(session_id)
-            active_ids = [getattr(s, "id", "") for s in seats if getattr(s, "id", "") != seat_id and not self.is_seat_removed(session_id, getattr(s, "id", ""))]
+        if not resolved_mentions or has_all:
+            active_ids = [
+                getattr(s, "id", "")
+                for s in all_seats
+                if getattr(s, "id", "")
+                and getattr(s, "id", "") != seat_id
+                and not self.is_seat_removed(session_id, getattr(s, "id", ""))
+            ]
             self.queue_seat_wake(session_id, active_ids)
         else:
-            peer_targets = [m.lstrip("@") for m in mentions if m.lstrip("@") != seat_id and not self.is_seat_removed(session_id, m.lstrip("@"))]
+            peer_targets = [
+                m for m in resolved_mentions
+                if m != seat_id and not self.is_seat_removed(session_id, m)
+            ]
             self.queue_seat_wake(session_id, peer_targets)
 
         return {"status": "success", "seq_id": getattr(ev, "seq_id", 0)}
@@ -1976,19 +2740,31 @@ class CouncilEngine:
         to_seats: List[str],
         message: str,
     ) -> Dict[str, Any]:
-        """Send a private whisper with bounce checking."""
+        """Send a private whisper with normalized bounce checking."""
+        all_seats = await self._list_seats(session_id)
+        seat_infos = [self._to_seat_info(s) for s in all_seats]
+
+        resolved_recipients: List[str] = []
         for ts in to_seats:
-            clean_ts = ts.lstrip("@")
-            if self.is_seat_removed(session_id, clean_ts):
+            clean_ts = str(ts or "").strip().lstrip("@")
+            if not clean_ts:
+                continue
+            resolved_id = self._resolve_seat_id(clean_ts, seat_infos)
+            if self.is_seat_removed(session_id, clean_ts) or self.is_seat_removed(session_id, resolved_id):
+                target_err = resolved_id if self.is_seat_removed(session_id, resolved_id) else clean_ts
                 return {
                     "status": "error",
                     "code": "SEAT_REMOVED",
-                    "error": f"{clean_ts} is no longer in this council",
-                    "message": f"{clean_ts} is no longer in this council",
+                    "error": f"{target_err} is no longer in this council",
+                    "message": f"{target_err} is no longer in this council",
                 }
+            resolved_recipients.append(resolved_id)
 
         wave_id = self._current_wave_ids.get(session_id, 0)
-        active_recipients = [s.lstrip("@") for s in to_seats if s.lstrip("@") != seat_id and not self.is_seat_removed(session_id, s.lstrip("@"))]
+        active_recipients = [
+            r for r in resolved_recipients
+            if r != seat_id and not self.is_seat_removed(session_id, r)
+        ]
         ev = await self._log_event(
             session_id=session_id,
             wave_id=wave_id,
@@ -1996,7 +2772,7 @@ class CouncilEngine:
             event_type="WHISPER",
             visibility="WHISPER",
             target_seats=active_recipients,
-            payload={"message": message, "to_seats": to_seats},
+            payload={"message": message, "to_seats": active_recipients},
         )
         await self._broadcast({
             "type": "WHISPER",
@@ -2027,12 +2803,22 @@ class CouncilEngine:
             payload={"reason": reason},
         )
         await self._update_seat_state(seat_id, "PARKED", session_id)
-        await self._handle_seat_passed(session_id, seat_id, reason=reason)
+        await self._handle_seat_passed(session_id, seat_id, reason=reason, wave_id=None)
         return {"status": "success", "seat_id": seat_id, "state": "PARKED", "seq_id": getattr(ev, "seq_id", 0)}
 
     # -----------------------------------------------------------------------
     # Storage & Helper Wrappers
     # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+            if kwarg in sig.parameters:
+                return True
+            return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        except (TypeError, ValueError):
+            return False
 
     async def _storage_call(self, func: Callable, *args: Any, **kwargs: Any) -> Any:
         """Call a storage method that may be sync or async."""
@@ -2076,7 +2862,10 @@ class CouncilEngine:
     async def _update_seat_state(self, seat_id: str, state: str, session_id: Optional[str] = None) -> None:
         if state == "QUEUED" and session_id:
             session = await self._get_session(session_id)
-            if session and getattr(session, "status", "RUNNING") in ("PAUSED", "AWAITING_REVIEW", "COMPLETED", "TERMINATED", "BUDGET_PAUSED"):
+            if session and getattr(session, "status", "RUNNING") in ("PAUSED", "QUIET_PARKED", "AWAITING_REVIEW", "COMPLETED", "TERMINATED", "BUDGET_PAUSED"):
+                return
+            active_task = self._active_seat_tasks.get((session_id, seat_id))
+            if active_task is not None and not active_task.done() and active_task is not asyncio.current_task():
                 return
 
         if hasattr(self.storage, "async_update_seat_state"):
@@ -2114,36 +2903,30 @@ class CouncilEngine:
         cached_tokens: int = 0,
         output_tokens: int = 0,
         cost_usd: float = 0.0,
+        charge_cost: bool = True,
     ) -> Any:
-        if hasattr(self.storage, "async_log_event"):
-            return await self.storage.async_log_event(
-                session_id=session_id,
-                wave_id=wave_id,
-                seat_id=seat_id,
-                event_type=event_type,
-                visibility=visibility,
-                target_seats=target_seats or [],
-                payload=payload,
-                git_commit_sha=git_commit_sha,
-                input_tokens=input_tokens,
-                cached_tokens=cached_tokens,
-                output_tokens=output_tokens,
-                cost_usd=cost_usd,
-            )
-        res = self.storage.log_event(
-            session_id=session_id,
-            wave_id=wave_id,
-            seat_id=seat_id,
-            event_type=event_type,
-            visibility=visibility,
-            target_seats=target_seats or [],
-            payload=payload,
-            git_commit_sha=git_commit_sha,
-            input_tokens=input_tokens,
-            cached_tokens=cached_tokens,
-            output_tokens=output_tokens,
-            cost_usd=cost_usd,
-        )
+        target_fn = self.storage.async_log_event if hasattr(self.storage, "async_log_event") else self.storage.log_event
+        call_kwargs: Dict[str, Any] = {
+            "session_id": session_id,
+            "wave_id": wave_id,
+            "seat_id": seat_id,
+            "event_type": event_type,
+            "visibility": visibility,
+            "target_seats": target_seats or [],
+            "payload": payload,
+            "git_commit_sha": git_commit_sha,
+            "input_tokens": input_tokens,
+            "cached_tokens": cached_tokens,
+            "output_tokens": output_tokens,
+            "cost_usd": cost_usd,
+        }
+        if not charge_cost:
+            if self._supports_kwarg(target_fn, "charge_cost"):
+                call_kwargs["charge_cost"] = False
+            else:
+                call_kwargs["cost_usd"] = 0.0
+
+        res = target_fn(**call_kwargs)
         if inspect.isawaitable(res):
             return await res
         return res
@@ -2156,9 +2939,10 @@ class CouncilEngine:
         input_tokens: int,
         cached_tokens: int,
         output_tokens: int,
-    ) -> None:
+    ) -> Optional[Dict[str, Any]]:
+        res: Any = None
         if hasattr(self.storage, "async_record_cost"):
-            await self.storage.async_record_cost(
+            res = await self.storage.async_record_cost(
                 session_id=session_id,
                 seat_id=seat_id,
                 cost_usd=cost_usd,
@@ -2176,11 +2960,84 @@ class CouncilEngine:
                 output_tokens=output_tokens,
             )
             if inspect.isawaitable(res):
-                await res
+                res = await res
+        return res if isinstance(res, dict) else None
+
+    async def _sync_budget_paused_state(
+        self,
+        session_id: str,
+        current_cost: Optional[float] = None,
+        budget_limit: Optional[float] = None,
+    ) -> None:
+        """Ensure Watchdog BUDGET_PAUSED notification & SYSTEM_NOTE fire even if storage flipped status."""
+        if session_id in self._budget_paused_notified:
+            return
+        session = await self._get_session(session_id)
+        if not session:
+            return
+        status_str = getattr(session, "status", "RUNNING")
+        if status_str in ("COMPLETED", "TERMINATED", "AWAITING_REVIEW"):
+            return
+
+        tot = float(getattr(session, "total_cost_usd", current_cost or 0.0) or 0.0)
+        lim = float(getattr(session, "budget_limit_usd", budget_limit or 0.0) or 0.0)
+        if self.watchdog.check_budget_limit(tot, lim):
+            return
+
+        if session_id in self._pause_events:
+            self._pause_events[session_id].clear()
+        timer = self._coalesce_timer_tasks.pop(session_id, None)
+        if timer and not timer.done():
+            timer.cancel()
+
+        self._budget_paused_notified.add(session_id)
+
+        if status_str != "BUDGET_PAUSED":
+            await self.watchdog.evaluate(session_id, self.storage)
+            return
+
+        # Storage already flipped status to BUDGET_PAUSED before Watchdog ran
+        msg = f"Budget limit reached (${tot:.4f} / ${lim:.2f}). Session paused to protect wallet."
+        logger.warning(f"Watchdog sync: {msg} for session {session_id}")
+        await self._log_event(
+            session_id=session_id,
+            wave_id=0,
+            seat_id=None,
+            event_type="SYSTEM_NOTE",
+            visibility="PUBLIC",
+            payload={
+                "content": msg,
+                "current_cost_usd": tot,
+                "budget_limit_usd": lim,
+            },
+        )
+        await self._handle_watchdog_event({
+            "event": "BUDGET_PAUSED",
+            "session_id": session_id,
+            "message": msg,
+            "current_cost_usd": tot,
+            "budget_limit_usd": lim,
+        })
+        await self._broadcast({
+            "type": "SESSION_STATUS",
+            "session_id": session_id,
+            "status": "BUDGET_PAUSED",
+        })
 
     async def _run_watchdog(self, session_id: str) -> None:
         pending_waves = self._pending_waves_count(session_id)
-        await self.watchdog.evaluate(session_id, self.storage, pending_waves=pending_waves)
+        sess_before = await self._get_session(session_id)
+        prev_status = getattr(sess_before, "status", "") if sess_before else ""
+        wd_status = await self.watchdog.evaluate(session_id, self.storage, pending_waves=pending_waves)
+        if getattr(wd_status, "action_taken", None) == "BUDGET_PAUSED":
+            if prev_status == "BUDGET_PAUSED":
+                await self._sync_budget_paused_state(
+                    session_id,
+                    getattr(wd_status, "current_cost_usd", None),
+                    getattr(wd_status, "budget_limit_usd", None),
+                )
+            else:
+                self._budget_paused_notified.add(session_id)
 
     async def _handle_watchdog_event(self, event_data: Dict[str, Any]) -> None:
         await self._broadcast(event_data)
@@ -2195,6 +3052,37 @@ class CouncilEngine:
                 logger.error(f"Broadcaster error: {e}")
 
     def _to_seat_info(self, s: Any) -> SeatInfo:
+        raw_cfg = getattr(s, "config_json", None)
+        if raw_cfg is None:
+            raw_cfg = getattr(s, "config", None)
+        if isinstance(raw_cfg, str):
+            try:
+                cfg = json.loads(raw_cfg)
+            except Exception:
+                cfg = {}
+        elif isinstance(raw_cfg, dict):
+            cfg = dict(raw_cfg)
+        else:
+            cfg = {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+
+        raw_joined = getattr(s, "joined_at_seq_id", None)
+        if raw_joined is None:
+            raw_joined = cfg.get("joined_at_seq_id", 0)
+        try:
+            joined_at_seq_id = int(raw_joined or 0)
+        except (TypeError, ValueError):
+            joined_at_seq_id = 0
+
+        onboarding_mode = str(
+            getattr(s, "onboarding_mode", None)
+            or cfg.get("onboarding_mode")
+            or "full_public"
+        ).strip().lower() or "full_public"
+
+        status_val = str(getattr(s, "status", "ACTIVE") or "ACTIVE")
+
         info = SeatInfo(
             id=getattr(s, "id", ""),
             display_name=getattr(s, "display_name", ""),
@@ -2206,8 +3094,11 @@ class CouncilEngine:
             context_checkpoint_seq_id=getattr(s, "context_checkpoint_seq_id", 0),
             memory_checkpoint_text=getattr(s, "memory_checkpoint_text", None),
             total_cost_usd=getattr(s, "total_cost_usd", 0.0),
+            config=cfg,
+            status=status_val,
+            joined_at_seq_id=joined_at_seq_id,
+            onboarding_mode=onboarding_mode,
         )
-        setattr(info, "status", getattr(s, "status", "ACTIVE"))
         return info
 
     def _to_event(self, e: Any) -> Event:

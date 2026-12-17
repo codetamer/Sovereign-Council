@@ -1270,9 +1270,40 @@
     grid-template-columns: 224px minmax(0, 1fr) 308px;
   }
 
+  #center-board .board-controls-bar {
+    height: auto;
+    min-height: 44px;
+    padding: 6px 10px;
+    flex-wrap: wrap;
+  }
+
   .whisper-radar-toggle span,
   .autoscroll-label span {
     font-size: 11px;
+  }
+}
+
+@media (max-width: 960px) {
+  #view-deck.active {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(120px, auto) minmax(260px, 1fr) minmax(220px, 38vh);
+    overflow-y: auto;
+  }
+
+  #left-roster {
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+    max-height: 220px;
+  }
+
+  #center-board {
+    min-height: 260px;
+  }
+
+  #right-stage {
+    border-left: none;
+    border-top: 1px solid var(--border-subtle);
+    min-height: 220px;
   }
 }
 

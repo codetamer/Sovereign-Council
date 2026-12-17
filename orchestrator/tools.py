@@ -1,41 +1,78 @@
 """Sovereign Multi-Seat AI Council — Tier 1 Core Kernel Tools.
 
-Provides the 12 Tier 1 Core Kernel primitives:
+Provides the 13 Tier 1 Core Kernel primitives:
 1. think
 2. post_board
 3. whisper
 4. pass_turn
 5. list_files
 6. read_file
-7. write_file / patch_file
-8. git_inspect
-9. run_command
-10. inspect_image
-11. discover_tools
-12. signal_coordinator
+7. write_file
+8. patch_file
+9. git_inspect
+10. run_command
+11. inspect_image
+12. discover_tools
+13. signal_coordinator
 
 Includes full JSON schemas, concise/detailed format toggles, actionable error payloads,
-2-3 realistic usage examples per tool, and robust execution dispatchers.
+2-3 realistic usage examples per tool, and robust sync/async execution dispatchers.
 """
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import difflib
 import hashlib
 import inspect
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 
 
 # ---------------------------------------------------------------------------
-# Path & Security Resolvers
+# Path, Lock & Security Resolvers
 # ---------------------------------------------------------------------------
+
+_FILE_LOCKS: Dict[str, threading.Lock] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+_LOG_ALLOC_LOCK = threading.Lock()
+
+MAX_VISION_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB
+
+
+def _get_path_lock(path: Path) -> threading.Lock:
+    """Return a per-path threading.Lock to serialize read-check-write-commit."""
+    key = str(path.resolve())
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _FILE_LOCKS[key] = lock
+        return lock
+
+
+def _allocate_log_file(logs_dir: Path, seq_id: int) -> Path:
+    """Allocate a non-overwriting command log file path under logs_dir."""
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    with _LOG_ALLOC_LOCK:
+        candidate = logs_dir / f"cmd_{seq_id}.log"
+        suffix = 2
+        while candidate.exists():
+            candidate = logs_dir / f"cmd_{seq_id}_{suffix}.log"
+            suffix += 1
+        fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        os.close(fd)
+        return candidate
+
 
 class SecurityError(Exception):
     """Raised when an operation attempts to breach filesystem boundaries."""
@@ -50,13 +87,18 @@ def resolve_scope_path(
 ) -> Path:
     """Resolve a relative path within shared or per-seat private workspace.
     
-    Strictly prevents path traversal attacks outside of the assigned scope.
+    Strictly prevents path traversal attacks outside of the assigned scope
+    and blocks access to protected `.git` internals.
     """
+    clean_seat = (seat_id or "").strip().lstrip("@")
+    if not clean_seat or not re.fullmatch(r"[A-Za-z0-9_.-]+", clean_seat) or clean_seat in (".", ".."):
+        raise SecurityError(f"Invalid seat_id '{seat_id}'.")
+
     workspace_dir = Path(workspace_dir).resolve()
     if scope == "shared":
         base_dir = (workspace_dir / "shared").resolve()
     elif scope == "private":
-        base_dir = (workspace_dir / "private" / seat_id).resolve()
+        base_dir = (workspace_dir / "private" / clean_seat).resolve()
     else:
         raise SecurityError(f"Invalid scope '{scope}'. Must be 'shared' or 'private'.")
 
@@ -73,7 +115,7 @@ def resolve_scope_path(
         if clean_rel in ("/workspace/shared", "/shared"):
             clean_rel = "."
     elif scope == "private":
-        for prefix in (f"/workspace/private/{seat_id}/", f"/private/{seat_id}/"):
+        for prefix in (f"/workspace/private/{clean_seat}/", f"/private/{clean_seat}/"):
             if clean_rel.startswith(prefix):
                 clean_rel = clean_rel[len(prefix):] or "."
                 break
@@ -83,13 +125,13 @@ def resolve_scope_path(
                     remainder = clean_rel[len(generic_prefix):]
                     first_seg = remainder.split("/", 1)[0]
                     other_seat_dir = workspace_dir / "private" / first_seg
-                    if first_seg and first_seg != seat_id and other_seat_dir.exists():
+                    if first_seg and first_seg != clean_seat and other_seat_dir.exists():
                         raise SecurityError(
-                            f"Access denied: path '{rel_path}' escapes {scope} boundary for seat '{seat_id}'."
+                            f"Access denied: path '{rel_path}' escapes {scope} boundary for seat '{clean_seat}'."
                         )
                     clean_rel = remainder or "."
                     break
-        if clean_rel in (f"/workspace/private/{seat_id}", f"/private/{seat_id}", "/workspace/private", "/private"):
+        if clean_rel in (f"/workspace/private/{clean_seat}", f"/private/{clean_seat}", "/workspace/private", "/private"):
             clean_rel = "."
 
     # Clean and resolve target path
@@ -98,7 +140,12 @@ def resolve_scope_path(
         target.relative_to(base_dir)
     except ValueError:
         raise SecurityError(
-            f"Access denied: path '{rel_path}' escapes {scope} boundary for seat '{seat_id}'."
+            f"Access denied: path '{rel_path}' escapes {scope} boundary for seat '{clean_seat}'."
+        )
+
+    if ".git" in target.parts:
+        raise SecurityError(
+            f"Access denied: path '{rel_path}' targets protected .git internals."
         )
 
     return target
@@ -470,7 +517,7 @@ def _raw_tool_definitions() -> List[Dict[str, Any]]:
         {
             "name": "list_files",
             "concise_description": "List files, sizes, line counts, and hashes in shared or private workspace.",
-            "detailed_description": "Lists directory trees in either 'shared' (/workspace/shared) or 'private' (/workspace/private) workspace. Returns file sizes, line counts, sha256 checksums, and last-editor seat IDs without dumping full contents.",
+            "detailed_description": "Lists directory trees in either 'shared' (/workspace/shared) or 'private' (/workspace/private) workspace. Returns file sizes, line counts, and sha256 checksums without dumping full contents.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -540,8 +587,13 @@ def _raw_tool_definitions() -> List[Dict[str, Any]]:
                     },
                     "base_sha256": {
                         "type": "string",
-                        "description": "Expected sha256 of existing file for optimistic concurrency control. Pass empty string for new files.",
+                        "description": "Expected sha256 of existing file for optimistic concurrency control. Required when overwriting an existing file unless force=true; pass empty string for new files.",
                         "default": "",
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Set true to overwrite an existing file without matching base_sha256.",
+                        "default": False,
                     },
                 },
                 "required": ["scope", "path", "content"],
@@ -582,20 +634,48 @@ def _raw_tool_definitions() -> List[Dict[str, Any]]:
         },
         {
             "name": "git_inspect",
-            "concise_description": "Inspect Git history, diffs, blame, or worktrees on /shared/.",
-            "detailed_description": "Runs Git inspections on the shared repository: 'log', 'diff', 'blame', 'show', or 'worktree' ('create'/'list'/'diff'/'merge'/'remove'). Enables seats to audit changes, verify authorship, and detect tampering.",
+            "concise_description": "Inspect Git history, diffs, blame, status, or worktrees on /shared/.",
+            "detailed_description": "Runs Git inspections on the shared repository: 'log', 'diff', 'blame', 'show', 'status', 'head', or 'worktree' ('create'/'list'/'diff'/'merge'/'remove'). Enables seats to audit changes, verify authorship, and detect tampering.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["log", "diff", "blame", "show", "worktree"],
+                        "enum": ["log", "diff", "blame", "show", "status", "head", "worktree"],
                         "description": "Git operation to perform.",
                     },
                     "target": {
                         "type": "string",
-                        "description": "Arguments for the git action (e.g. file path for blame, commit SHA or range for diff, flags for log).",
+                        "description": "Arguments for the git action (e.g. file path for blame, commit SHA or range for diff, flags for log, or 'create <branch>' for worktree).",
                         "default": "",
+                    },
+                    "max_count": {
+                        "type": "integer",
+                        "description": "Maximum commit entries for 'log' (default: 20).",
+                    },
+                    "file_path": {
+                        "type": "string",
+                        "description": "Optional file path filter for log/diff/show.",
+                    },
+                    "commit_b": {
+                        "type": "string",
+                        "description": "Optional second commit SHA for 'diff'.",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "Optional 1-based start line for 'blame'.",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "Optional 1-based end line for 'blame'.",
+                    },
+                    "subaction": {
+                        "type": "string",
+                        "description": "Optional worktree subaction ('create', 'list', 'diff', 'merge', 'remove').",
+                    },
+                    "branch": {
+                        "type": "string",
+                        "description": "Optional branch name for 'worktree'.",
                     },
                 },
                 "required": ["action"],
@@ -929,55 +1009,72 @@ def execute_write_file(
     base_sha256: str = "",
     git_ledger: Optional[Any] = None,
     seq_id: int = 0,
+    force: bool = False,
 ) -> Dict[str, Any]:
-    """Execute write_file with optimistic base_sha256 conflict detection."""
+    """Execute write_file with per-path lock and optimistic base_sha256 conflict detection."""
     try:
         target_file = resolve_scope_path(workspace_dir, seat_id, scope, rel_path)
     except SecurityError as e:
         return make_error_payload("ACCESS_DENIED", str(e), scope=scope, path=rel_path)
 
-    if target_file.is_dir():
-        return make_error_payload(
-            "IS_A_DIRECTORY",
-            f"Path '{rel_path}' is a directory, not a file.",
-            scope=scope,
-            path=rel_path,
+    expected_sha = (base_sha256 or "").strip()
+
+    with _get_path_lock(target_file):
+        if target_file.is_dir():
+            return make_error_payload(
+                "IS_A_DIRECTORY",
+                f"Path '{rel_path}' is a directory, not a file.",
+                scope=scope,
+                path=rel_path,
+            )
+
+        file_exists = target_file.exists()
+        existing_sha = compute_file_sha256(target_file) if file_exists else ""
+
+        # Optimistic concurrency control:
+        # - If file exists and not forced, base_sha256 MUST match existing_sha (even if omitted/"")
+        # - If file does not exist and non-empty base_sha256 was provided, conflict!
+        conflict = False
+        if file_exists and not force:
+            conflict = (expected_sha != existing_sha)
+        elif expected_sha and expected_sha != existing_sha:
+            conflict = True
+
+        if conflict:
+            current_content = target_file.read_text(encoding="utf-8", errors="replace") if target_file.is_file() else ""
+            diff = "\n".join(difflib.unified_diff(
+                current_content.splitlines(),
+                content.splitlines(),
+                fromfile=f"current_{rel_path}",
+                tofile=f"attempted_{rel_path}",
+                lineterm="",
+            ))
+            hint = (
+                "File already exists on disk. Inspect it via read_file and pass its sha256 as base_sha256 (or pass force=true to overwrite)."
+                if file_exists and not expected_sha
+                else "Inspect current file contents via read_file before retrying."
+            )
+            return make_error_payload(
+                "CONFLICT",
+                f"File '{rel_path}' was modified or already exists since base_sha256 was observed.",
+                hint=hint,
+                expected_sha256=expected_sha,
+                actual_sha256=existing_sha,
+                diff=diff,
+                path=rel_path,
+                scope=scope,
+            )
+
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(target_file, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        new_sha256 = compute_file_sha256(target_file)
+        git_commit_sha = (
+            _auto_commit_shared(git_ledger, workspace_dir, target_file, seat_id, "write_file", rel_path, seq_id)
+            if scope == "shared"
+            else None
         )
-
-    existing_sha = compute_file_sha256(target_file) if target_file.exists() else ""
-
-    # Conflict check
-    if base_sha256 and base_sha256 != existing_sha:
-        # Generate diff between on-disk content and attempted content
-        current_content = target_file.read_text(encoding="utf-8", errors="replace") if target_file.is_file() else ""
-        diff = "\n".join(difflib.unified_diff(
-            current_content.splitlines(),
-            content.splitlines(),
-            fromfile=f"current_{rel_path}",
-            tofile=f"attempted_{rel_path}",
-            lineterm="",
-        ))
-        return make_error_payload(
-            "CONFLICT",
-            f"File '{rel_path}' was modified since base_sha256 was observed.",
-            hint="Inspect current file contents via read_file before retrying.",
-            expected_sha256=base_sha256,
-            actual_sha256=existing_sha,
-            diff=diff,
-            path=rel_path,
-            scope=scope,
-        )
-
-    target_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(target_file, "w", encoding="utf-8") as f:
-        f.write(content)
-
-    new_sha256 = compute_file_sha256(target_file)
-    git_commit_sha = (
-        _auto_commit_shared(git_ledger, workspace_dir, target_file, seat_id, "write_file", rel_path, seq_id)
-        if scope == "shared"
-        else None
-    )
 
     return {
         "status": "success",
@@ -1000,62 +1097,73 @@ def execute_patch_file(
     git_ledger: Optional[Any] = None,
     seq_id: int = 0,
 ) -> Dict[str, Any]:
-    """Execute patch_file with search-and-replace and conflict detection."""
+    """Execute patch_file with per-path lock, search-and-replace, and conflict detection."""
+    if not search:
+        return make_error_payload(
+            "INVALID_ARGUMENT",
+            "Parameter 'search' must be a non-empty string.",
+            scope=scope,
+            path=rel_path,
+        )
+
     try:
         target_file = resolve_scope_path(workspace_dir, seat_id, scope, rel_path)
     except SecurityError as e:
         return make_error_payload("ACCESS_DENIED", str(e), scope=scope, path=rel_path)
 
-    if not target_file.exists():
-        return make_error_payload("NOT_FOUND", f"File '{rel_path}' does not exist in {scope}.", scope=scope, path=rel_path)
-    if target_file.is_dir():
-        return make_error_payload("IS_A_DIRECTORY", f"Path '{rel_path}' is a directory, not a file.", scope=scope, path=rel_path)
+    expected_sha = (base_sha256 or "").strip()
 
-    current_content = target_file.read_text(encoding="utf-8", errors="replace")
-    current_sha256 = compute_text_sha256(current_content)
+    with _get_path_lock(target_file):
+        if not target_file.exists():
+            return make_error_payload("NOT_FOUND", f"File '{rel_path}' does not exist in {scope}.", scope=scope, path=rel_path)
+        if target_file.is_dir():
+            return make_error_payload("IS_A_DIRECTORY", f"Path '{rel_path}' is a directory, not a file.", scope=scope, path=rel_path)
 
-    # Conflict check
-    if base_sha256 and base_sha256 != current_sha256:
-        return make_error_payload(
-            "CONFLICT",
-            f"File '{rel_path}' hash mismatch. Expected {base_sha256}, found {current_sha256}.",
-            hint="Read the file to observe latest modifications before reapplying patch.",
-            expected_sha256=base_sha256,
-            actual_sha256=current_sha256,
-            path=rel_path,
-            scope=scope,
+        current_content = target_file.read_text(encoding="utf-8", errors="replace")
+        current_sha256 = compute_text_sha256(current_content)
+
+        # Conflict check
+        if expected_sha and expected_sha != current_sha256:
+            return make_error_payload(
+                "CONFLICT",
+                f"File '{rel_path}' hash mismatch. Expected {expected_sha}, found {current_sha256}.",
+                hint="Read the file to observe latest modifications before reapplying patch.",
+                expected_sha256=expected_sha,
+                actual_sha256=current_sha256,
+                path=rel_path,
+                scope=scope,
+            )
+
+        if search not in current_content:
+            return make_error_payload(
+                "SEARCH_NOT_FOUND",
+                f"Target search block was not found in '{rel_path}'.",
+                hint="Ensure whitespace, indentation, and line breaks match the file content exactly.",
+                path=rel_path,
+                scope=scope,
+            )
+
+        # Count occurrences
+        occurrences = current_content.count(search)
+        new_content = current_content.replace(search, replace, 1)
+
+        diff = "\n".join(difflib.unified_diff(
+            current_content.splitlines(),
+            new_content.splitlines(),
+            fromfile=f"before_{rel_path}",
+            tofile=f"after_{rel_path}",
+            lineterm="",
+        ))
+
+        with open(target_file, "w", encoding="utf-8") as f:
+            f.write(new_content)
+
+        new_sha256 = compute_file_sha256(target_file)
+        git_commit_sha = (
+            _auto_commit_shared(git_ledger, workspace_dir, target_file, seat_id, "patch_file", rel_path, seq_id)
+            if scope == "shared"
+            else None
         )
-
-    if search not in current_content:
-        return make_error_payload(
-            "SEARCH_NOT_FOUND",
-            f"Target search block was not found in '{rel_path}'.",
-            hint="Ensure whitespace, indentation, and line breaks match the file content exactly.",
-            path=rel_path,
-            scope=scope,
-        )
-
-    # Count occurrences
-    occurrences = current_content.count(search)
-    new_content = current_content.replace(search, replace, 1)
-
-    diff = "\n".join(difflib.unified_diff(
-        current_content.splitlines(),
-        new_content.splitlines(),
-        fromfile=f"before_{rel_path}",
-        tofile=f"after_{rel_path}",
-        lineterm="",
-    ))
-
-    with open(target_file, "w", encoding="utf-8") as f:
-        f.write(new_content)
-
-    new_sha256 = compute_file_sha256(target_file)
-    git_commit_sha = (
-        _auto_commit_shared(git_ledger, workspace_dir, target_file, seat_id, "patch_file", rel_path, seq_id)
-        if scope == "shared"
-        else None
-    )
 
     return {
         "status": "success",
@@ -1068,29 +1176,109 @@ def execute_patch_file(
     }
 
 
+def _parse_git_inspect_args(
+    action: str,
+    target: str,
+    kwargs: Dict[str, Any],
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Normalize string `target` and structured kwargs for GitLedger.git_inspect."""
+    ledger_kwargs: Dict[str, Any] = {}
+    for key in ("max_count", "file_path", "commit_b", "start_line", "end_line", "subaction", "branch", "seat_id", "path", "force"):
+        if key in kwargs and kwargs[key] is not None:
+            ledger_kwargs[key] = kwargs[key]
+
+    raw_target = (target or "").strip()
+    tokens: List[str] = []
+    if raw_target:
+        try:
+            tokens = shlex.split(raw_target)
+        except ValueError:
+            tokens = raw_target.split()
+
+    act = (action or "").lower().strip()
+    parsed_target: Optional[str] = raw_target or None
+
+    if act == "log":
+        positional: List[str] = []
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("-n", "--max-count") and i + 1 < len(tokens):
+                try:
+                    ledger_kwargs.setdefault("max_count", int(tokens[i + 1]))
+                except ValueError:
+                    pass
+                i += 2
+                continue
+            if tok.startswith("-n") and tok[2:].isdigit():
+                ledger_kwargs.setdefault("max_count", int(tok[2:]))
+                i += 1
+                continue
+            if tok.startswith("--max-count="):
+                try:
+                    ledger_kwargs.setdefault("max_count", int(tok.split("=", 1)[1]))
+                except ValueError:
+                    pass
+                i += 1
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            positional.append(tok)
+            i += 1
+        parsed_target = ledger_kwargs.pop("file_path", None) or (positional[0] if positional else None)
+
+    elif act == "diff":
+        if "commit_b" not in ledger_kwargs and len(tokens) >= 2:
+            parsed_target = tokens[0]
+            ledger_kwargs["commit_b"] = tokens[1]
+            if len(tokens) >= 3 and "file_path" not in ledger_kwargs:
+                ledger_kwargs["file_path"] = tokens[2]
+
+    elif act == "worktree":
+        if "subaction" not in ledger_kwargs and tokens:
+            ledger_kwargs["subaction"] = tokens[0].lower()
+            if len(tokens) >= 2 and "branch" not in ledger_kwargs:
+                ledger_kwargs["branch"] = tokens[1]
+            parsed_target = ledger_kwargs.get("branch") or ledger_kwargs["subaction"]
+
+    return parsed_target, ledger_kwargs
+
+
 def execute_git_inspect(
     workspace_dir: Path,
-    action: Literal["log", "diff", "blame", "show", "worktree"],
+    action: Literal["log", "diff", "blame", "show", "status", "head", "worktree"],
     target: str = "",
     git_ledger: Optional[Any] = None,
+    **kwargs: Any,
 ) -> Dict[str, Any]:
     """Execute git_inspect on /shared/ repository."""
     shared_dir = (workspace_dir / "shared").resolve()
     if not (shared_dir / ".git").exists() and not (workspace_dir / ".git").exists():
-        # Fallback or check if git repo initialized
         return make_error_payload("GIT_NOT_INITIALIZED", "Shared Git repository is not yet initialized.")
 
     if git_ledger is not None:
         try:
             if hasattr(git_ledger, "git_inspect"):
-                res = git_ledger.git_inspect(action=action, target=target)
+                parsed_target, ledger_kwargs = _parse_git_inspect_args(action, target, kwargs)
+                res = git_ledger.git_inspect(action=action, target=parsed_target, **ledger_kwargs)
                 if isinstance(res, dict):
+                    if "status" not in res:
+                        return {"status": "success", "action": action, "target": target, **res}
                     return res
-                return {"status": "success", "action": action, "target": target, "output": str(res)}
+                if isinstance(res, list):
+                    return {
+                        "status": "success",
+                        "action": action,
+                        "target": target,
+                        "count": len(res),
+                        "results": res,
+                    }
+                return {"status": "success", "action": action, "target": target, "result": res}
             elif hasattr(git_ledger, "inspect"):
                 return git_ledger.inspect(action=action, target=target)
         except Exception as e:
-            return make_error_payload("GIT_ERROR", f"Git inspection failed: {e}")
+            return make_error_payload("GIT_ERROR", f"Git inspection failed: {e}", action=action, target=target)
 
     # Direct fallback via subprocess
     git_cwd = shared_dir if (shared_dir / ".git").exists() else workspace_dir
@@ -1105,7 +1293,7 @@ def execute_git_inspect(
         if target_args:
             cmd.extend(target_args)
         else:
-            cmd.extend(["-n", "10", "--oneline", "--stat"])
+            cmd.extend(["-n", str(int(kwargs.get("max_count", 10))), "--oneline", "--stat"])
     elif action == "diff":
         cmd.extend(["diff"])
         if target_args:
@@ -1120,6 +1308,10 @@ def execute_git_inspect(
         cmd.extend(["show"])
         if target_args:
             cmd.extend(target_args)
+    elif action == "status":
+        cmd.extend(["status", "--short"])
+    elif action == "head":
+        cmd.extend(["rev-parse", "HEAD"])
     elif action == "worktree":
         cmd.extend(["worktree"])
         if target_args:
@@ -1151,6 +1343,129 @@ def execute_git_inspect(
         return make_error_payload("GIT_EXEC_ERROR", str(e))
 
 
+def _build_fallback_env(
+    workspace_dir: Path,
+    seat_id: str,
+    session_id: Optional[str] = None,
+) -> Dict[str, str]:
+    """Build clean environment for fallback command execution without sandbox_runner."""
+    clean_seat = (seat_id or "").strip().lstrip("@")
+    python_path = os.environ.get("PYTHONPATH", "")
+    bridge_sdk_path = (Path(__file__).parent.parent / "bridge_sdk").resolve()
+    bridge_sdk_parent = bridge_sdk_path.parent
+    extra_paths = [
+        str(bridge_sdk_parent),
+        str(bridge_sdk_path),
+        str(Path(workspace_dir) / "bridge_stubs"),
+        str(Path(workspace_dir) / "shared" / "tools"),
+        str(workspace_dir),
+    ]
+    combined_python_path = ":".join([p for p in extra_paths if p] + ([python_path] if python_path else []))
+
+    sock_candidate = (Path(workspace_dir) / "run" / f"seat_{clean_seat}.sock").resolve()
+    resolved_sock = (
+        str(sock_candidate)
+        if sock_candidate.exists()
+        else os.environ.get("COUNCIL_SOCK", os.environ.get("COUNCIL_IPC_SOCK", ""))
+    )
+
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(resolve_scope_path(workspace_dir, seat_id, "private", ".")),
+        "SEAT_ID": clean_seat,
+        "SESSION_ID": session_id or Path(workspace_dir).name,
+        "TERM": "dumb",
+        "PYTHONPATH": combined_python_path,
+        "COUNCIL_SOCK": resolved_sock,
+        "COUNCIL_IPC_SOCK": resolved_sock,
+        "PYTHONUNBUFFERED": "1",
+    }
+
+
+def _format_fallback_output(
+    workspace_dir: Path,
+    seat_id: str,
+    return_code: int,
+    full_stdout: str,
+    full_stderr: str,
+    seq_id: int,
+) -> Dict[str, Any]:
+    """Format fallback command output and handle 140-line spillover without overwriting logs."""
+    combined_output = full_stdout + (("\nSTDERR:\n" + full_stderr) if full_stderr else "")
+    output_lines = combined_output.splitlines()
+
+    spill_file = None
+    if len(output_lines) > 140:
+        private_logs = resolve_scope_path(workspace_dir, seat_id, "private", ".logs")
+        log_path = _allocate_log_file(private_logs, seq_id)
+        log_path.write_text(combined_output, encoding="utf-8")
+        spill_file = str(log_path)
+
+        truncated_lines = (
+            output_lines[:60]
+            + [f"\n... [Truncated {len(output_lines) - 140} lines. Full output saved to {log_path}] ...\n"]
+            + output_lines[-80:]
+        )
+        displayed_output = "\n".join(truncated_lines)
+    else:
+        displayed_output = combined_output
+
+    return {
+        "status": "success" if return_code == 0 else "error",
+        "exit_code": return_code,
+        "output": displayed_output,
+        "spill_file": spill_file,
+        "line_count": len(output_lines),
+        "timed_out": False,
+    }
+
+
+def _normalize_runner_result(res: Any) -> Dict[str, Any]:
+    if hasattr(res, "to_dict"):
+        return res.to_dict()
+    if isinstance(res, dict):
+        return res
+    return {
+        "status": getattr(res, "status", "success"),
+        "exit_code": getattr(res, "exit_code", 0),
+        "output": str(res),
+        "spill_file": getattr(res, "spill_file", getattr(res, "spillover_path", None)),
+        "line_count": getattr(res, "line_count", getattr(res, "total_lines", 0)),
+        "timed_out": getattr(res, "timed_out", False),
+    }
+
+
+def _build_runner_kwargs(
+    fn: Any,
+    workspace_dir: Path,
+    seat_id: str,
+    cmd: str,
+    cwd_scope: str,
+    timeout_sec: int,
+    seq_id: int,
+    session_id: Optional[str],
+) -> Dict[str, Any]:
+    run_kwargs: Dict[str, Any] = {
+        "seat_id": seat_id,
+        "cmd": cmd,
+        "cwd_scope": cwd_scope,
+        "timeout_sec": timeout_sec,
+        "seq_id": seq_id,
+    }
+    try:
+        sig = inspect.signature(fn)
+        accepts_kwargs = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if accepts_kwargs or "workspace_dir" in sig.parameters:
+            run_kwargs["workspace_dir"] = workspace_dir
+        if session_id is not None and (accepts_kwargs or "session_id" in sig.parameters):
+            run_kwargs["session_id"] = session_id
+    except (TypeError, ValueError):
+        pass
+    return run_kwargs
+
+
 def execute_run_command(
     workspace_dir: Path,
     seat_id: str,
@@ -1165,69 +1480,28 @@ def execute_run_command(
     if not cmd or not str(cmd).strip():
         return make_error_payload("INVALID_ARGUMENT", "Command 'cmd' must be a non-empty string.")
 
+    cwd_scope = cwd_scope or "shared"
     try:
         timeout_sec = min(60, max(1, int(timeout_sec)))
     except (TypeError, ValueError):
         timeout_sec = 15
 
     if sandbox_runner is not None and hasattr(sandbox_runner, "run"):
-        # Sandbox runner handles bwrap execution and output capture
         try:
-            run_kwargs: Dict[str, Any] = {
-                "seat_id": seat_id,
-                "cmd": cmd,
-                "cwd_scope": cwd_scope,
-                "timeout_sec": timeout_sec,
-                "seq_id": seq_id,
-            }
-            try:
-                sig = inspect.signature(sandbox_runner.run)
-                accepts_kwargs = any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                )
-                if accepts_kwargs or "workspace_dir" in sig.parameters:
-                    run_kwargs["workspace_dir"] = workspace_dir
-                if session_id is not None and (accepts_kwargs or "session_id" in sig.parameters):
-                    run_kwargs["session_id"] = session_id
-            except (TypeError, ValueError):
-                pass
-
+            run_kwargs = _build_runner_kwargs(
+                sandbox_runner.run, workspace_dir, seat_id, cmd, cwd_scope, timeout_sec, seq_id, session_id
+            )
             res = sandbox_runner.run(**run_kwargs)
-            if hasattr(res, "to_dict"):
-                return res.to_dict()
-            if isinstance(res, dict):
-                return res
-            return {
-                "status": getattr(res, "status", "success"),
-                "exit_code": getattr(res, "exit_code", 0),
-                "output": str(res),
-                "spill_file": getattr(res, "spill_file", getattr(res, "spillover_path", None)),
-                "line_count": getattr(res, "line_count", getattr(res, "total_lines", 0)),
-                "timed_out": getattr(res, "timed_out", False),
-            }
+            return _normalize_runner_result(res)
         except Exception as e:
             return make_error_payload("SANDBOX_ERROR", f"Sandbox execution failed: {e}")
 
     # Fallback runner: clean environment execution
     try:
         cwd = resolve_scope_path(workspace_dir, seat_id, cwd_scope, ".")
+        clean_env = _build_fallback_env(workspace_dir, seat_id, session_id=session_id)
     except SecurityError as e:
         return make_error_payload("ACCESS_DENIED", str(e))
-
-    python_path = os.environ.get("PYTHONPATH", "")
-    bridge_sdk_path = str((Path(__file__).parent.parent / "bridge_sdk").resolve())
-    extra_paths = [bridge_sdk_path, str(workspace_dir), str(Path(workspace_dir) / "shared" / "tools")]
-    combined_python_path = ":".join([p for p in extra_paths if p] + ([python_path] if python_path else []))
-
-    clean_env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(resolve_scope_path(workspace_dir, seat_id, "private", ".")),
-        "SEAT_ID": seat_id,
-        "TERM": "dumb",
-        "PYTHONPATH": combined_python_path,
-        "COUNCIL_SOCK": os.environ.get("COUNCIL_SOCK", ""),
-        "PYTHONUNBUFFERED": "1",
-    }
 
     proc: Optional[subprocess.Popen[str]] = None
     try:
@@ -1242,35 +1516,9 @@ def execute_run_command(
             start_new_session=True,
         )
         full_stdout, full_stderr = proc.communicate(timeout=timeout_sec)
-        combined_output = full_stdout + (("\nSTDERR:\n" + full_stderr) if full_stderr else "")
-        output_lines = combined_output.splitlines()
-
-        # Check for 140-line spillover
-        spill_file = None
-        if len(output_lines) > 140:
-            private_logs = resolve_scope_path(workspace_dir, seat_id, "private", ".logs")
-            private_logs.mkdir(parents=True, exist_ok=True)
-            log_path = private_logs / f"cmd_{seq_id}.log"
-            log_path.write_text(combined_output, encoding="utf-8")
-            spill_file = str(log_path)
-
-            truncated_lines = (
-                output_lines[:60]
-                + [f"\n... [Truncated {len(output_lines) - 140} lines. Full output saved to {log_path}] ...\n"]
-                + output_lines[-80:]
-            )
-            displayed_output = "\n".join(truncated_lines)
-        else:
-            displayed_output = combined_output
-
-        return {
-            "status": "success" if proc.returncode == 0 else "error",
-            "exit_code": proc.returncode,
-            "output": displayed_output,
-            "spill_file": spill_file,
-            "line_count": len(output_lines),
-            "timed_out": False,
-        }
+        return _format_fallback_output(
+            workspace_dir, seat_id, proc.returncode, full_stdout, full_stderr, seq_id
+        )
     except subprocess.TimeoutExpired:
         if proc is not None:
             try:
@@ -1296,57 +1544,193 @@ def execute_run_command(
         return make_error_payload("EXECUTION_ERROR", str(e), cmd=cmd)
 
 
+async def execute_run_command_async(
+    workspace_dir: Path,
+    seat_id: str,
+    cmd: str,
+    cwd_scope: Literal["shared", "private"] = "shared",
+    timeout_sec: int = 15,
+    sandbox_runner: Optional[Any] = None,
+    seq_id: int = 0,
+    session_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Native async command execution propagating asyncio.CancelledError immediately."""
+    if not cmd or not str(cmd).strip():
+        return make_error_payload("INVALID_ARGUMENT", "Command 'cmd' must be a non-empty string.")
+
+    cwd_scope = cwd_scope or "shared"
+    try:
+        timeout_sec = min(60, max(1, int(timeout_sec)))
+    except (TypeError, ValueError):
+        timeout_sec = 15
+
+    if sandbox_runner is not None and hasattr(sandbox_runner, "execute") and inspect.iscoroutinefunction(sandbox_runner.execute):
+        try:
+            exec_kwargs = _build_runner_kwargs(
+                sandbox_runner.execute, workspace_dir, seat_id, cmd, cwd_scope, timeout_sec, seq_id, session_id
+            )
+            res = await sandbox_runner.execute(**exec_kwargs)
+            return _normalize_runner_result(res)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            return make_error_payload("SANDBOX_ERROR", f"Sandbox execution failed: {e}")
+
+    if sandbox_runner is not None and hasattr(sandbox_runner, "run"):
+        return await asyncio.to_thread(
+            execute_run_command,
+            workspace_dir,
+            seat_id,
+            cmd,
+            cwd_scope,
+            timeout_sec,
+            sandbox_runner,
+            seq_id,
+            session_id,
+        )
+
+    # Native async fallback runner with process-group kill on timeout or cancellation
+    try:
+        cwd = resolve_scope_path(workspace_dir, seat_id, cwd_scope, ".")
+        clean_env = _build_fallback_env(workspace_dir, seat_id, session_id=session_id)
+    except SecurityError as e:
+        return make_error_payload("ACCESS_DENIED", str(e))
+
+    proc: Optional[asyncio.subprocess.Process] = None
+    try:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(cwd),
+            env=clean_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        return _format_fallback_output(
+            workspace_dir,
+            seat_id,
+            proc.returncode if proc.returncode is not None else 0,
+            stdout_b.decode("utf-8", errors="replace"),
+            stderr_b.decode("utf-8", errors="replace"),
+            seq_id,
+        )
+    except asyncio.TimeoutError:
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
+        return make_error_payload(
+            "TIMEOUT",
+            f"Command timed out after {timeout_sec} seconds.",
+            cmd=cmd,
+            timeout_sec=timeout_sec,
+            exit_code=124,
+            timed_out=True,
+        )
+    except BaseException:
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
+        raise
+
+
 def execute_inspect_image(
     workspace_dir: Path,
     seat_id: str,
     path: str,
     detail: str = "auto",
 ) -> Dict[str, Any]:
-    """Inspect local image file and prepare metadata for vision model injection."""
-    clean_path = path.strip()
-    if clean_path.startswith("/workspace/shared/"):
-        rel_path = clean_path[len("/workspace/shared/"):]
-        scope: Literal["shared", "private"] = "shared"
-    elif clean_path.startswith("/workspace/private/"):
-        rel_path = clean_path[len("/workspace/private/"):]
-        scope = "private"
-    elif clean_path.startswith("shared/"):
-        rel_path = clean_path[len("shared/"):]
-        scope = "shared"
+    """Inspect local image file and encode base64/data_url for vision model injection."""
+    clean_path = (path or "").strip()
+    if not clean_path:
+        return make_error_payload("INVALID_ARGUMENT", "Image path must be a non-empty string.")
+
+    if clean_path.startswith(("/workspace/private/", "/private/")) or clean_path in ("/workspace/private", "/private"):
+        scope: Literal["shared", "private"] = "private"
+        rel_for_resolve = clean_path
     elif clean_path.startswith("private/"):
-        rel_path = clean_path[len("private/"):]
         scope = "private"
-    else:
-        # Default to shared unless path starts with private
+        rel_for_resolve = "/" + clean_path
+    elif clean_path.startswith(("/workspace/shared/", "/shared/")) or clean_path in ("/workspace/shared", "/shared"):
         scope = "shared"
-        rel_path = clean_path
+        rel_for_resolve = clean_path
+    elif clean_path.startswith("shared/"):
+        scope = "shared"
+        rel_for_resolve = "/" + clean_path
+    else:
+        scope = "shared"
+        rel_for_resolve = clean_path
 
     try:
-        target_file = resolve_scope_path(workspace_dir, seat_id, scope, rel_path)
+        target_file = resolve_scope_path(workspace_dir, seat_id, scope, rel_for_resolve)
     except SecurityError as e:
         return make_error_payload("ACCESS_DENIED", str(e))
 
     if not target_file.exists():
         return make_error_payload("NOT_FOUND", f"Image file '{path}' not found.", path=path)
+    if target_file.is_dir():
+        return make_error_payload("IS_A_DIRECTORY", f"Path '{path}' is a directory, not an image file.", path=path)
 
     ext = target_file.suffix.lower()
-    valid_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
-    if ext not in valid_exts:
+    mime_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }
+    if ext not in mime_map:
         return make_error_payload(
             "INVALID_IMAGE_FORMAT",
-            f"File format '{ext}' is not a supported image. Expected one of: {', '.join(valid_exts)}",
+            f"File format '{ext}' is not a supported image. Expected one of: {', '.join(mime_map.keys())}",
             path=path,
         )
 
     file_size = target_file.stat().st_size
+    if file_size <= 0:
+        return make_error_payload("EMPTY_IMAGE", f"Image file '{path}' is empty (0 bytes).", path=path)
+    if file_size > MAX_VISION_IMAGE_BYTES:
+        return make_error_payload(
+            "IMAGE_TOO_LARGE",
+            f"Image file '{path}' ({file_size} bytes) exceeds {MAX_VISION_IMAGE_BYTES} byte vision limit.",
+            path=path,
+            size_bytes=file_size,
+        )
+
+    raw_bytes = target_file.read_bytes()
+    b64_data = base64.b64encode(raw_bytes).decode("ascii")
+    mime_type = mime_map[ext]
+    data_url = f"data:{mime_type};base64,{b64_data}"
+
     return {
         "status": "success",
         "path": str(target_file),
         "scope": scope,
         "format": ext.lstrip("."),
+        "mime_type": mime_type,
         "size_bytes": file_size,
         "detail": detail,
         "inject_vision": True,
+        "image_base64": b64_data,
+        "data_url": data_url,
     }
 
 
@@ -1378,12 +1762,14 @@ def execute_discover_tools(
     mcp_stubs = []
     stubs_dir = workspace_dir / "bridge_stubs"
     if stubs_dir.is_dir():
-        for f in stubs_dir.glob("*.py"):
+        for f in sorted(stubs_dir.glob("*.py")):
+            if f.name == "__init__.py" or f.stem.startswith("__"):
+                continue
             mcp_stubs.append({
                 "name": f"mcp.{f.stem}",
                 "tier": 3,
                 "file": str(f.name),
-                "description": f"Compiled Python MCP stub for server '{f.stem}'. Importable via from bridge_stubs import {f.stem}.",
+                "description": f"Compiled Python MCP stub for server '{f.stem}'. Importable inside sandbox via `import {f.stem}`.",
             })
 
     # 4. Emergent council-authored tools in /shared/tools/index.json
@@ -1436,6 +1822,20 @@ def execute_discover_tools(
 # Central Tool Dispatcher
 # ---------------------------------------------------------------------------
 
+def _normalize_tool_arguments(arguments: Optional[Any]) -> Dict[str, Any]:
+    if arguments is None:
+        return {}
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+            return parsed if isinstance(parsed, dict) else {"raw": arguments}
+        except Exception:
+            return {"raw": arguments}
+    if not isinstance(arguments, dict):
+        return {"raw": arguments}
+    return arguments
+
+
 def dispatch_tool(
     workspace_dir: Union[str, Path],
     seat_id: str,
@@ -1451,102 +1851,101 @@ def dispatch_tool(
     Returns structured result payload or actionable error payload.
     """
     workspace = Path(workspace_dir)
-    if arguments is None:
-        arguments = {}
-    elif isinstance(arguments, str):
-        try:
-            parsed = json.loads(arguments)
-            arguments = parsed if isinstance(parsed, dict) else {"raw": arguments}
-        except Exception:
-            arguments = {"raw": arguments}
-    elif not isinstance(arguments, dict):
-        arguments = {"raw": arguments}
+    args = _normalize_tool_arguments(arguments)
 
     try:
         if tool_name == "think":
             return {
                 "status": "success",
-                "content": arguments.get("content", ""),
+                "content": args.get("content", ""),
             }
 
         elif tool_name == "post_board":
             return {
                 "status": "success",
-                "message": arguments.get("message", ""),
-                "mentions": arguments.get("mentions", []),
+                "message": args.get("message", ""),
+                "mentions": args.get("mentions", []),
             }
 
         elif tool_name == "whisper":
             return {
                 "status": "success",
-                "to_seats": arguments.get("to_seats", []),
-                "message": arguments.get("message", ""),
+                "to_seats": args.get("to_seats", []),
+                "message": args.get("message", ""),
             }
 
         elif tool_name == "pass_turn":
             return {
                 "status": "success",
-                "reason": arguments.get("reason", ""),
+                "reason": args.get("reason", ""),
             }
 
         elif tool_name == "list_files":
             return execute_list_files(
                 workspace_dir=workspace,
                 seat_id=seat_id,
-                scope=arguments.get("scope", "shared"),
-                rel_path=arguments.get("path", "."),
+                scope=args.get("scope") or "shared",
+                rel_path=args.get("path") or ".",
             )
 
         elif tool_name == "read_file":
             return execute_read_file(
                 workspace_dir=workspace,
                 seat_id=seat_id,
-                scope=arguments.get("scope", "shared"),
-                rel_path=arguments.get("path") or arguments.get("rel_path", ""),
-                start_line=arguments.get("start_line", 1),
-                end_line=arguments.get("end_line", 200),
+                scope=args.get("scope") or "shared",
+                rel_path=args.get("path") or args.get("rel_path", ""),
+                start_line=args.get("start_line", 1),
+                end_line=args.get("end_line", 200),
             )
 
         elif tool_name == "write_file":
             return execute_write_file(
                 workspace_dir=workspace,
                 seat_id=seat_id,
-                scope=arguments.get("scope", "shared"),
-                rel_path=arguments.get("path") or arguments.get("rel_path", ""),
-                content=arguments.get("content", ""),
-                base_sha256=arguments.get("base_sha256", ""),
+                scope=args.get("scope") or "shared",
+                rel_path=args.get("path") or args.get("rel_path", ""),
+                content=args.get("content", ""),
+                base_sha256=args.get("base_sha256") or "",
                 git_ledger=git_ledger,
                 seq_id=seq_id,
+                force=bool(args.get("force", False)),
             )
 
         elif tool_name == "patch_file":
             return execute_patch_file(
                 workspace_dir=workspace,
                 seat_id=seat_id,
-                scope=arguments.get("scope", "shared"),
-                rel_path=arguments.get("path") or arguments.get("rel_path", ""),
-                search=arguments.get("search", ""),
-                replace=arguments.get("replace", ""),
-                base_sha256=arguments.get("base_sha256", ""),
+                scope=args.get("scope") or "shared",
+                rel_path=args.get("path") or args.get("rel_path", ""),
+                search=args.get("search", ""),
+                replace=args.get("replace", ""),
+                base_sha256=args.get("base_sha256") or "",
                 git_ledger=git_ledger,
                 seq_id=seq_id,
             )
 
         elif tool_name == "git_inspect":
+            git_kwargs = {
+                k: args[k]
+                for k in ("max_count", "file_path", "commit_b", "start_line", "end_line", "subaction", "branch", "path", "force")
+                if k in args and args[k] is not None
+            }
+            git_kwargs["seat_id"] = seat_id
             return execute_git_inspect(
                 workspace_dir=workspace,
-                action=arguments.get("action", "log"),
-                target=arguments.get("target", ""),
+                action=args.get("action") or "log",
+                target=args.get("target") or "",
                 git_ledger=git_ledger,
+                **git_kwargs,
             )
 
         elif tool_name == "run_command":
             return execute_run_command(
                 workspace_dir=workspace,
                 seat_id=seat_id,
-                cmd=arguments.get("cmd", ""),
-                cwd_scope=arguments.get("cwd_scope", "shared"),
-                timeout_sec=arguments.get("timeout_sec", 15),
+                cmd=args.get("cmd", ""),
+                cwd_scope=args.get("cwd_scope") or "shared",
+                timeout_sec=args.get("timeout_sec", 15),
                 sandbox_runner=sandbox_runner,
                 seq_id=seq_id,
                 session_id=session_id,
@@ -1556,22 +1955,22 @@ def dispatch_tool(
             return execute_inspect_image(
                 workspace_dir=workspace,
                 seat_id=seat_id,
-                path=arguments.get("path", ""),
-                detail=arguments.get("detail", "auto"),
+                path=args.get("path", ""),
+                detail=args.get("detail") or "auto",
             )
 
         elif tool_name == "discover_tools":
             return execute_discover_tools(
                 workspace_dir=workspace,
-                query=arguments.get("query", ""),
+                query=args.get("query") or "",
             )
 
         elif tool_name == "signal_coordinator":
             return {
                 "status": "success",
-                "signal_type": arguments.get("signal_type", "OBJECTIVE_COMPLETE"),
-                "summary": arguments.get("summary", ""),
-                "artifact_paths": arguments.get("artifact_paths", []),
+                "signal_type": args.get("signal_type", "OBJECTIVE_COMPLETE"),
+                "summary": args.get("summary", ""),
+                "artifact_paths": args.get("artifact_paths", []),
             }
 
         else:
@@ -1579,3 +1978,61 @@ def dispatch_tool(
 
     except Exception as e:
         return make_error_payload("UNEXPECTED_ERROR", str(e), tool=tool_name)
+
+
+async def dispatch_tool_async(
+    workspace_dir: Union[str, Path],
+    seat_id: str,
+    tool_name: str,
+    arguments: Optional[Dict[str, Any]],
+    sandbox_runner: Optional[Any] = None,
+    git_ledger: Optional[Any] = None,
+    seq_id: int = 0,
+    session_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Async tool dispatcher that natively awaits sandbox_runner.execute for run_command
+    so asyncio.CancelledError propagates immediately and kills subprocess groups.
+    """
+    workspace = Path(workspace_dir)
+    args = _normalize_tool_arguments(arguments)
+
+    if tool_name == "run_command":
+        try:
+            return await execute_run_command_async(
+                workspace_dir=workspace,
+                seat_id=seat_id,
+                cmd=args.get("cmd", ""),
+                cwd_scope=args.get("cwd_scope") or "shared",
+                timeout_sec=args.get("timeout_sec", 15),
+                sandbox_runner=sandbox_runner,
+                seq_id=seq_id,
+                session_id=session_id,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            return make_error_payload("UNEXPECTED_ERROR", str(e), tool=tool_name)
+
+    if tool_name in ("think", "post_board", "whisper", "pass_turn", "signal_coordinator"):
+        return dispatch_tool(
+            workspace_dir=workspace,
+            seat_id=seat_id,
+            tool_name=tool_name,
+            arguments=args,
+            sandbox_runner=sandbox_runner,
+            git_ledger=git_ledger,
+            seq_id=seq_id,
+            session_id=session_id,
+        )
+
+    return await asyncio.to_thread(
+        dispatch_tool,
+        workspace,
+        seat_id,
+        tool_name,
+        args,
+        sandbox_runner,
+        git_ledger,
+        seq_id,
+        session_id,
+    )

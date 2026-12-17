@@ -42,6 +42,29 @@ export function openStudioView(clearUrlSession = false) {
     const url = new URL(window.location);
     url.searchParams.delete("session");
     window.history.replaceState({}, "", url);
+
+    api.disconnectSessionWs();
+    state.currentSessionId = null;
+    resetSessionScopedState();
+
+    const coordFocus = document.getElementById("coord-session-focus");
+    if (coordFocus) coordFocus.textContent = "Global Control Plane";
+    const waveEl = document.getElementById("current-wave-number");
+    if (waveEl) waveEl.textContent = "#1";
+
+    chrome.renderCouncilSwitcher();
+    chrome.updateHeaderTelemetry();
+    deck.renderSeatsRoster();
+    deck.renderMentionTargetOptions();
+    deck.renderBoardFeed();
+    deck.updateClosingBanner();
+    deck.updateStageIframe();
+    deck.renderSharedTree([]);
+    views.updateTimelineSlider();
+    views.renderInteractionGraph();
+    views.renderGitCommitsList();
+    views.renderPendingFirewall();
+    views.renderFirewallAuditTable([]);
   }
   switchView("studio");
   studio.renderStudioSessions();
@@ -110,6 +133,7 @@ export async function selectSession(sessionId) {
 
   try {
     const session = await api.getSession(sessionId);
+    if (state.currentSessionId !== sessionId) return;
     state.currentSession = session;
     chrome.updateHeaderTelemetry();
     deck.updateClosingBanner();
@@ -127,20 +151,27 @@ export async function selectSession(sessionId) {
       loadGitLog(),
       loadSessionStats(),
     ]);
+    if (state.currentSessionId !== sessionId) return;
 
     deck.updateStageIframe();
-    api.connectSessionWs(sessionId, handleSessionWsMessage);
+    api.connectSessionWs(sessionId, handleSessionWsMessage, (isReconnect) => {
+      syncMissedEventsAfterWsOpen(sessionId, isReconnect);
+    });
     views.renderInteractionGraph();
   } catch (err) {
+    if (state.currentSessionId !== sessionId) return;
     console.error(`Error selecting session ${sessionId}:`, err);
     showToast(`Failed to load council: ${err.message}`, "error");
   }
 }
 
 export async function loadSeats() {
-  if (!state.currentSessionId) return;
+  const sid = state.currentSessionId;
+  if (!sid) return;
   try {
-    state.seats = await api.getSeats(state.currentSessionId);
+    const seats = await api.getSeats(sid, { includeRemoved: true });
+    if (state.currentSessionId !== sid) return;
+    state.seats = seats;
     deck.renderSeatsRoster();
     deck.renderMentionTargetOptions();
     chrome.updateHeaderTelemetry();
@@ -150,25 +181,103 @@ export async function loadSeats() {
 }
 
 export async function loadEvents() {
-  if (!state.currentSessionId) return;
+  const sid = state.currentSessionId;
+  if (!sid) return;
   try {
-    state.events = await api.getEvents(state.currentSessionId, { limit: 300 });
+    let events = await api.getEvents(sid, { limit: 1000, tail: true });
+    if (state.currentSessionId !== sid) return;
+
+    // Fallback pagination if backend ignores tail=true on very long sessions
+    if (Array.isArray(events) && events.length === 1000) {
+      const seen = new Set(events.map((e) => Number(e.seq_id || 0)).filter(Boolean));
+      let lastSeq = Number(events[events.length - 1]?.seq_id || 0);
+      for (let page = 0; page < 5 && lastSeq > 0; page++) {
+        const more = await api.getEvents(sid, { sinceSeq: lastSeq, limit: 1000 });
+        if (state.currentSessionId !== sid) return;
+        if (!Array.isArray(more) || more.length === 0) break;
+        for (const ev of more) {
+          const seq = Number(ev.seq_id || 0);
+          if (!seq || !seen.has(seq)) {
+            if (seq) seen.add(seq);
+            events.push(ev);
+          }
+        }
+        if (more.length < 1000) break;
+        lastSeq = Number(more[more.length - 1]?.seq_id || 0);
+      }
+    }
+
+    state.events = Array.isArray(events) ? events : [];
     deck.renderBoardFeed();
     views.updateTimelineSlider();
     const lastWave = [...state.events].reverse().find((e) => e.wave_id)?.wave_id;
-    if (lastWave) {
-      const waveEl = document.getElementById("current-wave-number");
-      if (waveEl) waveEl.textContent = `#${lastWave}`;
-    }
+    const waveEl = document.getElementById("current-wave-number");
+    if (waveEl) waveEl.textContent = `#${lastWave || 1}`;
   } catch (err) {
     console.error("Failed to load events:", err);
   }
 }
 
-export async function loadSessionStats() {
-  if (!state.currentSessionId) return;
+async function syncMissedEventsAfterWsOpen(sessionId, isReconnect) {
+  if (!sessionId || state.currentSessionId !== sessionId) return;
   try {
-    state.sessionStats = await api.getSessionStats(state.currentSessionId);
+    const existing = state.events || [];
+    let lastSeq = existing.length ? Number(existing[existing.length - 1]?.seq_id || 0) : 0;
+    const missed = [];
+    for (let page = 0; page < 5; page++) {
+      const batch = await api.getEvents(sessionId, { sinceSeq: lastSeq, limit: 1000 });
+      if (state.currentSessionId !== sessionId) return;
+      if (!Array.isArray(batch) || batch.length === 0) break;
+      missed.push(...batch);
+      if (batch.length < 1000) break;
+      lastSeq = Number(batch[batch.length - 1]?.seq_id || 0);
+    }
+
+    let touchedWorkspace = false;
+    let touchedGit = false;
+    for (const ev of missed) {
+      deck.appendEvent(ev);
+      updateTelemetryFromEvent(ev);
+      if (ev.event_type === "TOOL_RESULT" || ev.event_type === "OBSERVER_FILE_DROP") {
+        touchedWorkspace = true;
+      }
+      if (ev.event_type === "GIT_COMMIT" || ev.git_commit_sha) {
+        touchedWorkspace = true;
+        touchedGit = true;
+      }
+    }
+
+    if (missed.length > 0) {
+      views.updateTimelineSlider();
+      views.renderInteractionGraph();
+    }
+
+    if (isReconnect) {
+      const freshSession = await api.getSession(sessionId).catch(() => null);
+      if (state.currentSessionId !== sessionId) return;
+      if (freshSession) {
+        state.currentSession = freshSession;
+        chrome.updateHeaderTelemetry();
+        deck.updateClosingBanner();
+        chrome.syncHandoffCardsStatus?.(sessionId, freshSession.status);
+      }
+      await Promise.all([loadSeats(), loadPendingFirewall(), loadSessionStats()]);
+    }
+
+    if (touchedWorkspace) loadSharedTree();
+    if (touchedGit) loadGitLog();
+  } catch (err) {
+    console.warn("WS reconnect backfill failed:", err);
+  }
+}
+
+export async function loadSessionStats() {
+  const sid = state.currentSessionId;
+  if (!sid) return;
+  try {
+    const stats = await api.getSessionStats(sid);
+    if (state.currentSessionId !== sid) return;
+    state.sessionStats = stats;
     chrome.updateHeaderTelemetry();
   } catch (err) {
     console.warn("Failed to load session stats:", err);
@@ -176,12 +285,14 @@ export async function loadSessionStats() {
 }
 
 export async function loadSharedTree() {
-  if (!state.currentSessionId) return;
+  const sid = state.currentSessionId;
+  if (!sid) return;
   try {
     const [tree, tools] = await Promise.all([
-      api.getSharedTree(state.currentSessionId),
-      api.getSharedTools(state.currentSessionId).catch(() => null),
+      api.getSharedTree(sid),
+      api.getSharedTools(sid).catch(() => null),
     ]);
+    if (state.currentSessionId !== sid) return;
     state.sharedTools = tools;
     deck.renderSharedTree(tree);
   } catch (err) {
@@ -190,9 +301,11 @@ export async function loadSharedTree() {
 }
 
 export async function loadGitLog() {
-  if (!state.currentSessionId) return;
+  const sid = state.currentSessionId;
+  if (!sid) return;
   try {
-    const commits = await api.getGitLog(state.currentSessionId);
+    const commits = await api.getGitLog(sid);
+    if (state.currentSessionId !== sid) return;
     state.gitCommits = commits;
     views.renderGitCommitsList();
     if (commits.length > 0 && !state.selectedCommitSha) {
@@ -204,12 +317,14 @@ export async function loadGitLog() {
 }
 
 export async function loadPendingFirewall() {
-  if (!state.currentSessionId) return;
+  const sid = state.currentSessionId;
+  if (!sid) return;
   try {
     const [pending, audit] = await Promise.all([
-      api.getPendingFirewall(state.currentSessionId),
-      api.getFirewallAudit(state.currentSessionId),
+      api.getPendingFirewall(sid),
+      api.getFirewallAudit(sid),
     ]);
+    if (state.currentSessionId !== sid) return;
     state.pendingFirewall = pending;
     state.firewallAudit = audit;
     views.renderPendingFirewall();
@@ -221,27 +336,35 @@ export async function loadPendingFirewall() {
 }
 
 export async function resolveHandoff(action, note = "") {
-  if (!state.currentSessionId) return;
+  const sid = state.currentSessionId;
+  if (!sid) return false;
   try {
-    await api.resolveHandoff(state.currentSessionId, { action, note });
+    await api.resolveHandoff(sid, { action, note });
     chrome.closeAllModals();
+    chrome.syncHandoffCardsStatus?.(sid, action === "accept" ? "COMPLETED" : "RUNNING");
     await loadSessions();
-    await selectSession(state.currentSessionId);
-    chrome.renderMutationBadge({
-      type: action === "accept" ? "control" : "add",
-      text: `Handoff resolved: ${action.toUpperCase()}${note ? ` ("${note}")` : ""}`,
-    });
+    await selectSession(sid);
+    if (!state.coordinatorWs || state.coordinatorWs.readyState !== WebSocket.OPEN) {
+      chrome.renderMutationBadge({
+        type: action === "accept" ? "control" : "add",
+        session_id: sid,
+        text: `Handoff resolved: ${action.toUpperCase()}${note ? ` ("${note}")` : ""}`,
+      });
+    }
     showToast(
       action === "accept" ? "Council accepted and archived." : "Council reopened with note.",
       "success"
     );
+    return true;
   } catch (err) {
     showToast(`Failed to resolve handoff: ${err.message}`, "error");
+    return false;
   }
 }
 
 export async function hotRemoveSeat(seatId) {
-  if (!state.currentSessionId || !seatId) return;
+  const sid = state.currentSessionId;
+  if (!sid || !seatId) return;
   const ok = await confirmDialog({
     title: "Retire Seat",
     message: `Retire seat '${seatId}' from this council? Its private workspace will be preserved, and remaining seats will be notified.`,
@@ -251,12 +374,16 @@ export async function hotRemoveSeat(seatId) {
   if (!ok) return;
 
   try {
-    await api.hotRemoveSeat(state.currentSessionId, seatId, "Observer manual retirement");
+    await api.hotRemoveSeat(sid, seatId, "Observer manual retirement");
     await loadSeats();
-    chrome.renderMutationBadge({
-      type: "remove",
-      text: `Retired seat: ${seatId}`,
-    });
+    if (!state.coordinatorWs || state.coordinatorWs.readyState !== WebSocket.OPEN) {
+      chrome.renderMutationBadge({
+        type: "remove",
+        session_id: sid,
+        seat_id: seatId,
+        text: `Retired seat: ${seatId}`,
+      });
+    }
     showToast(`Retired seat ${seatId}`, "info");
   } catch (err) {
     showToast(`Failed to retire seat: ${err.message}`, "error");
@@ -296,6 +423,9 @@ function applySessionStatusUpdate(msg) {
   const sMatch = state.sessions.find((s) => s.id === targetSid);
   const nextStatus = msg.status || msg.type;
   if (sMatch && nextStatus) sMatch.status = nextStatus;
+  if (targetSid && nextStatus) {
+    chrome.syncHandoffCardsStatus?.(targetSid, nextStatus);
+  }
 
   if (state.currentSession && (!msg.session_id || state.currentSession.id === msg.session_id)) {
     if (nextStatus) state.currentSession.status = nextStatus;
@@ -324,7 +454,15 @@ export function handleSessionWsMessage(msg) {
         if (msg.event.event_type === "SEAT_JOINED" || msg.event.event_type === "SEAT_REMOVED") {
           loadSeats();
         }
-        if (msg.event.event_type === "TOOL_RESULT" || msg.event.event_type === "GIT_COMMIT") {
+        if (msg.event.event_type === "TOOL_RESULT") {
+          loadSharedTree();
+          if (msg.event.git_commit_sha) {
+            loadGitLog();
+          }
+        } else if (msg.event.event_type === "GIT_COMMIT") {
+          loadSharedTree();
+          loadGitLog();
+        } else if (msg.event.event_type === "OBSERVER_FILE_DROP") {
           loadSharedTree();
         }
       }
@@ -352,6 +490,22 @@ export function handleSessionWsMessage(msg) {
         deck.updateClosingBanner();
       }
       break;
+
+    case "FIREWALL_PENDING": {
+      loadPendingFirewall();
+      const seatLabel = msg.seat_id || "Seat";
+      const actionLabel = msg.action || msg.bridge_module || "bridge call";
+      showToast(
+        `Firewall approval required: ${seatLabel} (${actionLabel})`,
+        "warning",
+        6500,
+        {
+          actionLabel: "Review",
+          onAction: () => switchView("firewall"),
+        }
+      );
+      break;
+    }
 
     case "FIREWALL_RESOLVED":
       loadPendingFirewall();
@@ -413,6 +567,8 @@ export function handleCoordinatorWsMessage(msg) {
       }
       chrome.renderMutationBadge({
         type: msg.type === "SEAT_JOINED" ? "add" : "remove",
+        session_id: msg.session_id,
+        seat_id: msg.seat_id,
         text:
           msg.type === "SEAT_JOINED"
             ? `Seat '${msg.display_name || msg.seat_id}' joined`
@@ -458,12 +614,14 @@ registerActions({
   renderMutationBadge: chrome.renderMutationBadge,
   renderAssistancePetition: chrome.renderAssistancePetition,
   renderHandoffCard: chrome.renderHandoffCard,
+  syncHandoffCardsStatus: chrome.syncHandoffCardsStatus,
   openMindDrawer: chrome.openMindDrawer,
   closeMindDrawer: chrome.closeMindDrawer,
   refreshMindDrawerContent: chrome.refreshMindDrawerContent,
   openModal: chrome.openModal,
   closeAllModals: chrome.closeAllModals,
   renderStudioSessions: studio.renderStudioSessions,
+  clearStudioAutoEnterTimer: studio.clearStudioAutoEnterTimer,
   renderSeatsRoster: deck.renderSeatsRoster,
   renderBoardFeed: deck.renderBoardFeed,
   updateClosingBanner: deck.updateClosingBanner,
@@ -484,6 +642,8 @@ function setupGlobalDelegation() {
     e.preventDefault();
     const relPath = link.dataset.sharedPath;
     if (relPath) {
+      chrome.closeCoordinatorDrawer();
+      chrome.closeMindDrawer();
       switchView("deck");
       deck.openSharedFileInDeck(relPath);
     }

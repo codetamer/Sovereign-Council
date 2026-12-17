@@ -77,18 +77,19 @@ No external build step, no `alert()` / `confirm()` dialogs, zero circular module
     - `actions.loadSessions()`, `actions.loadSeats()`, `actions.loadEvents()`, `actions.loadPendingFirewall()`, `actions.loadSharedTree()`, `actions.loadGitLog()`, `actions.loadSessionStats()`
     - `actions.resolveHandoff(action, note)`, `actions.hotRemoveSeat(seatId)`
     - `actions.openCoordinatorDrawer()`, `actions.closeCoordinatorDrawer()`, `actions.setCoordinatorActivity(isWorking, label)`
-    - `actions.renderCoordMessage(...)`, `actions.renderLaunchCard(...)`, `actions.renderMutationBadge(...)`, `actions.renderHandoffCard(...)`
+    - `actions.renderCoordMessage(...)`, `actions.renderLaunchCard(...)`, `actions.renderMutationBadge(...)`, `actions.renderHandoffCard(...)`, `actions.syncHandoffCardsStatus(sessionId, status)`
+    - `actions.clearStudioAutoEnterTimer()`
     - `actions.openMindDrawer(seatId, tab)`, `actions.openModal(modalId)`, `actions.closeAllModals()`
     - `actions.updateHeaderTelemetry()`, `actions.renderCouncilSwitcher()`, `actions.renderStudioSessions()`
     - `actions.openSharedFileInDeck(path)`, `actions.reloadStageIframe()`
     - `actions.renderInteractionGraph()`, `actions.updateTimelineSlider()`, `actions.selectGitCommit(sha, obj)`
 - **`api.js`**:
-  - `import * as api from "./api.js"` (all REST calls are named exports: `getSessions`, `getSession`, `createSession`, `pauseSession`, `resumeSession`, `stepSession`, `forkSession`, `resolveHandoff`, `getSessionStats`, `getSeats`, `hotAddSeat`, `hotRemoveSeat`, `getSeatMind`, `getSeatFiles`, `getSeatFileContent`, `sendSeatDm`, `getEvents`, `broadcastMessage`, `getSharedTree`, `getSharedFile`, `getSharedTools`, `getGitLog`, `getGitDiff`, `getPendingFirewall`, `getFirewallAudit`, `decideFirewall`, `getArenas`, `launchArena`, `getModelsCatalog`, `getCoordinatorHistory`, `sendCoordinatorMessage`).
+  - `import * as api from "./api.js"` (all REST calls are named exports: `getSessions`, `getSession`, `createSession`, `pauseSession`, `resumeSession`, `stepSession`, `forkSession`, `resolveHandoff`, `getSessionStats`, `getSeats`, `hotAddSeat`, `hotRemoveSeat`, `getSeatMind`, `getSeatFiles`, `getSeatFileContent`, `getSeatFilePreview`, `sendSeatDm`, `getEvents`, `broadcastMessage`, `getSharedTree`, `getSharedFile`, `getSharedFilePreview`, `getSharedTools`, `getGitLog`, `getGitDiff`, `getPendingFirewall`, `getFirewallAudit`, `decideFirewall`, `getArenas`, `launchArena`, `getModelsCatalog`, `getCoordinatorHistory`, `sendCoordinatorMessage`, `fetchFilePreview`).
 - **`utils.js`**:
-  - `escapeHtml(str)`, `formatTime(isoStr)`, `formatCurrency(usd, decimals)`
+  - `escapeHtml(str)`, `stripAnsi(str)`, `formatTime(isoStr)`, `formatCurrency(usd, decimals)`
   - `getSeatColor(seatId)`, `getAvatarEmoji(text)`
-  - `renderMarkdown(text)` — safe markdown + `/shared/...` links + `@mentions`
-  - `showToast(message, type = "info", durationMs = 3800)` — types: `"info" | "success" | "warning" | "error"`
+  - `renderMarkdown(text)` — safe markdown (headings, lists, GFM tables, `[label](url)` & `/shared/...` links, `@mentions`, ANSI-stripped)
+  - `showToast(message, type = "info", durationMs = 3800, options = {})` — types: `"info" | "success" | "warning" | "error"`
   - `confirmDialog({ title, message, confirmLabel, cancelLabel, tone })` — returns `Promise<boolean>`
 
 ---
@@ -117,7 +118,8 @@ export function renderCoordMessage(role, content, toolCalls = [], timestamp = nu
 export function renderLaunchCard(cardData, createdSessionId = null)
 export function renderMutationBadge(badgeData)
 export function renderAssistancePetition(petition)
-export function renderHandoffCard(handoff)
+export function renderHandoffCard(handoff, options = {})
+export function syncHandoffCardsStatus(sessionId, sessionStatus)
 export async function openMindDrawer(seatId, initialTab = "thoughts")
 export function closeMindDrawer()
 export async function refreshMindDrawerContent()

@@ -60,7 +60,9 @@ class SessionRecord:
 
     @property
     def is_budget_exceeded(self) -> bool:
-        """Whether session total cost has exceeded budget limit."""
+        """Whether session total cost has exceeded budget limit (<= 0.0 is unlimited)."""
+        if self.budget_limit_usd <= 0.0:
+            return False
         return self.total_cost_usd >= self.budget_limit_usd
 
 
@@ -82,6 +84,14 @@ class SeatRecord:
     status: str = "ACTIVE"  # ACTIVE | REMOVED
     joined_at_seq_id: int = 0
     removed_at_seq_id: Optional[int] = None
+    onboarding_mode: str = "full_public"
+
+    def __post_init__(self) -> None:
+        if self.onboarding_mode == "full_public":
+            cfg = self.config
+            if cfg.get("onboarding_mode"):
+                self.onboarding_mode = str(cfg["onboarding_mode"])
+        self.onboarding_mode = (self.onboarding_mode or "full_public").lower()
 
     @property
     def is_active(self) -> bool:
@@ -221,6 +231,7 @@ CREATE TABLE IF NOT EXISTS seats (
     status TEXT NOT NULL DEFAULT 'ACTIVE',
     joined_at_seq_id INTEGER NOT NULL DEFAULT 0,
     removed_at_seq_id INTEGER,
+    onboarding_mode TEXT NOT NULL DEFAULT 'full_public',
     PRIMARY KEY (session_id, id)
 );
 
@@ -367,6 +378,8 @@ class Storage:
                 conn.execute("ALTER TABLE seats ADD COLUMN joined_at_seq_id INTEGER NOT NULL DEFAULT 0;")
             if "removed_at_seq_id" not in seat_cols:
                 conn.execute("ALTER TABLE seats ADD COLUMN removed_at_seq_id INTEGER;")
+            if "onboarding_mode" not in seat_cols:
+                conn.execute("ALTER TABLE seats ADD COLUMN onboarding_mode TEXT NOT NULL DEFAULT 'full_public';")
 
         # 3. Coordinator messages table & index check
         conn.execute(
@@ -558,15 +571,10 @@ class Storage:
         initiator_seat_id: Optional[str] = None,
     ) -> Optional[SessionRecord]:
         """Set session status to CLOSING_WINDOW and record closing initiator."""
-        sid = session_id
+        sid = session_id or self.session_id
         initiator = closing_initiator_seat_id or initiator_seat_id
-        if sid is not None and initiator is None and self.session_id is not None and sid != self.session_id:
-            if self.get_seat(sid, self.session_id) is not None:
-                initiator = sid
-                sid = self.session_id
-
         return self.update_session(
-            session_id=sid or self.session_id,
+            session_id=sid,
             status="CLOSING_WINDOW",
             closing_initiator_seat_id=initiator,
         )
@@ -594,6 +602,15 @@ class Storage:
         status = row["status"] if "status" in keys and row["status"] is not None else "ACTIVE"
         joined_at_seq_id = int(row["joined_at_seq_id"]) if "joined_at_seq_id" in keys and row["joined_at_seq_id"] is not None else 0
         removed_at_seq_id = int(row["removed_at_seq_id"]) if "removed_at_seq_id" in keys and row["removed_at_seq_id"] is not None else None
+        raw_onboarding = row["onboarding_mode"] if "onboarding_mode" in keys and row["onboarding_mode"] is not None else None
+        if not raw_onboarding or raw_onboarding == "full_public":
+            try:
+                cfg = json.loads(row["config_json"] or "{}")
+                if isinstance(cfg, dict) and cfg.get("onboarding_mode"):
+                    raw_onboarding = str(cfg["onboarding_mode"])
+            except Exception:
+                pass
+        onboarding_mode = (raw_onboarding or "full_public").lower()
 
         return SeatRecord(
             id=row["id"],
@@ -611,6 +628,7 @@ class Storage:
             status=status,
             joined_at_seq_id=joined_at_seq_id,
             removed_at_seq_id=removed_at_seq_id,
+            onboarding_mode=onboarding_mode,
         )
 
     def upsert_seat(
@@ -626,11 +644,27 @@ class Storage:
         status: Optional[str] = None,
         joined_at_seq_id: Optional[int] = None,
         removed_at_seq_id: Optional[int] = None,
+        onboarding_mode: Optional[str] = None,
+        reset_cost: bool = False,
         **kwargs: Any,
     ) -> SeatRecord:
         """Insert or update a seat record."""
+        kw_joined = kwargs.get("joined_at_seq_id")
+        kw_onboarding = kwargs.get("onboarding_mode")
+        explicit_joined = (joined_at_seq_id is not None) or ("joined_at_seq_id" in kwargs and kw_joined is not None)
+        explicit_onboarding = (onboarding_mode is not None) or ("onboarding_mode" in kwargs and kw_onboarding is not None)
+
         if isinstance(seat, str):
             sid = session_id or self.session_id
+            cfg_dict = config if isinstance(config, dict) else {}
+            resolved_onboarding = (
+                onboarding_mode
+                or kw_onboarding
+                or cfg_dict.get("onboarding_mode")
+                or "full_public"
+            )
+            if not explicit_onboarding and cfg_dict.get("onboarding_mode"):
+                explicit_onboarding = True
             seat_record = SeatRecord(
                 id=seat,
                 session_id=sid or "",
@@ -641,8 +675,9 @@ class Storage:
                 state=state,
                 config_json=json.dumps(config) if isinstance(config, dict) else (config or "{}"),
                 status=status or kwargs.get("status", "ACTIVE"),
-                joined_at_seq_id=joined_at_seq_id if joined_at_seq_id is not None else kwargs.get("joined_at_seq_id", 0),
+                joined_at_seq_id=joined_at_seq_id if joined_at_seq_id is not None else (kw_joined if kw_joined is not None else 0),
                 removed_at_seq_id=removed_at_seq_id if removed_at_seq_id is not None else kwargs.get("removed_at_seq_id", None),
+                onboarding_mode=str(resolved_onboarding).lower(),
             )
         else:
             seat_record = seat
@@ -650,8 +685,14 @@ class Storage:
                 seat_record.status = status
             if joined_at_seq_id is not None:
                 seat_record.joined_at_seq_id = joined_at_seq_id
+            elif seat_record.joined_at_seq_id > 0:
+                explicit_joined = True
             if removed_at_seq_id is not None:
                 seat_record.removed_at_seq_id = removed_at_seq_id
+            if onboarding_mode is not None:
+                seat_record.onboarding_mode = str(onboarding_mode).lower()
+            elif seat_record.onboarding_mode and seat_record.onboarding_mode != "full_public":
+                explicit_onboarding = True
 
         sid = seat_record.session_id or self.session_id
         if not sid:
@@ -664,8 +705,9 @@ class Storage:
                 INSERT INTO seats (
                     id, session_id, display_name, provider, model_id, role_brief,
                     state, last_seen_seq_id, context_checkpoint_seq_id, memory_checkpoint_text,
-                    total_cost_usd, config_json, status, joined_at_seq_id, removed_at_seq_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    total_cost_usd, config_json, status, joined_at_seq_id, removed_at_seq_id,
+                    onboarding_mode
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id, id) DO UPDATE SET
                     display_name = excluded.display_name,
                     provider = excluded.provider,
@@ -675,11 +717,24 @@ class Storage:
                     last_seen_seq_id = MAX(seats.last_seen_seq_id, excluded.last_seen_seq_id),
                     context_checkpoint_seq_id = MAX(seats.context_checkpoint_seq_id, excluded.context_checkpoint_seq_id),
                     memory_checkpoint_text = COALESCE(excluded.memory_checkpoint_text, seats.memory_checkpoint_text),
-                    total_cost_usd = CASE WHEN excluded.total_cost_usd > 0 THEN excluded.total_cost_usd ELSE seats.total_cost_usd END,
+                    total_cost_usd = CASE
+                        WHEN ? THEN excluded.total_cost_usd
+                        ELSE MAX(seats.total_cost_usd, excluded.total_cost_usd)
+                    END,
                     config_json = CASE WHEN excluded.config_json IS NOT NULL AND excluded.config_json != '{}' THEN excluded.config_json ELSE seats.config_json END,
                     status = excluded.status,
-                    joined_at_seq_id = CASE WHEN seats.joined_at_seq_id > 0 THEN seats.joined_at_seq_id ELSE excluded.joined_at_seq_id END,
-                    removed_at_seq_id = excluded.removed_at_seq_id
+                    joined_at_seq_id = CASE
+                        WHEN ? THEN excluded.joined_at_seq_id
+                        WHEN seats.status = 'REMOVED' AND excluded.status = 'ACTIVE' THEN excluded.joined_at_seq_id
+                        WHEN seats.joined_at_seq_id = 0 AND excluded.joined_at_seq_id > 0 THEN excluded.joined_at_seq_id
+                        ELSE seats.joined_at_seq_id
+                    END,
+                    removed_at_seq_id = excluded.removed_at_seq_id,
+                    onboarding_mode = CASE
+                        WHEN ? THEN excluded.onboarding_mode
+                        WHEN seats.status = 'REMOVED' AND excluded.status = 'ACTIVE' THEN excluded.onboarding_mode
+                        ELSE seats.onboarding_mode
+                    END
                 """,
                 (
                     seat_record.id,
@@ -697,6 +752,10 @@ class Storage:
                     seat_record.status,
                     seat_record.joined_at_seq_id,
                     seat_record.removed_at_seq_id,
+                    seat_record.onboarding_mode,
+                    1 if reset_cost else 0,
+                    1 if explicit_joined else 0,
+                    1 if explicit_onboarding else 0,
                 )
             )
             conn.execute("COMMIT;")
@@ -718,6 +777,7 @@ class Storage:
         config: Optional[Dict[str, Any]] = None,
         state: str = "PARKED",
         status: str = "ACTIVE",
+        onboarding_mode: Optional[str] = None,
         **kwargs: Any,
     ) -> SeatRecord:
         """Hot-add an active seat to a council session."""
@@ -741,6 +801,7 @@ class Storage:
                 status=status,
                 joined_at_seq_id=joined_at_seq_id,
                 removed_at_seq_id=None,
+                onboarding_mode=onboarding_mode,
                 **kwargs,
             )
         else:
@@ -748,7 +809,13 @@ class Storage:
             seat.status = status
             seat.joined_at_seq_id = joined_at_seq_id
             seat.removed_at_seq_id = None
-            return self.upsert_seat(seat)
+            if onboarding_mode is not None:
+                seat.onboarding_mode = str(onboarding_mode).lower()
+            return self.upsert_seat(
+                seat,
+                joined_at_seq_id=joined_at_seq_id,
+                onboarding_mode=seat.onboarding_mode,
+            )
 
     def soft_remove_seat(
         self,
@@ -828,6 +895,15 @@ class Storage:
             cursor = conn.execute(sql, tuple(params))
             return [self._row_to_seat(row) for row in cursor.fetchall()]
 
+    def get_seats(
+        self,
+        session_id: Optional[str] = None,
+        active_only: bool = False,
+        status: Optional[str] = None,
+    ) -> List[SeatRecord]:
+        """Alias for list_seats."""
+        return self.list_seats(session_id=session_id, active_only=active_only, status=status)
+
     def get_active_seats(self, session_id: Optional[str] = None) -> List[SeatRecord]:
         """Retrieve only ACTIVE seats for a session."""
         return self.list_seats(session_id=session_id, active_only=True)
@@ -887,8 +963,9 @@ class Storage:
         cached_tokens: int = 0,
         output_tokens: int = 0,
         cost_usd: float = 0.0,
+        charge_cost: bool = True,
     ) -> EventRecord:
-        """Log an event atomically, update costs, and enforce budget thresholds.
+        """Log an event atomically, update costs (when charge_cost=True), and enforce budget thresholds.
         
         Returns:
             The committed EventRecord with its generated seq_id.
@@ -936,8 +1013,8 @@ class Storage:
             )
             seq_id = cursor.lastrowid
 
-            # 2. Update costs if cost_usd > 0
-            if cost_usd > 0:
+            # 2. Update costs if cost_usd > 0 and charge_cost is True
+            if cost_usd > 0 and charge_cost:
                 if seat_id:
                     conn.execute(
                         """
@@ -957,17 +1034,19 @@ class Storage:
                     (cost_usd, sid)
                 )
 
-                # Check budget threshold
+                # Check budget threshold (budget_limit_usd <= 0.0 is unlimited)
                 sess_cur = conn.execute(
                     "SELECT budget_limit_usd, total_cost_usd, status FROM sessions WHERE id = ?",
                     (sid,)
                 )
                 sess_row = sess_cur.fetchone()
-                if sess_row and sess_row["status"] not in ("COMPLETED", "TERMINATED"):
-                    if float(sess_row["total_cost_usd"]) >= float(sess_row["budget_limit_usd"]):
+                if sess_row and sess_row["status"] not in ("COMPLETED", "TERMINATED", "AWAITING_REVIEW", "BUDGET_PAUSED"):
+                    lim = float(sess_row["budget_limit_usd"])
+                    tot = float(sess_row["total_cost_usd"])
+                    if lim > 0.0 and tot >= lim:
                         logger.warning(
                             "Session %s reached budget cap ($%.2f >= $%.2f). Transitioning to BUDGET_PAUSED.",
-                            sid, sess_row["total_cost_usd"], sess_row["budget_limit_usd"]
+                            sid, tot, lim
                         )
                         conn.execute(
                             "UPDATE sessions SET status = 'BUDGET_PAUSED' WHERE id = ?",
@@ -1059,6 +1138,8 @@ class Storage:
         Visible(seat_id) = { e in Events | e.visibility == 'PUBLIC' 
                                          or e.seat_id == seat_id 
                                          or seat_id in e.target_seats }
+        When seat onboarding_mode == 'minimal' and joined_at_seq_id > 0, also
+        restricts events to seq_id >= joined_at_seq_id.
         Observer view (seat_id=None): Sees all events.
         """
         sid = session_id or self.session_id
@@ -1072,32 +1153,57 @@ class Storage:
             conditions.append("seq_id <= ?")
             params.append(until_seq_id)
 
-        if seat_id is not None:
-            # Check visibility using SQLite json_each or fallback
-            vis_clause = """
-                (
-                    visibility = 'PUBLIC'
-                    OR seat_id = ?
-                    OR EXISTS (
-                        SELECT 1 FROM json_each(CASE WHEN json_valid(target_seats_json) THEN target_seats_json ELSE '[]' END)
-                        WHERE value = ?
-                    )
-                )
-            """
-            conditions.append(vis_clause)
-            params.extend([seat_id, seat_id])
-
-        sql = f"SELECT * FROM events WHERE {' AND '.join(conditions)} ORDER BY seq_id ASC"
-        if limit is not None:
-            sql += f" LIMIT {int(limit)}"
+        min_seq_id: Optional[int] = None
 
         with self._lock, self.get_connection() as conn:
+            if seat_id is not None:
+                seat_cur = conn.execute(
+                    "SELECT joined_at_seq_id, onboarding_mode, config_json FROM seats WHERE session_id = ? AND id = ?",
+                    (sid, seat_id),
+                )
+                seat_row = seat_cur.fetchone()
+                if seat_row is not None:
+                    joined_seq = int(seat_row["joined_at_seq_id"] or 0)
+                    keys = seat_row.keys()
+                    ob_mode = (seat_row["onboarding_mode"] if "onboarding_mode" in keys and seat_row["onboarding_mode"] else "full_public").lower()
+                    if ob_mode == "full_public":
+                        try:
+                            cfg = json.loads(seat_row["config_json"] or "{}")
+                            if isinstance(cfg, dict) and cfg.get("onboarding_mode"):
+                                ob_mode = str(cfg["onboarding_mode"]).lower()
+                        except Exception:
+                            pass
+                    if ob_mode == "minimal" and joined_seq > 0:
+                        min_seq_id = joined_seq
+                        conditions.append("seq_id >= ?")
+                        params.append(joined_seq)
+
+                # Check visibility using SQLite json_each or fallback
+                vis_clause = """
+                    (
+                        visibility = 'PUBLIC'
+                        OR seat_id = ?
+                        OR EXISTS (
+                            SELECT 1 FROM json_each(CASE WHEN json_valid(target_seats_json) THEN target_seats_json ELSE '[]' END)
+                            WHERE value = ?
+                        )
+                    )
+                """
+                conditions.append(vis_clause)
+                params.extend([seat_id, seat_id])
+
+            sql = f"SELECT * FROM events WHERE {' AND '.join(conditions)} ORDER BY seq_id ASC"
+            if limit is not None:
+                sql += f" LIMIT {int(limit)}"
+
             try:
                 cursor = conn.execute(sql, tuple(params))
                 return [self._row_to_event(row) for row in cursor.fetchall()]
             except sqlite3.OperationalError:
                 # Fallback if json_each is not supported
-                return self._fallback_filter_visible_events(sid, seat_id, since_seq_id, until_seq_id, limit)
+                return self._fallback_filter_visible_events(
+                    sid, seat_id, since_seq_id, until_seq_id, limit, min_seq_id=min_seq_id
+                )
 
     def _fallback_filter_visible_events(
         self,
@@ -1105,7 +1211,8 @@ class Storage:
         seat_id: Optional[str],
         since_seq_id: int,
         until_seq_id: Optional[int],
-        limit: Optional[int]
+        limit: Optional[int],
+        min_seq_id: Optional[int] = None,
     ) -> List[EventRecord]:
         """Python-level fallback for visibility filtering."""
         all_events = self.get_events(sid, since_seq_id=since_seq_id, until_seq_id=until_seq_id)
@@ -1114,6 +1221,8 @@ class Storage:
 
         visible = []
         for e in all_events:
+            if min_seq_id is not None and e.seq_id < min_seq_id:
+                continue
             if e.visibility == "PUBLIC" or e.seat_id == seat_id or seat_id in e.target_seats:
                 visible.append(e)
                 if limit and len(visible) >= limit:
@@ -1305,6 +1414,23 @@ class Storage:
                     "UPDATE sessions SET total_cost_usd = total_cost_usd + ? WHERE id = ?",
                     (cost_usd, sess_id)
                 )
+                sess_cur = conn.execute(
+                    "SELECT budget_limit_usd, total_cost_usd, status FROM sessions WHERE id = ?",
+                    (sess_id,)
+                )
+                sess_row = sess_cur.fetchone()
+                if sess_row and sess_row["status"] == "RUNNING":
+                    lim = float(sess_row["budget_limit_usd"])
+                    tot = float(sess_row["total_cost_usd"])
+                    if lim > 0.0 and tot >= lim:
+                        logger.warning(
+                            "Session %s reached budget cap ($%.2f >= $%.2f) during coordinator message. Transitioning to BUDGET_PAUSED.",
+                            sess_id, tot, lim
+                        )
+                        conn.execute(
+                            "UPDATE sessions SET status = 'BUDGET_PAUSED' WHERE id = ?",
+                            (sess_id,)
+                        )
             conn.execute("COMMIT;")
 
         msg = self.get_coordinator_message(msg_id)
@@ -1329,7 +1455,7 @@ class Storage:
         since_id: Optional[int] = None,
         all_sessions: bool = False,
     ) -> List[CoordinatorMessageRecord]:
-        """Retrieve coordinator messages with optional session and cursor filters."""
+        """Retrieve coordinator messages in chronological order (newest N when limit is set)."""
         conditions = []
         params: List[Any] = []
 
@@ -1346,13 +1472,16 @@ class Storage:
         sql = "SELECT * FROM coordinator_messages"
         if conditions:
             sql += f" WHERE {' AND '.join(conditions)}"
-        sql += " ORDER BY id ASC"
+        sql += " ORDER BY id DESC"
         if limit is not None:
-            sql += f" LIMIT {int(limit)}"
+            sql += " LIMIT ?"
+            params.append(max(0, int(limit)))
 
         with self._lock, self.get_connection() as conn:
             cursor = conn.execute(sql, tuple(params))
-            return [self._row_to_coordinator_message(row) for row in cursor.fetchall()]
+            rows = cursor.fetchall()
+            rows.reverse()
+            return [self._row_to_coordinator_message(row) for row in rows]
 
     @staticmethod
     def _row_to_coordinator_message(row: sqlite3.Row) -> CoordinatorMessageRecord:
@@ -1406,9 +1535,9 @@ class Storage:
             if sess_row:
                 tot = float(sess_row["total_cost_usd"])
                 lim = float(sess_row["budget_limit_usd"])
-                if tot >= lim:
+                if lim > 0.0 and tot >= lim:
                     is_budget_exceeded = True
-                    if sess_row["status"] not in ("COMPLETED", "TERMINATED"):
+                    if sess_row["status"] not in ("COMPLETED", "TERMINATED", "AWAITING_REVIEW", "BUDGET_PAUSED"):
                         conn.execute("UPDATE sessions SET status = 'BUDGET_PAUSED' WHERE id = ?", (sid,))
 
             conn.execute("COMMIT;")
@@ -1440,6 +1569,17 @@ class Storage:
     # Exact Time-Travel Forking (Section 7)
     # -----------------------------------------------------------------
 
+    @staticmethod
+    def _clean_git_env() -> Dict[str, str]:
+        env = os.environ.copy()
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["LC_ALL"] = "C"
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env.pop("GIT_DIR", None)
+        env.pop("GIT_WORK_TREE", None)
+        env.pop("GIT_INDEX_FILE", None)
+        return env
+
     def fork_session(
         self,
         session_id: str,
@@ -1452,7 +1592,8 @@ class Storage:
         """Fork a session timeline at target_seq_id cleanly without touching parent.
         
         Preserves exact history <= target_seq_id, checks out Git commit at that point,
-        snapshots private folders, and initializes new council.db with status PAUSED.
+        snapshots private folders (excluding seats joined after target_seq_id),
+        and initializes new council.db with status PAUSED.
         
         Returns:
             The newly created session_id.
@@ -1497,6 +1638,13 @@ class Storage:
             )
             copied_events = [self._row_to_event(r) for r in ev_cursor.fetchall()]
 
+            # Check whether parent session has ANY event-level git_commit_sha tracking
+            git_tracked_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM events WHERE session_id = ? AND git_commit_sha IS NOT NULL AND git_commit_sha != ''",
+                (session_id,)
+            ).fetchone()
+            parent_has_git_event_shas = bool(git_tracked_row and int(git_tracked_row["cnt"]) > 0)
+
             # Seats
             st_cursor = conn.execute("SELECT * FROM seats WHERE session_id = ?", (session_id,))
             copied_seats = st_cursor.fetchall()
@@ -1521,6 +1669,8 @@ class Storage:
         for e in copied_events:
             if e.seat_id:
                 seat_fork_costs[e.seat_id] = seat_fork_costs.get(e.seat_id, 0.0) + e.cost_usd
+
+        excluded_seat_ids: set[str] = set()
 
         # Write to new council database
         with new_storage._lock, new_storage.get_connection() as new_conn:
@@ -1556,9 +1706,11 @@ class Storage:
                 st_joined = int(st["joined_at_seq_id"]) if "joined_at_seq_id" in st_keys and st["joined_at_seq_id"] is not None else 0
                 st_removed = int(st["removed_at_seq_id"]) if "removed_at_seq_id" in st_keys and st["removed_at_seq_id"] is not None else None
                 st_status = st["status"] if "status" in st_keys and st["status"] is not None else "ACTIVE"
+                st_onboarding = st["onboarding_mode"] if "onboarding_mode" in st_keys and st["onboarding_mode"] is not None else "full_public"
 
                 # If seat joined after target_seq_id, it did not exist yet at fork point
                 if st_joined > target_seq_id:
+                    excluded_seat_ids.add(seat_id)
                     continue
 
                 # If seat was removed after target_seq_id, at fork point it was still ACTIVE
@@ -1576,8 +1728,9 @@ class Storage:
                     INSERT INTO seats (
                         id, session_id, display_name, provider, model_id, role_brief,
                         state, last_seen_seq_id, context_checkpoint_seq_id, memory_checkpoint_text,
-                        total_cost_usd, config_json, status, joined_at_seq_id, removed_at_seq_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'PARKED', ?, ?, ?, ?, ?, ?, ?, ?)
+                        total_cost_usd, config_json, status, joined_at_seq_id, removed_at_seq_id,
+                        onboarding_mode
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'PARKED', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         seat_id,
@@ -1594,6 +1747,7 @@ class Storage:
                         seat_fork_status,
                         st_joined,
                         seat_fork_removed,
+                        st_onboarding,
                     )
                 )
 
@@ -1667,11 +1821,14 @@ class Storage:
 
             new_conn.execute("COMMIT;")
 
-        # 4. Clone Git repository in /shared/ and checkout target commit
-        latest_git_sha = None
+        # 4. Clone Git repository in /shared/ and checkout target commit on master
+        latest_git_sha: Optional[str] = None
         for e in reversed(copied_events):
-            if e.git_commit_sha:
-                latest_git_sha = e.git_commit_sha
+            sha_cand = e.git_commit_sha
+            if not sha_cand and isinstance(e.payload, dict):
+                sha_cand = e.payload.get("git_commit_sha")
+            if sha_cand:
+                latest_git_sha = str(sha_cand)
                 break
 
         src_shared = src_ws / "shared"
@@ -1679,28 +1836,98 @@ class Storage:
         if (src_shared / ".git").is_dir():
             if new_shared.exists():
                 shutil.rmtree(new_shared, ignore_errors=True)
+            git_env = self._clean_git_env()
             try:
                 # Clone local repo cleanly with full object copy independence
                 subprocess.run(
                     ["git", "clone", "--no-hardlinks", str(src_shared), str(new_shared)],
                     check=True,
                     capture_output=True,
-                    text=True
+                    text=True,
+                    env=git_env,
                 )
                 # Disconnect remote origin to guarantee timeline divergence and zero upstream contamination
                 subprocess.run(
                     ["git", "remote", "remove", "origin"],
                     cwd=str(new_shared),
                     capture_output=True,
-                    text=True
+                    text=True,
+                    env=git_env,
                 )
-                if latest_git_sha:
+
+                target_checkout_sha: Optional[str] = latest_git_sha
+                if target_seq_id <= 0:
+                    # Reset master to the initial root commit (or clean empty orphan tree)
+                    root_res = subprocess.run(
+                        ["git", "rev-list", "--max-parents=0", "HEAD"],
+                        cwd=str(new_shared),
+                        capture_output=True,
+                        text=True,
+                        env=git_env,
+                    )
+                    root_lines = [ln.strip() for ln in root_res.stdout.splitlines() if ln.strip()]
+                    if root_res.returncode == 0 and root_lines:
+                        target_checkout_sha = root_lines[0]
+                    else:
+                        subprocess.run(
+                            ["git", "checkout", "--orphan", "master"],
+                            cwd=str(new_shared),
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                            env=git_env,
+                        )
+                        subprocess.run(
+                            ["git", "rm", "-rf", "--ignore-unmatch", "."],
+                            cwd=str(new_shared),
+                            capture_output=True,
+                            text=True,
+                            env=git_env,
+                        )
+                        subprocess.run(
+                            ["git", "commit", "--allow-empty", "-m", "chore: initial council workspace commit"],
+                            cwd=str(new_shared),
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                            env=git_env,
+                        )
+                        target_checkout_sha = None
+                elif not target_checkout_sha:
+                    # No commit SHA recorded in copied_events (<= target_seq_id).
+                    # If later events recorded SHAs, rewind to root commit; else consult git log by target timestamp.
+                    if not parent_has_git_event_shas and copied_events and copied_events[-1].created_at:
+                        ts_raw = copied_events[-1].created_at.strip()
+                        ts_iso = ts_raw.replace(" ", "T") + "Z" if ("T" not in ts_raw and "Z" not in ts_raw and "+" not in ts_raw) else ts_raw
+                        log_res = subprocess.run(
+                            ["git", "log", "-n", "1", "--format=%H", f"--before={ts_iso}"],
+                            cwd=str(new_shared),
+                            capture_output=True,
+                            text=True,
+                            env=git_env,
+                        )
+                        if log_res.returncode == 0 and log_res.stdout.strip():
+                            target_checkout_sha = log_res.stdout.strip()
+                    if not target_checkout_sha:
+                        root_res = subprocess.run(
+                            ["git", "rev-list", "--max-parents=0", "HEAD"],
+                            cwd=str(new_shared),
+                            capture_output=True,
+                            text=True,
+                            env=git_env,
+                        )
+                        root_lines = [ln.strip() for ln in root_res.stdout.splitlines() if ln.strip()]
+                        if root_res.returncode == 0 and root_lines:
+                            target_checkout_sha = root_lines[0]
+
+                if target_checkout_sha:
                     subprocess.run(
-                        ["git", "checkout", latest_git_sha],
+                        ["git", "checkout", "-B", "master", target_checkout_sha],
                         cwd=str(new_shared),
                         check=True,
                         capture_output=True,
-                        text=True
+                        text=True,
+                        env=git_env,
                     )
             except Exception as exc:
                 logger.warning("Git clone/checkout failed during fork: %s; falling back to file copy", exc)
@@ -1713,12 +1940,14 @@ class Storage:
         (new_shared / "papers").mkdir(parents=True, exist_ok=True)
         (new_shared / "tools").mkdir(parents=True, exist_ok=True)
 
-        # 5. Restore private scratchpad snapshots with socket/device protection
+        # 5. Restore private scratchpad snapshots (excluding seats joined after target_seq_id)
         src_private = src_ws / "private"
         new_private = new_ws / "private"
         if src_private.is_dir():
             for seat_dir in src_private.iterdir():
                 if seat_dir.is_dir():
+                    if seat_dir.name in excluded_seat_ids:
+                        continue
                     dst_seat_dir = new_private / seat_dir.name
                     dst_seat_dir.mkdir(parents=True, exist_ok=True)
                     (dst_seat_dir / ".logs").mkdir(parents=True, exist_ok=True)
@@ -1815,6 +2044,10 @@ class Storage:
     async def async_list_seats(self, *args, **kwargs) -> List[SeatRecord]:
         """Asynchronously list seats."""
         return await asyncio.to_thread(self.list_seats, *args, **kwargs)
+
+    async def async_get_seats(self, *args, **kwargs) -> List[SeatRecord]:
+        """Asynchronously list seats (alias for async_list_seats)."""
+        return await asyncio.to_thread(self.get_seats, *args, **kwargs)
 
     async def async_update_seat_state(self, *args, **kwargs) -> None:
         """Asynchronously update seat state."""
@@ -1973,6 +2206,9 @@ class AsyncStorage:
 
     async def list_seats(self, *args, **kwargs) -> List[SeatRecord]:
         return await self._sync_storage.async_list_seats(*args, **kwargs)
+
+    async def get_seats(self, *args, **kwargs) -> List[SeatRecord]:
+        return await self._sync_storage.async_get_seats(*args, **kwargs)
 
     async def update_seat_state(self, *args, **kwargs) -> None:
         await self._sync_storage.async_update_seat_state(*args, **kwargs)

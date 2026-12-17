@@ -4,12 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sovereign Council</title>
-  <link rel="stylesheet" href="/ui/css/tokens.css?v=3" />
-  <link rel="stylesheet" href="/ui/style.css?v=3" />
-  <link rel="stylesheet" href="/ui/css/chrome.css?v=3" />
-  <link rel="stylesheet" href="/ui/css/studio.css?v=3" />
-  <link rel="stylesheet" href="/ui/css/deck.css?v=3" />
-  <link rel="stylesheet" href="/ui/css/views.css?v=3" />
+  <link rel="stylesheet" href="/ui/css/tokens.css?v=4" />
+  <link rel="stylesheet" href="/ui/style.css?v=4" />
+  <link rel="stylesheet" href="/ui/css/chrome.css?v=4" />
+  <link rel="stylesheet" href="/ui/css/studio.css?v=4" />
+  <link rel="stylesheet" href="/ui/css/deck.css?v=4" />
+  <link rel="stylesheet" href="/ui/css/views.css?v=4" />
 </head>
 <body>
   <!-- ========================================================================= -->
@@ -334,7 +334,12 @@
 
       <div id="tab-stage-view" class="stage-tab-content active">
         <div class="stage-iframe-wrapper">
-          <iframe id="stage-iframe" src="about:blank" title="Live Stage Preview"></iframe>
+          <iframe
+            id="stage-iframe"
+            src="about:blank"
+            title="Live Stage Preview"
+            sandbox="allow-scripts allow-forms allow-modals allow-popups"
+          ></iframe>
         </div>
       </div>
 
@@ -728,6 +733,6 @@
   <!-- Non-blocking Apple Toast Stack -->
   <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
 
-  <script type="module" src="/ui/js/main.js?v=3"></script>
+  <script type="module" src="/ui/js/main.js?v=4"></script>
 </body>
 </html>

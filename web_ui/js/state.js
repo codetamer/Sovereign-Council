@@ -39,6 +39,10 @@ export const state = {
   lastCoordResponseAt: 0,
   lastLaunchCardKey: null,
   lastLaunchCardAt: 0,
+  lastHandoffCardKey: null,
+  lastHandoffCardAt: 0,
+  lastMutationBadgeKey: null,
+  lastMutationBadgeAt: 0,
 };
 
 /**
@@ -59,8 +63,10 @@ export function resetSessionScopedState() {
   state.firewallAudit = [];
   state.gitCommits = [];
   state.selectedCommitSha = null;
+  state.selectedSeatId = null;
   state.sessionStats = null;
   state.sharedTools = null;
+  state.activeHandoff = null;
   state.replaySeq = 0;
   if (state.replayInterval) {
     clearInterval(state.replayInterval);

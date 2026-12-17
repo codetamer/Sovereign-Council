@@ -184,7 +184,6 @@
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-popover);
   pointer-events: none;
-  transform: translate(12px, -12px);
   transition: opacity var(--duration-fast) var(--ease-apple);
 }
 

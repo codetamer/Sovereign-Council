@@ -28,6 +28,95 @@ export async function fetchText(path) {
   return await res.text();
 }
 
+function isBinaryBuffer(buf, contentType = "") {
+  const ct = String(contentType || "").toLowerCase();
+  if (
+    ct.startsWith("image/") ||
+    ct.startsWith("audio/") ||
+    ct.startsWith("video/") ||
+    ct.includes("application/octet-stream") ||
+    ct.includes("application/pdf") ||
+    ct.includes("application/zip") ||
+    ct.includes("application/gzip") ||
+    ct.includes("application/wasm") ||
+    ct.startsWith("font/")
+  ) {
+    return true;
+  }
+  const bytes = new Uint8Array(buf);
+  const sampleLen = Math.min(bytes.length, 8192);
+  if (sampleLen === 0) return false;
+  let suspicious = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = bytes[i];
+    if (b === 0) return true;
+    if ((b < 7 || (b > 13 && b < 32)) && b !== 27) {
+      suspicious += 1;
+    }
+  }
+  return suspicious / sampleLen > 0.1;
+}
+
+function formatHexPreview(buf, maxBytes = 512) {
+  const bytes = new Uint8Array(buf);
+  const sliceLen = Math.min(bytes.length, maxBytes);
+  const lines = [];
+  for (let offset = 0; offset < sliceLen; offset += 16) {
+    const chunk = bytes.subarray(offset, Math.min(offset + 16, sliceLen));
+    const addr = offset.toString(16).padStart(4, "0");
+    const hexParts = [];
+    let ascii = "";
+    for (let i = 0; i < 16; i++) {
+      if (i < chunk.length) {
+        const b = chunk[i];
+        hexParts.push(b.toString(16).padStart(2, "0"));
+        ascii += b >= 32 && b <= 126 ? String.fromCharCode(b) : ".";
+      } else {
+        hexParts.push("  ");
+      }
+    }
+    lines.push(`${addr}  ${hexParts.slice(0, 8).join(" ")}  ${hexParts.slice(8).join(" ")}  |${ascii}|`);
+  }
+  if (bytes.length > maxBytes) {
+    lines.push(`... (${(bytes.length - maxBytes).toLocaleString()} more bytes)`);
+  }
+  return lines.join("\n");
+}
+
+export async function fetchFilePreview(path) {
+  const res = await fetch(path);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch file (${res.status})`);
+  }
+  const contentType = res.headers.get("content-type") || "application/octet-stream";
+  const buf = await res.arrayBuffer();
+  const binary = isBinaryBuffer(buf, contentType);
+  if (binary) {
+    return {
+      isBinary: true,
+      contentType,
+      sizeBytes: buf.byteLength,
+      text: "",
+      hexPreview: formatHexPreview(buf),
+    };
+  }
+  const text = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+  return {
+    isBinary: false,
+    contentType,
+    sizeBytes: buf.byteLength,
+    text,
+    hexPreview: "",
+  };
+}
+
+function encodePathSegments(filePath) {
+  return String(filePath || "")
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
 // Sessions & Transport
 export const getSessions = () => api("/api/sessions");
 export const getSession = (sid) => api(`/api/sessions/${sid}`);
@@ -43,34 +132,69 @@ export const resolveHandoff = (sid, payload) =>
 export const getSessionStats = (sid) => api(`/api/sessions/${sid}/stats`);
 
 // Seats, Mind & Private Files
-export const getSeats = (sid) => api(`/api/sessions/${sid}/seats`);
+export const getSeats = (sid, { includeRemoved = true } = {}) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/seats?include_removed=${Boolean(includeRemoved)}`);
 export const hotAddSeat = (sid, payload) =>
-  api(`/api/sessions/${sid}/seats/hot-add`, { method: "POST", body: JSON.stringify(payload) });
-export const hotRemoveSeat = (sid, seatId, reason = "Observer manual retirement") =>
-  api(`/api/sessions/${sid}/seats/${seatId}/hot-remove`, {
+  api(`/api/sessions/${encodeURIComponent(sid)}/seats/hot-add`, {
     method: "POST",
-    body: JSON.stringify({ reason }),
+    body: JSON.stringify(payload),
   });
-export const getSeatMind = (sid, seatId) => api(`/api/sessions/${sid}/seats/${seatId}/mind`);
-export const getSeatFiles = (sid, seatId) => api(`/api/sessions/${sid}/seats/${seatId}/files`);
+export const hotRemoveSeat = (sid, seatId, reason = "Observer manual retirement") =>
+  api(
+    `/api/sessions/${encodeURIComponent(sid)}/seats/${encodeURIComponent(seatId)}/hot-remove`,
+    {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }
+  );
+export const getSeatMind = (sid, seatId) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/seats/${encodeURIComponent(seatId)}/mind`);
+export const getSeatFiles = (sid, seatId) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/seats/${encodeURIComponent(seatId)}/files`);
 export const getSeatFileContent = (sid, seatId, filePath) =>
-  fetchText(`/api/sessions/${sid}/seats/${seatId}/files/${encodeURI(filePath)}`);
+  fetchText(
+    `/api/sessions/${encodeURIComponent(sid)}/seats/${encodeURIComponent(seatId)}/files/${encodePathSegments(filePath)}`
+  );
+export const getSeatFilePreview = (sid, seatId, filePath) =>
+  fetchFilePreview(
+    `/api/sessions/${encodeURIComponent(sid)}/seats/${encodeURIComponent(seatId)}/files/${encodePathSegments(filePath)}`
+  );
 export const sendSeatDm = (sid, payload) =>
-  api(`/api/sessions/${sid}/dm`, { method: "POST", body: JSON.stringify(payload) });
+  api(`/api/sessions/${encodeURIComponent(sid)}/dm`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 
 // Board Events & Observer Broadcast
-export const getEvents = (sid, { sinceSeq = 0, limit = 300, includeThoughts = true } = {}) =>
-  api(
-    `/api/sessions/${sid}/events?since_seq=${sinceSeq}&limit=${limit}&include_thoughts=${includeThoughts}`
-  );
+export const getEvents = (
+  sid,
+  { sinceSeq = 0, limit = 1000, includeThoughts = true, tail = false } = {}
+) => {
+  const params = new URLSearchParams({
+    since_seq: String(sinceSeq),
+    limit: String(limit),
+    include_thoughts: String(Boolean(includeThoughts)),
+  });
+  if (tail) params.set("tail", "true");
+  return api(`/api/sessions/${encodeURIComponent(sid)}/events?${params.toString()}`);
+};
 export const broadcastMessage = (sid, payload) =>
-  api(`/api/sessions/${sid}/broadcast`, { method: "POST", body: JSON.stringify(payload) });
+  api(`/api/sessions/${encodeURIComponent(sid)}/broadcast`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 
 // Shared Workspace & Tools
-export const getSharedTree = (sid) => api(`/api/sessions/${sid}/shared/tree`);
+export const getSharedTree = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/shared/tree`);
 export const getSharedFile = (sid, filePath) =>
-  fetchText(`/api/sessions/${sid}/shared/file?path=${encodeURIComponent(filePath)}`);
-export const getSharedTools = (sid) => api(`/api/sessions/${sid}/tools`);
+  fetchText(`/api/sessions/${encodeURIComponent(sid)}/shared/file?path=${encodeURIComponent(filePath)}`);
+export const getSharedFilePreview = (sid, filePath) =>
+  fetchFilePreview(
+    `/api/sessions/${encodeURIComponent(sid)}/shared/file?path=${encodeURIComponent(filePath)}`
+  );
+export const getSharedTools = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/tools`);
 
 // Git Ledger
 export const getGitLog = (sid, limit = 30) => api(`/api/sessions/${sid}/git/log?limit=${limit}`);
@@ -121,12 +245,12 @@ export function disconnectSessionWs() {
   }
 }
 
-export function connectSessionWs(sessionId, onMessage) {
+export function connectSessionWs(sessionId, onMessage, onOpen = null, isReconnect = false) {
   disconnectSessionWs();
   if (!sessionId) return;
 
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const wsUrl = `${proto}//${window.location.host}/ws/sessions/${sessionId}`;
+  const wsUrl = `${proto}//${window.location.host}/ws/sessions/${encodeURIComponent(sessionId)}`;
 
   try {
     const ws = new WebSocket(wsUrl);
@@ -138,6 +262,9 @@ export function connectSessionWs(sessionId, onMessage) {
         ws.send(JSON.stringify({ action: "ping" }));
       } catch (_) {
         /* noop */
+      }
+      if (typeof onOpen === "function") {
+        onOpen(isReconnect);
       }
     };
 
@@ -155,7 +282,7 @@ export function connectSessionWs(sessionId, onMessage) {
     ws.onclose = () => {
       state.wsReconnectTimer = setTimeout(() => {
         if (state.currentSessionId === sessionId) {
-          connectSessionWs(sessionId, onMessage);
+          connectSessionWs(sessionId, onMessage, onOpen, true);
         }
       }, sessionWsDelay);
       sessionWsDelay = Math.min(sessionWsDelay * 1.5, 10000);

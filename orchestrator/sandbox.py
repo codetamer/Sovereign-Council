@@ -19,14 +19,17 @@ import concurrent.futures
 import functools
 import logging
 import os
+import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
 
 logger = logging.getLogger("council.sandbox")
 
@@ -318,6 +321,8 @@ class SandboxRunner:
         self._semaphore = HybridSemaphore(self.config.max_concurrent_exec)
         self._cmd_seq = 0
         self._seq_lock = threading.Lock()
+        self._active_procs: Dict[Tuple[str, str], Set[asyncio.subprocess.Process]] = {}
+        self._procs_lock = threading.Lock()
 
         # Resolve paths
         self._detect_runtime_paths()
@@ -360,6 +365,15 @@ class SandboxRunner:
             self._cmd_seq += 1
             return self._cmd_seq
 
+    @staticmethod
+    def _validate_identifier(value: str, label: str) -> str:
+        clean = (value or "").strip()
+        if label == "seat_id":
+            clean = clean.lstrip("@")
+        if not clean or not re.fullmatch(r"[A-Za-z0-9_.-]+", clean) or clean in (".", ".."):
+            raise ValueError(f"Invalid {label}: {value!r}")
+        return clean
+
     def resolve_workspace_dirs(
         self,
         session_id: str = "default",
@@ -371,16 +385,27 @@ class SandboxRunner:
         Returns:
             Tuple of (session_dir, shared_dir, private_dir, bridge_stubs_dir, sock_path)
         """
+        clean_session = self._validate_identifier(session_id, "session_id")
+        clean_seat = self._validate_identifier(seat_id, "seat_id")
+
         if workspace_dir:
             session_dir = Path(workspace_dir).resolve()
         else:
-            session_dir = (self.config.workspace_root / session_id).resolve()
+            ws_root = self.config.workspace_root.resolve()
+            if (
+                ws_root.name == clean_session
+                or (ws_root / "council.db").exists()
+                or ((ws_root / "shared").is_dir() and (ws_root / "private").is_dir())
+            ):
+                session_dir = ws_root
+            else:
+                session_dir = (ws_root / clean_session).resolve()
 
         shared_dir = session_dir / "shared"
-        private_dir = session_dir / "private" / seat_id
+        private_dir = session_dir / "private" / clean_seat
         bridge_stubs_dir = session_dir / "bridge_stubs"
         run_dir = session_dir / "run"
-        sock_path = run_dir / f"seat_{seat_id}.sock"
+        sock_path = run_dir / f"seat_{clean_seat}.sock"
 
         # Ensure all host directories exist
         shared_dir.mkdir(parents=True, exist_ok=True)
@@ -388,13 +413,6 @@ class SandboxRunner:
         (private_dir / ".logs").mkdir(parents=True, exist_ok=True)
         bridge_stubs_dir.mkdir(parents=True, exist_ok=True)
         run_dir.mkdir(parents=True, exist_ok=True)
-
-        # Ensure socket placeholder exists so bwrap bind mount never fails
-        if not sock_path.exists():
-            try:
-                sock_path.touch()
-            except Exception:
-                pass
 
         return session_dir, shared_dir, private_dir, bridge_stubs_dir, sock_path
 
@@ -450,16 +468,22 @@ class SandboxRunner:
                 # Mount at host path as well so scripts with static shebangs succeed
                 bwrap_args.extend(["--ro-bind", abs_venv, abs_venv])
 
-        # 3. Bridge SDK
+        # 3. Bridge SDK (support both `import council_bridge` and `from bridge_sdk.council_bridge import bridge`)
         sdk_path = self.config.bridge_sdk_dir
         if sdk_path and sdk_path.exists():
-            bwrap_args.extend(["--ro-bind", str(sdk_path.resolve()), "/opt/bridge_sdk"])
+            resolved_sdk = str(sdk_path.resolve())
+            bwrap_args.extend(["--ro-bind", resolved_sdk, "/opt/bridge_sdk"])
+            bwrap_args.extend(["--ro-bind", resolved_sdk, "/opt/pylibs/bridge_sdk"])
 
         # 4. Bridge Stubs
         bwrap_args.extend(["--ro-bind", str(bridge_stubs_dir.resolve()), "/workspace/.bridge_stubs"])
 
-        # 5. Socket mount
-        bwrap_args.extend(["--bind", str(sock_path.resolve()), "/run/council.sock"])
+        # 5. Socket mount (only bind if live Unix domain socket exists; never mount stale regular files)
+        try:
+            if sock_path.exists() and stat.S_ISSOCK(sock_path.stat().st_mode):
+                bwrap_args.extend(["--bind", str(sock_path.resolve()), "/run/council.sock"])
+        except OSError:
+            pass
 
         # 6. Read-write workspace mounts
         bwrap_args.extend(["--bind", str(shared_dir.resolve()), "/workspace/shared"])
@@ -478,12 +502,16 @@ class SandboxRunner:
         if Path("/home/linuxbrew/.linuxbrew/bin").exists():
             path_str += ":/home/linuxbrew/.linuxbrew/bin"
 
+        clean_session = self._validate_identifier(session_id, "session_id")
+        clean_seat = self._validate_identifier(seat_id, "seat_id")
         sterile_env = {
             "PATH": path_str,
-            "PYTHONPATH": "/opt/bridge_sdk:/workspace/.bridge_stubs:/workspace/shared/tools",
+            "PYTHONPATH": "/opt/pylibs:/opt/bridge_sdk:/workspace/.bridge_stubs:/workspace/shared/tools",
             "HOME": "/workspace/private",
             "COUNCIL_SOCK": "/run/council.sock",
-            "SEAT_ID": seat_id,
+            "COUNCIL_IPC_SOCK": "/run/council.sock",
+            "SESSION_ID": clean_session,
+            "SEAT_ID": clean_seat,
             "TERM": "xterm-256color",
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
@@ -559,16 +587,21 @@ class SandboxRunner:
                         seq_id=cmd_seq_id,
                         workspace_dir=workspace_dir,
                     )
+                except asyncio.CancelledError:
+                    raise
                 except Exception as e:
-                    logger.warning(f"bwrap execution encountered exception: {e}; falling back to isolated runner")
-                    result = await self._execute_fallback(
-                        cmd=cmd,
-                        session_id=session_id,
-                        seat_id=seat_id,
-                        cwd_scope=cwd_scope,
-                        timeout_sec=effective_timeout,
-                        seq_id=cmd_seq_id,
-                        workspace_dir=workspace_dir,
+                    # Fail closed: never downgrade silently to unisolated host execution
+                    logger.error(f"bwrap sandbox execution failed (fail-closed): {e}")
+                    result = ExecutionResult(
+                        exit_code=1,
+                        stdout="",
+                        stderr=str(e),
+                        output=f"Sandbox execution failed (fail-closed): {e}",
+                        raw_output=str(e),
+                        total_lines=1,
+                        timed_out=False,
+                        is_sandboxed=True,
+                        command=cmd,
                     )
             else:
                 result = await self._execute_fallback(
@@ -584,12 +617,81 @@ class SandboxRunner:
             result.duration_sec = round(time.perf_counter() - start_time, 3)
             return result
 
+    def _register_proc(self, session_id: str, seat_id: str, proc: asyncio.subprocess.Process) -> Tuple[str, str]:
+        clean_session = self._validate_identifier(session_id, "session_id")
+        clean_seat = self._validate_identifier(seat_id, "seat_id")
+        key = (clean_session, clean_seat)
+        with self._procs_lock:
+            self._active_procs.setdefault(key, set()).add(proc)
+        return key
+
+    def _unregister_proc(self, key: Tuple[str, str], proc: asyncio.subprocess.Process) -> None:
+        with self._procs_lock:
+            procs = self._active_procs.get(key)
+            if procs is not None:
+                procs.discard(proc)
+                if not procs:
+                    self._active_procs.pop(key, None)
+
+    @staticmethod
+    async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+        """Terminate an entire subprocess process group safely."""
+        if proc.returncode is not None:
+            return
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except Exception:
+            pass
+
+    async def kill_seat_processes(self, session_id: str, seat_id: Optional[str] = None) -> int:
+        """Kill all active sandbox subprocesses for a seat (or entire session if seat_id is None)."""
+        if seat_id is None:
+            return await self.kill_session_processes(session_id)
+        clean_session = self._validate_identifier(session_id, "session_id")
+        clean_seat = self._validate_identifier(seat_id, "seat_id")
+        key = (clean_session, clean_seat)
+        with self._procs_lock:
+            procs = list(self._active_procs.get(key, set()))
+        killed = 0
+        for proc in procs:
+            if proc.returncode is None:
+                await self._kill_process_group(proc)
+                killed += 1
+            self._unregister_proc(key, proc)
+        return killed
+
+    async def kill_session_processes(self, session_id: str) -> int:
+        """Kill all active sandbox subprocesses belonging to a session."""
+        clean_session = self._validate_identifier(session_id, "session_id")
+        with self._procs_lock:
+            matching = [
+                (key, list(procs))
+                for key, procs in self._active_procs.items()
+                if key[0] == clean_session
+            ]
+        killed = 0
+        for key, procs in matching:
+            for proc in procs:
+                if proc.returncode is None:
+                    await self._kill_process_group(proc)
+                    killed += 1
+                self._unregister_proc(key, proc)
+        return killed
+
     async def _await_process_with_timeout(
         self,
         proc: asyncio.subprocess.Process,
         timeout_sec: float,
     ) -> Tuple[bytes, bytes, int, bool]:
-        """Await subprocess output with timeout and cancellation cleanup."""
+        """Await subprocess output with process-group timeout and cancellation cleanup."""
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
                 proc.communicate(),
@@ -598,19 +700,10 @@ class SandboxRunner:
             exit_code = proc.returncode if proc.returncode is not None else 0
             return stdout_bytes, stderr_bytes, exit_code, False
         except asyncio.TimeoutError:
-            try:
-                proc.kill()
-                await proc.wait()
-            except ProcessLookupError:
-                pass
+            await self._kill_process_group(proc)
             return b"", b"Command execution timed out.", 124, True
         except BaseException:
-            try:
-                if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
-            except ProcessLookupError:
-                pass
+            await self._kill_process_group(proc)
             raise
 
     async def _execute_bwrap(
@@ -637,12 +730,16 @@ class SandboxRunner:
             session_id=session_id, seat_id=seat_id, workspace_dir=workspace_dir
         )
 
+        proc: Optional[asyncio.subprocess.Process] = None
+        proc_key: Optional[Tuple[str, str]] = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *full_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
+            proc_key = self._register_proc(session_id, seat_id, proc)
             stdout_bytes, stderr_bytes, exit_code, timed_out = await self._await_process_with_timeout(
                 proc, timeout_sec
             )
@@ -651,6 +748,9 @@ class SandboxRunner:
         except Exception as e:
             logger.error(f"Failed to launch bwrap process: {e}")
             raise
+        finally:
+            if proc is not None and proc_key is not None:
+                self._unregister_proc(proc_key, proc)
 
         if exit_code in (124, 137) and not timed_out:
             # Code 124 from timeout command or 137 from kill-after
@@ -699,14 +799,25 @@ class SandboxRunner:
         bin_path = f"{venv_path}/bin:/usr/bin:/bin" if venv_path else "/usr/bin:/bin"
         if Path("/home/linuxbrew/.linuxbrew/bin").exists():
             bin_path += ":/home/linuxbrew/.linuxbrew/bin"
-        python_path = f"{sdk_path}:{bridge_stubs_dir}:{shared_dir / 'tools'}"
+        py_parts: List[str] = []
+        if sdk_path:
+            resolved_sdk = sdk_path.resolve()
+            if resolved_sdk.name == "bridge_sdk":
+                py_parts.append(str(resolved_sdk.parent))
+            py_parts.append(str(resolved_sdk))
+        py_parts.extend([str(bridge_stubs_dir), str(shared_dir / "tools")])
+        python_path = ":".join(py_parts)
 
+        clean_session = self._validate_identifier(session_id, "session_id")
+        clean_seat = self._validate_identifier(seat_id, "seat_id")
         sterile_env = {
             "PATH": bin_path,
             "PYTHONPATH": python_path,
             "HOME": str(private_dir),
             "COUNCIL_SOCK": str(sock_path),
-            "SEAT_ID": seat_id,
+            "COUNCIL_IPC_SOCK": str(sock_path),
+            "SESSION_ID": clean_session,
+            "SEAT_ID": clean_seat,
             "TERM": "xterm-256color",
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
@@ -720,6 +831,8 @@ class SandboxRunner:
         bash_bin = shutil.which("bash") or "/bin/sh"
         exec_args.extend([bash_bin, "-c", cmd])
 
+        proc: Optional[asyncio.subprocess.Process] = None
+        proc_key: Optional[Tuple[str, str]] = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *exec_args,
@@ -727,7 +840,9 @@ class SandboxRunner:
                 env=sterile_env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
+            proc_key = self._register_proc(session_id, seat_id, proc)
             stdout_bytes, stderr_bytes, exit_code, timed_out = await self._await_process_with_timeout(
                 proc, timeout_sec
             )
@@ -745,6 +860,9 @@ class SandboxRunner:
                 is_sandboxed=False,
                 command=cmd,
             )
+        finally:
+            if proc is not None and proc_key is not None:
+                self._unregister_proc(proc_key, proc)
 
         if exit_code in (124, 137):
             timed_out = True
@@ -760,6 +878,22 @@ class SandboxRunner:
             private_dir=private_dir,
             is_sandboxed=False,
         )
+
+    def _allocate_spillover_log_file(self, logs_dir: Path, seq_id: int) -> Tuple[Path, str]:
+        """Allocate a non-overwriting spillover log filename under logs_dir."""
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        with self._seq_lock:
+            candidate_name = f"cmd_{seq_id}.log"
+            candidate = logs_dir / candidate_name
+            suffix = 2
+            while candidate.exists():
+                candidate_name = f"cmd_{seq_id}_{suffix}.log"
+                candidate = logs_dir / candidate_name
+                suffix += 1
+            # Reserve filename atomically so concurrent commands never clobber
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            os.close(fd)
+            return candidate, candidate_name
 
     def _process_output(
         self,
@@ -797,8 +931,7 @@ class SandboxRunner:
         if total_lines > self.config.max_output_lines:
             truncated = True
             logs_dir = private_dir / ".logs"
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            log_file = logs_dir / f"cmd_{seq_id}.log"
+            log_file, log_filename = self._allocate_spillover_log_file(logs_dir, seq_id)
 
             try:
                 log_file.write_text(raw_output, encoding="utf-8", errors="replace")
@@ -813,7 +946,7 @@ class SandboxRunner:
             head_lines = lines[:head_count]
             tail_lines = lines[-tail_count:] if tail_count > 0 else []
 
-            sandbox_log_path = f"/workspace/private/.logs/cmd_{seq_id}.log"
+            sandbox_log_path = f"/workspace/private/.logs/{log_filename}"
             notice = (
                 f"\n... [Output truncated: {total_lines} lines total. "
                 f"Showing first {head_count} and last {tail_count} lines. "

@@ -593,6 +593,7 @@ class CouncilBridge:
         self._socket_path = (
             socket_path
             or os.environ.get("COUNCIL_SOCK")
+            or os.environ.get("COUNCIL_IPC_SOCK")
             or "/run/council.sock"
         )
         raw_seat = seat_id or os.environ.get("SEAT_ID", "default_seat")
@@ -681,7 +682,11 @@ class CouncilBridge:
                 if not buffer:
                     raise BridgeError(f"Empty response from IPC server on {sock_path}")
 
-                line = buffer.decode("utf-8").strip().split("\n")[0]
+                try:
+                    line = buffer.decode("utf-8").strip().split("\n")[0]
+                except UnicodeDecodeError as e:
+                    raise BridgeError(f"Invalid UTF-8 response from IPC server on {sock_path}: {e}")
+
                 try:
                     resp = json.loads(line)
                 except Exception as e:
@@ -707,6 +712,8 @@ class CouncilBridge:
                 raise BridgeError(f"Connection refused at {sock_path}. Is IPC Broker running?")
             except socket.timeout:
                 raise BridgeError(f"IPC request timed out after {timeout} seconds on {sock_path}")
+            except OSError as e:
+                raise BridgeError(f"IPC socket error on {sock_path}: {e}")
             finally:
                 try:
                     client_sock.close()
@@ -739,6 +746,7 @@ class CouncilBridge:
 
         max_attempts = self.retries + 1
         for attempt in range(max_attempts):
+            writer: Optional[asyncio.StreamWriter] = None
             try:
                 reader, writer = await asyncio.wait_for(
                     asyncio.open_unix_connection(sock_path, limit=16 * 1024 * 1024),
@@ -748,17 +756,17 @@ class CouncilBridge:
                 await writer.drain()
 
                 line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-                try:
-                    writer.close()
-                    await writer.wait_closed()
-                except Exception:
-                    pass
 
                 if not line:
                     raise BridgeError(f"Empty response from IPC server on {sock_path}")
 
                 try:
-                    resp = json.loads(line.decode("utf-8").strip())
+                    decoded = line.decode("utf-8").strip()
+                except UnicodeDecodeError as e:
+                    raise BridgeError(f"Invalid UTF-8 response from IPC server on {sock_path}: {e}")
+
+                try:
+                    resp = json.loads(decoded)
                 except Exception as e:
                     raise BridgeError(f"Invalid JSON response from IPC server on {sock_path}: {e}")
 
@@ -782,6 +790,17 @@ class CouncilBridge:
                 raise BridgeError(f"Connection refused at {sock_path}. Is IPC Broker running?")
             except asyncio.TimeoutError:
                 raise BridgeError(f"Async IPC request timed out after {timeout}s on {sock_path}")
+            except asyncio.LimitOverrunError as e:
+                raise BridgeError(f"Async IPC response exceeded buffer limit on {sock_path}: {e}")
+            except OSError as e:
+                raise BridgeError(f"Async IPC socket error on {sock_path}: {e}")
+            finally:
+                if writer is not None:
+                    try:
+                        writer.close()
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
 
 
 # Global default bridge singleton

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -41,14 +43,59 @@ class GitLedger:
         self._lock = threading.RLock()
 
     def _normalize_path(self, file_path: Union[str, Path]) -> str:
-        """Normalize file path to be relative to shared_dir."""
-        p = Path(file_path)
-        if p.is_absolute():
-            try:
-                return str(p.resolve().relative_to(self.shared_dir.resolve()))
-            except ValueError:
-                return p.name
-        return str(p)
+        """Normalize file path to be relative to shared_dir and enforce containment."""
+        raw = str(file_path).strip()
+        if not raw:
+            raise GitLedgerError("File path cannot be empty.")
+        shared_root = self.shared_dir.resolve()
+        p = Path(raw)
+        resolved = p.resolve() if p.is_absolute() else (shared_root / p).resolve()
+        try:
+            rel = resolved.relative_to(shared_root)
+        except ValueError as exc:
+            raise GitLedgerError(
+                f"Path '{file_path}' is outside shared directory '{self.shared_dir}'."
+            ) from exc
+        if ".git" in rel.parts:
+            raise GitLedgerError(f"Access to .git path '{file_path}' is forbidden.")
+        rel_str = rel.as_posix()
+        if rel_str in ("", "."):
+            raise GitLedgerError("File path cannot refer to the shared root directory itself.")
+        return rel_str
+
+    @staticmethod
+    def _validate_ref(ref: str, label: str = "reference") -> str:
+        """Reject empty or option-like git refs to prevent flag injection."""
+        cleaned = ref.strip()
+        if not cleaned or cleaned.startswith("-"):
+            raise GitLedgerError(f"Invalid git {label}: '{ref}'.")
+        return cleaned
+
+    def _is_commit_or_ref(self, token: str) -> bool:
+        """Return True if token looks like a git commit SHA/ref rather than a workspace file path."""
+        t = token.strip()
+        if not t or t.startswith("-"):
+            return False
+        # Existing workspace file always wins over ref heuristics
+        try:
+            norm = self._normalize_path(t)
+            if (self.shared_dir / norm).exists():
+                return False
+        except GitLedgerError:
+            pass
+        if t == "HEAD" or t.startswith("HEAD~") or t.startswith("HEAD^"):
+            return True
+        if re.fullmatch(r"[0-9a-fA-F]{7,40}", t):
+            return True
+        with self._lock:
+            if self.is_initialized():
+                res = self._run_git(
+                    ["rev-parse", "--verify", "--quiet", f"{t}^{{commit}}"],
+                    check=False,
+                )
+                if res.returncode == 0:
+                    return True
+        return False
 
     def _run_git(
         self,
@@ -152,19 +199,21 @@ class GitLedger:
 
     def get_head_commit(self) -> Optional[str]:
         """Retrieve current HEAD commit SHA (40-char hex) or None if uninitialized."""
-        if not self.is_initialized():
+        with self._lock:
+            if not self.is_initialized():
+                return None
+            res = self._run_git(["rev-parse", "HEAD"], check=False)
+            if res.returncode == 0:
+                return res.stdout.strip()
             return None
-        res = self._run_git(["rev-parse", "HEAD"], check=False)
-        if res.returncode == 0:
-            return res.stdout.strip()
-        return None
 
     def status(self) -> str:
         """Retrieve concise git status (--short)."""
-        if not self.is_initialized():
-            return "Repository not initialized."
-        res = self._run_git(["status", "--short"], check=False)
-        return res.stdout.strip()
+        with self._lock:
+            if not self.is_initialized():
+                return "Repository not initialized."
+            res = self._run_git(["status", "--short"], check=False)
+            return res.stdout.strip()
 
     # -----------------------------------------------------------------
     # Auto-Commit (Per-Seat Silent Tracking)
@@ -204,14 +253,44 @@ class GitLedger:
                 # Clean staging area; return current HEAD
                 return self.get_head_commit()
 
-            # 3. Commit with seat_id author
-            author = f"{seat_id} <{seat_id}@council.local>"
+            # 3. Commit with matching seat_id author and committer
+            author_name = seat_id
+            author_email = f"{seat_id}@council.local"
+            author = f"{author_name} <{author_email}>"
             commit_msg = message or f"seat[{seat_id}]: auto-commit workspace changes"
-            self._run_git(["commit", "-m", commit_msg, f"--author={author}"])
+            env_override = {
+                "GIT_AUTHOR_NAME": author_name,
+                "GIT_AUTHOR_EMAIL": author_email,
+                "GIT_COMMITTER_NAME": author_name,
+                "GIT_COMMITTER_EMAIL": author_email,
+            }
+            self._run_git(
+                ["commit", "-m", commit_msg, f"--author={author}"],
+                extra_env=env_override,
+            )
 
             head_sha = self.get_head_commit()
             logger.debug("Auto-committed changes by %s: SHA=%s", seat_id, head_sha)
             return head_sha
+
+    def write_shared_and_commit(
+        self,
+        rel_path: Union[str, Path],
+        content: Union[str, bytes],
+        seat_id: str,
+        message: Optional[str] = None,
+        encoding: str = "utf-8",
+    ) -> Optional[str]:
+        """Atomically write a file inside shared_dir and commit it under self._lock."""
+        with self._lock:
+            norm_rel = self._normalize_path(rel_path)
+            target = (self.shared_dir / norm_rel).resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                target.write_bytes(content)
+            else:
+                target.write_text(content, encoding=encoding)
+            return self.auto_commit(seat_id=seat_id, message=message, files=[norm_rel])
 
     # -----------------------------------------------------------------
     # Diff, Blame, Show & Log Inspection
@@ -235,24 +314,27 @@ class GitLedger:
         Returns:
             Unified diff string.
         """
-        if not self.is_initialized():
-            return ""
+        with self._lock:
+            if not self.is_initialized():
+                return ""
 
-        args = ["diff"]
-        if cached and not commit_a and not commit_b:
-            args.append("--cached")
+            args = ["diff"]
+            if cached and not commit_a and not commit_b:
+                args.append("--cached")
 
-        if commit_a and commit_b:
-            args.append(f"{commit_a}..{commit_b}")
-        elif commit_a:
-            args.append(commit_a)
+            if commit_a and commit_b:
+                ca = self._validate_ref(commit_a, "commit_a")
+                cb = self._validate_ref(commit_b, "commit_b")
+                args.append(f"{ca}..{cb}")
+            elif commit_a:
+                args.append(self._validate_ref(commit_a, "commit_a"))
 
-        if file_path:
-            rel_fp = self._normalize_path(file_path)
-            args.extend(["--", rel_fp])
+            if file_path:
+                rel_fp = self._normalize_path(file_path)
+                args.extend(["--", rel_fp])
 
-        res = self._run_git(args, check=False)
-        return res.stdout
+            res = self._run_git(args, check=False)
+            return res.stdout
 
     def blame(
         self,
@@ -270,85 +352,88 @@ class GitLedger:
         Returns:
             Formatted blame output.
         """
-        if not self.is_initialized():
-            raise GitLedgerError("Git repository is not initialized.")
+        with self._lock:
+            if not self.is_initialized():
+                raise GitLedgerError("Git repository is not initialized.")
 
-        target = Path(file_path) if Path(file_path).is_absolute() else (self.shared_dir / file_path)
-        if not target.exists():
-            raise GitLedgerError(f"Target file does not exist: {file_path}")
+            rel_target = self._normalize_path(file_path)
+            target = (self.shared_dir / rel_target).resolve()
+            if not target.exists():
+                raise GitLedgerError(f"Target file does not exist: {file_path}")
 
-        rel_target = self._normalize_path(target)
-        args = ["blame", "-w", "-M"]
-        if start_line is not None and end_line is not None:
-            args.extend(["-L", f"{start_line},{end_line}"])
-        elif start_line is not None:
-            args.extend(["-L", f"{start_line},"])
+            args = ["blame", "-w", "-M"]
+            if start_line is not None and end_line is not None:
+                args.extend(["-L", f"{int(start_line)},{int(end_line)}"])
+            elif start_line is not None:
+                args.extend(["-L", f"{int(start_line)},"])
 
-        args.extend(["--", rel_target])
-        res = self._run_git(args, check=False)
-        if res.returncode != 0:
-            err = res.stderr.strip()
-            if "no such path" in err.lower() or "has not been committed" in err.lower():
-                return f"File '{file_path}' has not yet been committed to Git history."
-            raise GitLedgerError(f"Git blame failed: {err}")
-        return res.stdout
+            args.extend(["--", rel_target])
+            res = self._run_git(args, check=False)
+            if res.returncode != 0:
+                err = res.stderr.strip()
+                if "no such path" in err.lower() or "has not been committed" in err.lower():
+                    return f"File '{file_path}' has not yet been committed to Git history."
+                raise GitLedgerError(f"Git blame failed: {err}")
+            return res.stdout
 
     def log(
         self,
         max_count: int = 20,
         file_path: Optional[str] = None,
         revision: Optional[str] = None,
+        include_stat: bool = False,
     ) -> List[Dict[str, Any]]:
         """Retrieve structured Git commit history.
         
         Returns:
             List of commit dicts: `[{"sha", "author", "email", "timestamp", "date", "message", "files"}]`
         """
-        if not self.is_initialized():
-            return []
+        with self._lock:
+            if not self.is_initialized():
+                return []
 
-        # %x1e (record separator), %H (sha), %an (author), %ae (email), %at (ts), %s (subject)
-        args = ["log", f"-n{max_count}", "--format=%x1e%H%x00%an%x00%ae%x00%at%x00%s", "--name-status"]
-        if revision:
-            args.append(revision)
-        if file_path:
-            rel_fp = self._normalize_path(file_path)
-            args.extend(["--", rel_fp])
+            safe_count = max(1, min(500, int(max_count)))
+            # %x1e (record separator), %H (sha), %an (author), %ae (email), %at (ts), %s (subject)
+            args = ["log", f"-n{safe_count}", "--format=%x1e%H%x00%an%x00%ae%x00%at%x00%s", "--name-status"]
+            if revision:
+                args.append(self._validate_ref(revision, "revision"))
+            if file_path:
+                rel_fp = self._normalize_path(file_path)
+                args.extend(["--", rel_fp])
 
-        res = self._run_git(args, check=False)
-        if res.returncode != 0:
-            return []
+            res = self._run_git(args, check=False)
+            if res.returncode != 0:
+                return []
 
-        commits: List[Dict[str, Any]] = []
-        raw_entries = res.stdout.split("\x1e")
+            commits: List[Dict[str, Any]] = []
+            raw_entries = res.stdout.split("\x1e")
 
-        for entry in raw_entries:
-            entry = entry.strip()
-            if not entry:
-                continue
-
-            lines = entry.split("\n")
-            header_parts = lines[0].split("\x00")
-            if len(header_parts) < 5:
-                continue
-
-            sha, author, email, ts_str, subject = header_parts[:5]
-            ts = int(ts_str) if ts_str.isdigit() else 0
-            date_str = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat() if ts else ""
-
-            changed_files: List[Dict[str, str]] = []
-            for file_line in lines[1:]:
-                file_line = file_line.strip()
-                if not file_line:
+            for entry in raw_entries:
+                entry = entry.strip()
+                if not entry:
                     continue
-                parts = file_line.split("\t", 1)
-                if len(parts) == 2:
-                    changed_files.append({"status": parts[0], "path": parts[1]})
-                elif len(parts) == 1 and parts[0]:
-                    changed_files.append({"status": "M", "path": parts[0]})
 
-            commits.append(
-                {
+                lines = entry.split("\n")
+                header_parts = lines[0].split("\x00")
+                if len(header_parts) < 5:
+                    continue
+
+                sha, author, email, ts_str, subject = header_parts[:5]
+                ts = int(ts_str) if ts_str.isdigit() else 0
+                date_str = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat() if ts else ""
+
+                changed_files: List[Dict[str, str]] = []
+                for file_line in lines[1:]:
+                    file_line = file_line.strip()
+                    if not file_line:
+                        continue
+                    parts = file_line.split("\t", 1)
+                    if len(parts) == 2:
+                        changed_files.append({"status": parts[0], "path": parts[1]})
+                    elif len(parts) == 1 and parts[0]:
+                        changed_files.append({"status": "M", "path": parts[0]})
+
+                commit_entry: Dict[str, Any] = {
                     "sha": sha,
                     "author": author,
                     "email": email,
@@ -357,22 +442,28 @@ class GitLedger:
                     "message": subject,
                     "files": changed_files,
                 }
-            )
+                if include_stat:
+                    stat_res = self._run_git(["show", "--stat", "--format=", sha], check=False)
+                    if stat_res.returncode == 0:
+                        commit_entry["stat"] = stat_res.stdout.strip()
+                commits.append(commit_entry)
 
-        return commits
+            return commits
 
     def show(self, commit_sha: str = "HEAD", file_path: Optional[str] = None) -> str:
         """Show commit metadata and patch diff."""
-        if not self.is_initialized():
-            return "Repository not initialized."
+        with self._lock:
+            if not self.is_initialized():
+                return "Repository not initialized."
 
-        args = ["show", commit_sha]
-        if file_path:
-            rel_fp = self._normalize_path(file_path)
-            args.extend(["--", rel_fp])
+            safe_sha = self._validate_ref(commit_sha, "commit_sha")
+            args = ["show", safe_sha]
+            if file_path:
+                rel_fp = self._normalize_path(file_path)
+                args.extend(["--", rel_fp])
 
-        res = self._run_git(args, check=False)
-        return res.stdout if res.returncode == 0 else res.stderr
+            res = self._run_git(args, check=False)
+            return res.stdout if res.returncode == 0 else res.stderr
 
     # -----------------------------------------------------------------
     # Optional Worktree Management (Section 4 & 10)
@@ -396,63 +487,67 @@ class GitLedger:
             if not self.is_initialized():
                 self.auto_init()
 
-            wt_path = Path(path) if path else (self.shared_dir / ".worktrees" / branch_name)
+            safe_branch = self._validate_ref(branch_name, "branch_name")
+            wt_path = Path(path) if path else (self.shared_dir / ".worktrees" / safe_branch)
             wt_path.parent.mkdir(parents=True, exist_ok=True)
 
-            res = self._run_git(["worktree", "add", "-b", branch_name, str(wt_path), "HEAD"], check=False)
+            res = self._run_git(["worktree", "add", "-b", safe_branch, str(wt_path), "HEAD"], check=False)
             if res.returncode != 0:
                 err = res.stderr.strip()
                 # If branch already exists, try checking out existing branch
                 if "already exists" in err.lower():
-                    res = self._run_git(["worktree", "add", str(wt_path), branch_name], check=False)
+                    res = self._run_git(["worktree", "add", str(wt_path), safe_branch], check=False)
                 if res.returncode != 0:
                     raise GitLedgerError(f"Failed to create worktree '{branch_name}': {res.stderr.strip()}")
 
             return {
-                "branch": branch_name,
+                "branch": safe_branch,
                 "path": str(wt_path),
                 "status": "created",
             }
 
     def worktree_list(self) -> List[Dict[str, Any]]:
         """List active Git worktrees."""
-        if not self.is_initialized():
-            return []
+        with self._lock:
+            if not self.is_initialized():
+                return []
 
-        res = self._run_git(["worktree", "list", "--porcelain"], check=False)
-        if res.returncode != 0:
-            return []
+            res = self._run_git(["worktree", "list", "--porcelain"], check=False)
+            if res.returncode != 0:
+                return []
 
-        worktrees: List[Dict[str, Any]] = []
-        current: Dict[str, Any] = {}
+            worktrees: List[Dict[str, Any]] = []
+            current: Dict[str, Any] = {}
 
-        for line in res.stdout.strip().split("\n"):
-            line = line.strip()
-            if not line:
-                if current:
-                    worktrees.append(current)
-                    current = {}
-                continue
+            for line in res.stdout.strip().split("\n"):
+                line = line.strip()
+                if not line:
+                    if current:
+                        worktrees.append(current)
+                        current = {}
+                    continue
 
-            if line.startswith("worktree "):
-                current["path"] = line[9:]
-            elif line.startswith("HEAD "):
-                current["head"] = line[5:]
-            elif line.startswith("branch "):
-                current["branch"] = line[7:]
-            elif line == "bare":
-                current["bare"] = True
+                if line.startswith("worktree "):
+                    current["path"] = line[9:]
+                elif line.startswith("HEAD "):
+                    current["head"] = line[5:]
+                elif line.startswith("branch "):
+                    current["branch"] = line[7:]
+                elif line == "bare":
+                    current["bare"] = True
 
-        if current:
-            worktrees.append(current)
+            if current:
+                worktrees.append(current)
 
-        return worktrees
+            return worktrees
 
     def worktree_diff(self, branch_name: str) -> str:
         """Diff worktree branch against master/HEAD."""
-        if not self.is_initialized():
-            return ""
-        return self.get_diff(commit_a="HEAD", commit_b=branch_name)
+        with self._lock:
+            if not self.is_initialized():
+                return ""
+            safe_branch = self._validate_ref(branch_name, "branch_name")
+            return self.get_diff(commit_a="HEAD", commit_b=safe_branch)
 
     def worktree_merge(self, branch_name: str, seat_id: Optional[str] = None) -> Dict[str, Any]:
         """Merge a worktree branch into current HEAD with conflict protection and seat attribution.
@@ -464,8 +559,9 @@ class GitLedger:
             if not self.is_initialized():
                 raise GitLedgerError("Repository not initialized.")
 
+            safe_branch = self._validate_ref(branch_name, "branch_name")
             author_seat = seat_id or "Council"
-            merge_msg = f"seat[{author_seat}]: merge branch '{branch_name}'"
+            merge_msg = f"seat[{author_seat}]: merge branch '{safe_branch}'"
             env_override = {
                 "GIT_AUTHOR_NAME": author_seat,
                 "GIT_AUTHOR_EMAIL": f"{author_seat}@council.local",
@@ -478,7 +574,7 @@ class GitLedger:
                     "merge",
                     "--no-ff",
                     "-m", merge_msg,
-                    branch_name,
+                    safe_branch,
                 ],
                 check=False,
                 extra_env=env_override,
@@ -486,22 +582,23 @@ class GitLedger:
 
             if res.returncode == 0:
                 head_sha = self.get_head_commit()
-                return {"status": "merged", "branch": branch_name, "commit_sha": head_sha}
+                return {"status": "merged", "branch": safe_branch, "commit_sha": head_sha}
 
-            # Check for conflicts
+            # Check for conflicts without stripping leading porcelain status column
             status_res = self._run_git(["status", "--porcelain"], check=False)
             conflicted_files = []
             for line in status_res.stdout.splitlines():
-                line_s = line.strip()
-                if len(line_s) >= 3 and (line_s[0] == "U" or line_s[1] == "U" or line_s[:2] in ("AA", "DD")):
-                    conflicted_files.append(line_s[3:].strip())
+                if len(line) >= 4:
+                    xy = line[:2]
+                    if "U" in xy or xy in ("AA", "DD"):
+                        conflicted_files.append(line[3:].strip().strip('"'))
 
             # Abort merge cleanly to leave working tree intact
             self._run_git(["merge", "--abort"], check=False)
 
             return {
                 "status": "conflict",
-                "branch": branch_name,
+                "branch": safe_branch,
                 "conflicted_files": conflicted_files,
                 "message": "Merge conflict detected; merge was safely aborted.",
             }
@@ -512,18 +609,46 @@ class GitLedger:
             if not self.is_initialized():
                 return False
 
+            raw = str(branch_name_or_path).strip()
+            if not raw or raw.startswith("-"):
+                raise GitLedgerError(f"Invalid worktree target: '{branch_name_or_path}'.")
+
+            # Resolve worktree path from active worktree list or .worktrees/<branch>
+            wt_path: Optional[Path] = None
+            for wt in self.worktree_list():
+                wt_branch = wt.get("branch", "")
+                wt_p_str = wt.get("path", "")
+                if (
+                    wt_branch == f"refs/heads/{raw}"
+                    or wt_branch == raw
+                    or wt_p_str == raw
+                    or (wt_p_str and Path(wt_p_str).name == raw)
+                ):
+                    wt_path = Path(wt_p_str)
+                    break
+
+            if wt_path is None:
+                cand = Path(raw)
+                wt_path = cand if cand.is_absolute() else (self.shared_dir / ".worktrees" / raw)
+
             args = ["worktree", "remove"]
             if force:
                 args.append("--force")
-            args.append(str(branch_name_or_path))
+            args.append(str(wt_path))
 
             res = self._run_git(args, check=False)
             if res.returncode != 0:
-                # Fallback path cleanup
-                wt_p = Path(branch_name_or_path)
-                wt_path = wt_p if wt_p.is_absolute() else (self.shared_dir / ".worktrees" / branch_name_or_path)
-                if wt_path.exists():
-                    shutil.rmtree(wt_path, ignore_errors=True)
+                if not force:
+                    return False
+                # Force-only fallback cleanup strictly contained inside shared_dir
+                shared_root = self.shared_dir.resolve()
+                try:
+                    wt_resolved = wt_path.resolve()
+                    wt_resolved.relative_to(shared_root)
+                except ValueError:
+                    return False
+                if wt_resolved != shared_root and wt_resolved.exists():
+                    shutil.rmtree(wt_resolved, ignore_errors=True)
                     self._run_git(["worktree", "prune"], check=False)
                     return True
                 return False
@@ -539,8 +664,8 @@ class GitLedger:
         """Unified dispatch for the Tier 1 `git_inspect(action, target)` tool primitive.
         
         Supported actions:
-            - `log`: inspect commit log (target = optional file_path)
-            - `diff`: inspect diff (target = optional commit_a or file_path)
+            - `log`: inspect commit log (target = optional file_path or flags like '-n 5 --stat')
+            - `diff`: inspect diff (target = optional commit_a, range a..b, or file_path)
             - `blame`: inspect line-by-line authorship (target = file_path)
             - `show`: inspect commit details/patch (target = commit_sha)
             - `status`: inspect working tree status
@@ -551,20 +676,67 @@ class GitLedger:
 
         if action == "log":
             max_count = int(kwargs.get("max_count", 20))
-            return self.log(max_count=max_count, file_path=target)
+            include_stat = bool(kwargs.get("stat", False))
+            file_path: Optional[str] = kwargs.get("file_path")
+            revision: Optional[str] = kwargs.get("revision")
+
+            if target and target.strip():
+                try:
+                    tokens = shlex.split(target.strip())
+                except ValueError:
+                    tokens = target.strip().split()
+                i = 0
+                while i < len(tokens):
+                    tok = tokens[i]
+                    if tok == "-n" and i + 1 < len(tokens) and tokens[i + 1].isdigit():
+                        max_count = max(1, min(500, int(tokens[i + 1])))
+                        i += 2
+                        continue
+                    m_num = re.fullmatch(r"-n?(\d+)", tok)
+                    if m_num:
+                        max_count = max(1, min(500, int(m_num.group(1))))
+                        i += 1
+                        continue
+                    if tok.startswith("--max-count=") and tok.split("=", 1)[1].isdigit():
+                        max_count = max(1, min(500, int(tok.split("=", 1)[1])))
+                        i += 1
+                        continue
+                    if tok == "--stat":
+                        include_stat = True
+                        i += 1
+                        continue
+                    if tok.startswith("-"):
+                        raise GitLedgerError(f"Unsupported git log flag '{tok}'. Allowed: -n <N>, --max-count=<N>, --stat.")
+                    if tok.isdigit() and not (self.shared_dir / tok).exists() and "max_count" not in kwargs:
+                        max_count = max(1, min(500, int(tok)))
+                    elif file_path is None:
+                        file_path = tok
+                    i += 1
+
+            return self.log(
+                max_count=max_count,
+                file_path=file_path,
+                revision=revision,
+                include_stat=include_stat,
+            )
 
         elif action == "diff":
+            commit_a = kwargs.get("commit_a")
             commit_b = kwargs.get("commit_b")
             file_path = kwargs.get("file_path")
-            # If target looks like a commit sha / range, treat as commit_a
-            if target and (target.startswith("HEAD") or len(target) in (7, 40) or ".." in target):
-                if ".." in target:
-                    parts = target.split("..", 1)
-                    return self.get_diff(commit_a=parts[0], commit_b=parts[1], file_path=file_path)
-                return self.get_diff(commit_a=target, commit_b=commit_b, file_path=file_path)
-            elif target:
-                return self.get_diff(file_path=target)
-            return self.get_diff(commit_a=target, commit_b=commit_b, file_path=file_path)
+            if target and not commit_a:
+                t = target.strip()
+                if ".." in t and not (self.shared_dir / t).exists():
+                    parts = t.split("..", 1)
+                    return self.get_diff(
+                        commit_a=parts[0] or None,
+                        commit_b=parts[1] or None,
+                        file_path=file_path,
+                    )
+                if self._is_commit_or_ref(t):
+                    return self.get_diff(commit_a=t, commit_b=commit_b, file_path=file_path)
+                return self.get_diff(commit_a=None, commit_b=commit_b, file_path=file_path or t)
+            return self.get_diff(commit_a=commit_a, commit_b=commit_b, file_path=file_path or target)
 
         elif action == "blame":
             if not target:
@@ -584,13 +756,47 @@ class GitLedger:
             return self.get_head_commit() or "Uncommitted"
 
         elif action == "worktree":
-            subaction = kwargs.get("subaction", target or "list").lower()
-            branch = kwargs.get("branch") or (target if subaction != "list" else None)
+            subaction = kwargs.get("subaction")
+            branch = kwargs.get("branch")
+            force = bool(kwargs.get("force", False))
+            seat_id = kwargs.get("seat_id")
+            wt_path = kwargs.get("path")
+
+            if subaction:
+                subaction = str(subaction).lower().strip()
+                if not branch and subaction != "list":
+                    branch = target
+            elif target and target.strip():
+                try:
+                    parts = shlex.split(target.strip())
+                except ValueError:
+                    parts = target.strip().split()
+                subaction = parts[0].lower()
+                rest = parts[1:]
+                positional: List[str] = []
+                idx = 0
+                while idx < len(rest):
+                    tok = rest[idx]
+                    if tok in ("--force", "-f"):
+                        force = True
+                    elif tok == "--seat" and idx + 1 < len(rest):
+                        seat_id = rest[idx + 1]
+                        idx += 2
+                        continue
+                    elif tok.startswith("-"):
+                        raise GitLedgerError(f"Unsupported worktree flag '{tok}'.")
+                    else:
+                        positional.append(tok)
+                    idx += 1
+                if not branch and positional:
+                    branch = positional[0]
+            else:
+                subaction = "list"
 
             if subaction == "create":
                 if not branch:
                     raise GitLedgerError("worktree create requires a branch name.")
-                return self.worktree_create(branch_name=branch, path=kwargs.get("path"))
+                return self.worktree_create(branch_name=branch, path=wt_path)
             elif subaction == "list":
                 return self.worktree_list()
             elif subaction == "diff":
@@ -600,12 +806,11 @@ class GitLedger:
             elif subaction == "merge":
                 if not branch:
                     raise GitLedgerError("worktree merge requires a branch name.")
-                seat_id = kwargs.get("seat_id")
                 return self.worktree_merge(branch_name=branch, seat_id=seat_id)
             elif subaction == "remove":
                 if not branch:
                     raise GitLedgerError("worktree remove requires a branch name or path.")
-                return self.worktree_remove(branch_name_or_path=branch, force=kwargs.get("force", False))
+                return self.worktree_remove(branch_name_or_path=branch, force=force)
             else:
                 raise GitLedgerError(f"Unknown worktree subaction '{subaction}'.")
 
