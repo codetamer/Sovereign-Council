@@ -1365,10 +1365,10 @@ def execute_discover_tools(
 
     # 2. Tier 3 Host Bridge capabilities
     bridge_capabilities = [
-        {"name": "bridge.search", "tier": 3, "description": "Multi-engine web search (Brave, Tavily, SearXNG) returning clean structured excerpts."},
-        {"name": "bridge.fetch", "tier": 3, "description": "Markdown page extraction with boilerplate removal."},
-        {"name": "bridge.papers", "tier": 3, "description": "Query arXiv, Semantic Scholar, Crossref, and PubMed; download PDFs directly to /shared/papers/."},
-        {"name": "bridge.browser", "tier": 3, "description": "Hybrid Playwright: accessibility tree navigation + targeted screenshot capture for inspect_image."},
+        {"name": "bridge.search", "tier": 3, "description": "Zero-key live multi-source search (Google News, Wikipedia, DuckDuckGo IA, Hacker News, GitHub, StackOverflow, OpenAlex) plus optional Brave/Tavily/Exa/SearXNG."},
+        {"name": "bridge.fetch", "tier": 3, "description": "Markdown/JSON page extraction with boilerplate removal and optional render_js=True headless Chrome SPA rendering."},
+        {"name": "bridge.papers", "tier": 3, "description": "Query arXiv, OpenAlex, Crossref, PubMed, and Semantic Scholar; download verified PDFs directly to /shared/papers/."},
+        {"name": "bridge.browser", "tier": 3, "description": "Real headless Chrome via Playwright: navigate, ARIA snapshot + DOM interactive elements, get_text, click, type, evaluate JS, and full/viewport screenshots."},
         {"name": "bridge.market", "tier": 3, "description": "Market data read plane + risk-gated order execution write plane (paper trading by default)."},
         {"name": "bridge.preview", "tier": 3, "description": "Managed local preview server for HTML5 games and dynamic web applications."},
         {"name": "bridge.mcp", "tier": 3, "description": "Lazy gateway to MCP ecosystem via compiled typed Python stubs."},

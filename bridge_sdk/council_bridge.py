@@ -51,7 +51,7 @@ class SearchClient:
         
         :param query: Search query string.
         :param num_results: Maximum number of results to return.
-        :param engine: Search engine ('auto', 'brave', 'tavily', 'exa', 'searxng', 'simulated').
+        :param engine: Search engine ('auto', 'google_news', 'wikipedia', 'ddg_ia', 'hackernews', 'github', 'stackexchange', 'openalex', 'brave', 'tavily', 'exa', 'searxng', 'simulated').
         :return: List of search result dictionaries containing title, url, snippet, source.
         """
         res = self._bridge.send_request("search", "search", {
@@ -80,35 +80,38 @@ class SearchClient:
 
 
 class FetchClient:
-    """Client for clean readable page extraction."""
+    """Client for clean readable page extraction (static HTTP or JS-rendered Chrome)."""
 
     def __init__(self, bridge: "CouncilBridge"):
         self._bridge = bridge
 
-    def __call__(self, url: str, extract_text: bool = True, max_chars: int = 50000) -> Dict[str, Any]:
-        return self.fetch(url=url, extract_text=extract_text, max_chars=max_chars)
+    def __call__(self, url: str, extract_text: bool = True, max_chars: int = 50000, render_js: bool = False) -> Dict[str, Any]:
+        return self.fetch(url=url, extract_text=extract_text, max_chars=max_chars, render_js=render_js)
 
-    def fetch(self, url: str, extract_text: bool = True, max_chars: int = 50000) -> Dict[str, Any]:
+    def fetch(self, url: str, extract_text: bool = True, max_chars: int = 50000, render_js: bool = False) -> Dict[str, Any]:
         """
         Fetch a URL and extract clean readable markdown/text.
         
         :param url: Web page URL to fetch.
         :param extract_text: Convert HTML to clean readable text/markdown.
         :param max_chars: Maximum characters to return before disk spillover.
+        :param render_js: Use headless Chrome/Playwright to render SPAs before extracting text.
         :return: Dict containing url, status_code, title, text, word_count, saved_path.
         """
         return self._bridge.send_request("fetch", "fetch", {
             "url": url,
             "extract_text": extract_text,
-            "max_chars": max_chars
+            "max_chars": max_chars,
+            "render_js": render_js,
         })
 
-    async def async_fetch(self, url: str, extract_text: bool = True, max_chars: int = 50000) -> Dict[str, Any]:
+    async def async_fetch(self, url: str, extract_text: bool = True, max_chars: int = 50000, render_js: bool = False) -> Dict[str, Any]:
         """Asynchronously fetch a web page."""
         return await self._bridge.async_send_request("fetch", "fetch", {
             "url": url,
             "extract_text": extract_text,
-            "max_chars": max_chars
+            "max_chars": max_chars,
+            "render_js": render_js,
         })
 
 
@@ -236,6 +239,19 @@ class BrowserClient:
             "text": text
         })
 
+    def get_text(self, selector: Optional[str] = None, max_chars: int = 30000) -> Dict[str, Any]:
+        """Extract rendered inner text from the current page (or optional CSS selector)."""
+        return self._bridge.send_request("browser", "get_text", {
+            "selector": selector,
+            "max_chars": max_chars,
+        })
+
+    def evaluate(self, expression: str) -> Dict[str, Any]:
+        """Evaluate a JavaScript expression inside the live browser page."""
+        return self._bridge.send_request("browser", "evaluate", {
+            "expression": expression,
+        })
+
     async def async_navigate(self, url: str, wait_until: str = "load") -> Dict[str, Any]:
         """Asynchronously navigate browser."""
         return await self._bridge.async_send_request("browser", "navigate", {
@@ -265,6 +281,19 @@ class BrowserClient:
         return await self._bridge.async_send_request("browser", "type", {
             "selector": selector,
             "text": text
+        })
+
+    async def async_get_text(self, selector: Optional[str] = None, max_chars: int = 30000) -> Dict[str, Any]:
+        """Asynchronously extract rendered inner text from the current page."""
+        return await self._bridge.async_send_request("browser", "get_text", {
+            "selector": selector,
+            "max_chars": max_chars,
+        })
+
+    async def async_evaluate(self, expression: str) -> Dict[str, Any]:
+        """Asynchronously evaluate a JavaScript expression inside the live browser page."""
+        return await self._bridge.async_send_request("browser", "evaluate", {
+            "expression": expression,
         })
 
 
