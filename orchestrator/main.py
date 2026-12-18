@@ -23,7 +23,7 @@ import sqlite3
 import subprocess
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 
 from fastapi import (
@@ -96,6 +96,11 @@ class UpdateSessionConfigRequest(BaseModel):
     objective: Optional[str] = None
     title: Optional[str] = None
     auto_close_on_handoff: Optional[bool] = None
+    verification_freeze: Optional[Union[bool, Dict[str, Any]]] = None
+
+
+class CoordinatorConfigRequest(BaseModel):
+    thinking_level: str = "high"
 
 
 class ObserverBroadcastRequest(BaseModel):
@@ -1911,6 +1916,27 @@ async def post_coordinator_message(req: CoordinatorMessageRequest) -> Dict[str, 
     return await _run_coordinator_turn(req.message, req.active_session_id)
 
 
+@app.post("/api/coordinator/config")
+async def update_coordinator_config(req: CoordinatorConfigRequest) -> Dict[str, Any]:
+    """Update Coordinator control-plane configuration (e.g. thinking_level)."""
+    coord = get_coordinator()
+    level = coord.set_thinking_level(req.thinking_level)
+    payload = {
+        "type": "COORDINATOR_CONFIG_UPDATED",
+        "provider": coord.provider_name,
+        "model_id": coord.model_id,
+        "thinking_level": level,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    await hub.broadcast_coordinator(payload)
+    return {
+        "status": "ok",
+        "provider": coord.provider_name,
+        "model_id": coord.model_id,
+        "thinking_level": level,
+    }
+
+
 @app.get("/api/coordinator/history")
 async def get_coordinator_history(
     active_session_id: Optional[str] = Query(None),
@@ -1987,6 +2013,7 @@ async def list_models_endpoint() -> Dict[str, Any]:
         "coordinator": {
             "provider": coord.provider_name,
             "model_id": coord.model_id,
+            "thinking_level": getattr(coord, "thinking_level", "high"),
         },
         "models": models,
     }

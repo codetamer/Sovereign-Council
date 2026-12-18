@@ -354,8 +354,8 @@ ENVIRONMENT PHYSICS:
 - Posting to the shared board without `mentions` wakes the entire council. Passing specific `seat_id`s in `mentions` wakes only those seats immediately. Tagging `@observer` or `@coordinator` (with no peer mentions or `@all`) posts visibly to the board while waking ZERO council peers — ideal when reporting completion without triggering new waves.
 - Keep board posts concise with decisions, file paths, commit SHAs, and exact repro commands; put verbose logs and scratch scripts in `/workspace/private` or `/workspace/shared` files.
 - You may message specific peers privately with `whisper`, or remain silent with `pass_turn`.
-- Every file edit in `/workspace/shared` is automatically tracked in Git by `seat_id` (`git_inspect(action="show")` displays `--stat` + diff); both full 64-char and >=8-char hex prefixes of file `sha256` work for `base_sha256`.
-- You can execute Python, Node, and shell scripts in an isolated sandbox via `run_command` (with Pillow/science/web libraries and optional `exclusive_perf=true` for uncontended timing runs).
+- Every file edit in `/workspace/shared` is automatically tracked in Git by `seat_id` (`git_inspect(action="show")` displays `--stat` + diff); both full 64-char and >=8-char hex prefixes of file `sha256` work for `base_sha256`. Use `write_file(append=True)` when appending sections to shared logs/ledgers so concurrent appends never conflict.
+- You can execute Python, Node, and shell scripts in an isolated sandbox via `run_command` (pre-installed with `numpy`, `scipy`, `sympy`, `pandas`, `matplotlib`, `pypdf`, `python-docx`, `openpyxl`, `z3-solver`, Pillow, Playwright, and optional `exclusive_perf=true` for uncontended timing runs). If your task needs an extra specialty Python package, petition via `signal_coordinator("REQUEST_ASSISTANCE", summary="Install <package_name>")`.
 - You can view any chart, game frame, or image file via `inspect_image`, and discover external capabilities (web search, academic papers, headless browser returning live console/page errors and screenshot `git_head`/`sha256` provenance, market data, MCP servers, and `/workspace/shared/tools/`) via `discover_tools` and `council_bridge`.
 - You can signal the Control-Plane Coordinator when the objective is met or when assistance is needed via `signal_coordinator` (all members must agree on a closing ticket to complete council handoff).
 - Static web apps written to `/workspace/shared/web/index.html` render live for the human Observer — and for your browser bridge at `http://127.0.0.1:8090/stage/<session_id>/` without needing a separate preview server.
@@ -577,7 +577,59 @@ def _sanitize_tool_result_for_text(t_res: Any) -> Any:
 # Chronological Event Formatting
 # ---------------------------------------------------------------------------
 
-def format_event_for_context(event: Event, seat_id: str, seat_display_map: Dict[str, str]) -> Optional[str]:
+def _find_superseded_read_seqs(
+    events: Sequence[Event],
+    seat_id: str,
+) -> Dict[int, str]:
+    """Identify read_file TOOL_RESULT seq_ids superseded by a later broader read or file edit."""
+    reads: List[Tuple[int, str, str, int, int]] = []
+    writes: List[Tuple[int, str, str]] = []
+
+    for ev in events:
+        if ev.event_type != "TOOL_RESULT" or ev.seat_id != seat_id:
+            continue
+        payload = ev.payload or {}
+        t_name = str(payload.get("tool_name") or "")
+        t_res = payload.get("result")
+        if not isinstance(t_res, dict) or t_res.get("status") != "success":
+            continue
+        scope = str(t_res.get("scope") or "shared").strip().lower()
+        rel = str(t_res.get("path") or "").strip().lstrip("/")
+        if scope == "shared" and rel.startswith("shared/"):
+            rel = rel[len("shared/"):]
+        if not rel:
+            continue
+        if t_name == "read_file":
+            s_line = int(t_res.get("start_line") or 1)
+            e_line = int(t_res.get("end_line") or 200)
+            reads.append((ev.seq_id, scope, rel, s_line, e_line))
+        elif t_name in ("write_file", "patch_file"):
+            writes.append((ev.seq_id, scope, rel))
+
+    superseded: Dict[int, str] = {}
+    for idx, (seq_i, sc_i, path_i, s_i, e_i) in enumerate(reads):
+        reason: Optional[str] = None
+        for seq_w, sc_w, path_w in writes:
+            if seq_w > seq_i and sc_w == sc_i and path_w == path_i:
+                reason = f"[Tool Result for read_file at seq_{seq_i}]: [Superseded '{path_i}' lines {s_i}-{e_i} — modified later at seq_{seq_w}]"
+                break
+        if reason is None:
+            for seq_j, sc_j, path_j, s_j, e_j in reads[idx + 1:]:
+                if sc_j == sc_i and path_j == path_i and s_j <= s_i and e_j >= e_i:
+                    reason = f"[Tool Result for read_file at seq_{seq_i}]: [Superseded '{path_i}' lines {s_i}-{e_i} — re-read at seq_{seq_j}]"
+                    break
+        if reason is not None:
+            superseded[seq_i] = reason
+    return superseded
+
+
+def format_event_for_context(
+    event: Event,
+    seat_id: str,
+    seat_display_map: Dict[str, str],
+    current_wave_id: Optional[int] = None,
+    superseded_reads: Optional[Dict[int, str]] = None,
+) -> Optional[str]:
     """Format an event into deterministic text for the chronological stream."""
     if not is_event_visible_to_seat(event, seat_id):
         return None
@@ -609,7 +661,18 @@ def format_event_for_context(event: Event, seat_id: str, seat_display_map: Dict[
 
     elif etype == "THOUGHT":
         if event.seat_id == seat_id:
-            content = payload.get("content", "")
+            content = str(payload.get("content", "") or "")
+            if (
+                current_wave_id is not None
+                and int(getattr(event, "wave_id", 0) or 0) < (int(current_wave_id) - 1)
+                and len(content) > 1200
+            ):
+                omitted = len(content) - 900
+                content = (
+                    f"{content[:500]}\n"
+                    f"... [compacted {omitted} chars from wave {event.wave_id}; full trace preserved in SQLite] ...\n"
+                    f"{content[-400:]}"
+                )
             return f"[Internal Thought at {seq_tag}]:\n{content}"
         return None  # Strictly private!
 
@@ -622,6 +685,8 @@ def format_event_for_context(event: Event, seat_id: str, seat_display_map: Dict[
 
     elif etype == "TOOL_RESULT":
         if event.seat_id == seat_id:
+            if superseded_reads and event.seq_id in superseded_reads:
+                return superseded_reads[event.seq_id]
             t_name = payload.get("tool_name", "")
             t_res = _sanitize_tool_result_for_text(payload.get("result", {}))
             return f"[Tool Result for {t_name} at {seq_tag}]:\n{json.dumps(t_res, indent=2, sort_keys=True, default=str)}"
@@ -791,9 +856,16 @@ You have complete freedom in how you think, organize, collaborate, compete, veri
         else:
             active_events = sorted(visible_events, key=lambda e: e.seq_id)
 
-        # Format events deterministically
+        # Format events deterministically (fold superseded read_file reads + compact stale >2-wave THOUGHTs)
+        superseded_reads = _find_superseded_read_seqs(active_events, target_seat.id)
         for ev in active_events:
-            formatted = format_event_for_context(ev, target_seat.id, seat_display_map)
+            formatted = format_event_for_context(
+                ev,
+                target_seat.id,
+                seat_display_map,
+                current_wave_id=wave_id,
+                superseded_reads=superseded_reads,
+            )
             if formatted:
                 event_blocks.append(formatted)
 

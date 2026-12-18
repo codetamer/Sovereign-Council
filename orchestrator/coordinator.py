@@ -50,6 +50,7 @@ from orchestrator.providers import (
     fetch_ollama_models_async,
     get_configured_providers,
     get_provider_adapter,
+    normalize_thinking_level,
 )
 
 logger = logging.getLogger("council.coordinator")
@@ -72,7 +73,7 @@ You sit strictly outside the council board: you are never a debating seat and yo
    - Call `list_models_and_arenas` to inspect `configured_providers` and `active_configured_models` (plus optional arena patterns).
 2. Grounded Objective:
    - Formulate a clear, grounded `objective` specifying WHAT to produce/solve and concrete acceptance criteria (with verifiable artifacts in `/workspace/shared/`).
-   - For multi-file software, game, or empirical research builds, include concrete grounding deliverables inside the `objective` (without prescribing seat workflow/turn order): a shared `STATUS.md` verification/gate ledger, a fast boot-smoke verification check before commit/handoff, positive-control verification ("prove a check can fail") for adversarial auditors, and live `/stage/<session_id>/` Chromium visual/UX acceptance verification for interactive web apps.
+   - For multi-file software, game, or empirical research builds, include concrete grounding deliverables inside the `objective` (without prescribing seat workflow/turn order): a shared `STATUS.md` verification/gate ledger, a fast boot-smoke verification check before commit/handoff, positive-control verification ("prove a check can fail") for adversarial auditors, live `/stage/<session_id>/` Chromium visual/UX acceptance verification for interactive web apps, and promotion of canonical verification harnesses/scripts from `/private/` into `/workspace/shared/tools/` before calling `OBJECTIVE_COMPLETE`.
 3. Diverse Epistemic Cast (3–5 Seats):
    - Select 3–5 complementary epistemic lenses (e.g., Systems Architect, Adversarial Red-Teamer, Formal/Empirical Validator, Domain Synthesizer).
    - Select diverse model families from providers whose `configured` status is `true`—prioritizing configured providers such as Ollama Cloud model families (`glm-5.3`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `gemma4:31b`, `mistral-large-4`) when `ollama` is configured, or configured Anthropic/OpenAI/Gemini/DeepSeek models. Only use `mock` (`mock-model`) when zero live providers are configured.
@@ -101,7 +102,7 @@ You sit strictly outside the council board: you are never a debating seat and yo
 5. `add_seat`: Hot-add a new epistemic seat to an active council (with optional `thinking_level`).
 6. `remove_seat`: Safely retire an existing seat from a council.
 7. `end_council`: Terminate or gracefully finalize a council session.
-8. `control_council`: Absolute Observer management over any council aspect — `pause`, `resume`, `step` (N waves), `reopen`, `update_budget`, `fork`, `set_thinking_level` (session or seat), `set_seat_model`, `update_seat` (edit `display_name`, sovereign `role_brief`, `provider`, `model_id`, `thinking_level`, `config`, `wake` in-place), `update_objective`, `rename_council`, `update_config` (`max_tool_steps_per_turn`, `thinking_level`, `auto_close_on_handoff`), `wake_seats`, `cancel_closing_window`, `resolve_firewall` (`APPROVED`/`REJECTED`), `delete_shared_file`, `rename_shared_file`, `git_revert`, and `run_check` (isolated read-only `bwrap` verification of `/shared/`).
+8. `control_council`: Absolute Observer management over any council aspect — `pause`, `resume`, `step` (N waves), `reopen`, `update_budget`, `fork`, `set_thinking_level` (session or seat), `set_seat_model`, `update_seat` (edit `display_name`, sovereign `role_brief`, `provider`, `model_id`, `thinking_level`, `config`, `wake` in-place), `update_objective`, `rename_council`, `update_config` (`max_tool_steps_per_turn`, `thinking_level`, `auto_close_on_handoff`), `wake_seats`, `cancel_closing_window`, `resolve_firewall` (`APPROVED`/`REJECTED`), `delete_shared_file`, `rename_shared_file`, `git_revert`, `run_check` (isolated read-only `bwrap` verification of `/shared/`), `install_package` (session-isolated `/workspace/py_packages` install), and `verification_freeze` (lock `/shared/` source writes during verification matrices).
 9. `drop_data_file`: Write/update a reference document, asset, or dataset in `/shared/` as `OBSERVER_DATA`.
 10. `relay_user_dm`: Message the council with full Observer access — send a private 1-on-1 DM (`target_seat_id`), multi-seat DMs (`target_seats`), OR wake/message the room (`target_seat_id="all"` / `visibility="public"`).
 
@@ -326,7 +327,8 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                 "pause, resume, step, reopen, update_budget, fork, set_thinking_level, set_seat_model, "
                 "update_seat, update_objective, rename_council, update_config, wake_seats, "
                 "cancel_closing_window, resolve_firewall, delete_shared_file, rename_shared_file, "
-                "git_revert, or run_check (isolated read-only workspace verification)."
+                "git_revert, run_check (isolated read-only workspace verification), install_package "
+                "(session-isolated py_packages install), or verification_freeze (lock /shared/ writes during QA runs)."
             ),
             "parameters": {
                 "type": "object",
@@ -354,6 +356,8 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                             "rename_shared_file",
                             "git_revert",
                             "run_check",
+                            "install_package",
+                            "verification_freeze",
                         ],
                     },
                     "value": {
@@ -364,8 +368,9 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                             "{'max_tool_steps_per_turn','thinking_level','objective','title','auto_close_on_handoff'} for update_config; "
                             "'all' or {'seat_ids':[...]} for wake_seats; str or {'reason'} for cancel_closing_window; "
                             "str filename for delete_shared_file; {'src','dst'} for rename_shared_file; str commit_sha for git_revert; "
-                            "str or {'cmd','timeout_sec'} for run_check; {'request_id'|'call_id','decision','note'} for resolve_firewall; "
-                            "float budget; fork seq/dict; reopen note."
+                            "str or {'cmd','timeout_sec'} for run_check; str or {'packages':[...],'require_firewall','allow_source_build','wake_seats'} for install_package; "
+                            "bool or {'enabled','allowed_paths','allowed_seats','reason'} for verification_freeze; "
+                            "{'request_id'|'call_id','decision','note'} for resolve_firewall; float budget; fork seq/dict; reopen note."
                         ),
                         "anyOf": [
                             {"type": "string"},
@@ -1212,6 +1217,7 @@ class ControlPlaneCoordinator:
         arenas_dir: Optional[Union[str, Path]] = None,
         storage: Optional[Any] = None,
         db_path: Optional[Union[str, Path]] = None,
+        thinking_level: Optional[str] = None,
     ):
         self.manager = manager
         self.provider_name = provider_name
@@ -1219,6 +1225,8 @@ class ControlPlaneCoordinator:
         self.arenas_dir = Path(arenas_dir) if arenas_dir else Path("arenas")
         self.storage = storage
         self.db_path: Optional[Path] = Path(db_path) if db_path else None
+        env_tl = thinking_level if thinking_level is not None else os.environ.get("COORDINATOR_THINKING_LEVEL", "high")
+        self.thinking_level: str = normalize_thinking_level(env_tl, default="high")
         self._coord_storage: Optional[Any] = None
         self._coord_db_path: Optional[Path] = None
         self._turn_lock = asyncio.Lock()
@@ -1226,6 +1234,11 @@ class ControlPlaneCoordinator:
         self.linter = SovereigntyLinter()
         self.handoff_generator = ExecutiveHandoffGenerator()
         self._memory_messages: List[Dict[str, Any]] = []
+
+    def set_thinking_level(self, thinking_level: str) -> str:
+        """Update the Coordinator's own reasoning/thinking depth cleanly."""
+        self.thinking_level = normalize_thinking_level(thinking_level, default="high")
+        return self.thinking_level
 
     def set_manager(self, manager: Any) -> None:
         """Set or update the CouncilManager reference."""
@@ -2521,13 +2534,18 @@ class ControlPlaneCoordinator:
         max_tool_iterations = 16
 
         # On-demand step-burst turn loop (exits into zero-token idle dormancy)
+        coord_max_tokens = 24576 if self.thinking_level in ("high", "xhigh") else 16384
         for _ in range(max_tool_iterations):
             response: LLMResponse = await self.provider_adapter.generate(
                 model_id=self.model_id,
                 system_prompt=system_prompt,
                 messages=messages_payload,
                 tools=CONTROL_PLANE_TOOLS,
-                config={"temperature": 0.25, "max_tokens": 16384},
+                config={
+                    "temperature": 0.25,
+                    "max_tokens": coord_max_tokens,
+                    "thinking_level": self.thinking_level,
+                },
             )
 
             total_cost_usd += float(getattr(response, "cost_usd", 0.0) or 0.0)

@@ -608,6 +608,11 @@ def _raw_tool_definitions() -> List[Dict[str, Any]]:
                         "description": "Set true to overwrite an existing file without matching base_sha256.",
                         "default": False,
                     },
+                    "append": {
+                        "type": "boolean",
+                        "description": "Set true to safely lock and append content to the end of an existing (or new) shared/private ledger without conflicting against concurrent appends.",
+                        "default": False,
+                    },
                 },
                 "required": ["scope", "path", "content"],
             },
@@ -1018,6 +1023,49 @@ def _auto_commit_shared(
     return None
 
 
+def _check_verification_freeze(
+    workspace_dir: Path,
+    seat_id: str,
+    scope: str,
+    rel_path: str,
+) -> Optional[Dict[str, Any]]:
+    """Return a FROZEN error payload if /shared/ writes are frozen for this seat/path."""
+    if scope != "shared":
+        return None
+    freeze_file = Path(workspace_dir) / ".verification_freeze.json"
+    if not freeze_file.is_file():
+        return None
+    try:
+        data = json.loads(freeze_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not data.get("enabled"):
+        return None
+
+    clean_seat = str(seat_id or "").strip().lstrip("@")
+    allowed_seats = {str(s).strip().lstrip("@") for s in (data.get("allowed_seats") or []) if str(s).strip()}
+    if clean_seat in allowed_seats:
+        return None
+
+    norm_rel = str(rel_path or "").strip().lstrip("/")
+    if norm_rel.startswith("shared/"):
+        norm_rel = norm_rel[len("shared/"):]
+    allowed_paths = [str(p).strip().lstrip("/") for p in (data.get("allowed_paths") or []) if str(p).strip()]
+    for pattern in allowed_paths:
+        pat = pattern[len("shared/"):] if pattern.startswith("shared/") else pattern
+        if norm_rel == pat or norm_rel.startswith(pat.rstrip("/") + "/") or pat.endswith("*") and norm_rel.startswith(pat[:-1]):
+            return None
+
+    reason = str(data.get("reason") or "Verification freeze is active on /shared/.").strip()
+    return make_error_payload(
+        "FROZEN",
+        f"Write blocked by active verification freeze on '/shared/{norm_rel}': {reason}",
+        hint="Wait until verification_freeze is lifted, write to allowed verification logs/private workspace, or petition via signal_coordinator('REQUEST_ASSISTANCE').",
+        scope=scope,
+        path=rel_path,
+    )
+
+
 def execute_write_file(
     workspace_dir: Path,
     seat_id: str,
@@ -1028,12 +1076,17 @@ def execute_write_file(
     git_ledger: Optional[Any] = None,
     seq_id: int = 0,
     force: bool = False,
+    append: bool = False,
 ) -> Dict[str, Any]:
-    """Execute write_file with per-path lock and optimistic base_sha256 conflict detection."""
+    """Execute write_file with per-path lock, optional append mode, and optimistic base_sha256 OCC."""
     try:
         target_file = resolve_scope_path(workspace_dir, seat_id, scope, rel_path)
     except SecurityError as e:
         return make_error_payload("ACCESS_DENIED", str(e), scope=scope, path=rel_path)
+
+    freeze_err = _check_verification_freeze(workspace_dir, seat_id, scope, rel_path)
+    if freeze_err is not None:
+        return freeze_err
 
     expected_sha = (base_sha256 or "").strip()
 
@@ -1048,6 +1101,33 @@ def execute_write_file(
 
         file_exists = target_file.exists()
         existing_sha = compute_file_sha256(target_file) if file_exists else ""
+
+        if append:
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            prefix_nl = ""
+            if file_exists:
+                existing_txt = target_file.read_text(encoding="utf-8", errors="replace")
+                if existing_txt and not existing_txt.endswith("\n") and not content.startswith("\n"):
+                    prefix_nl = "\n"
+            to_append = f"{prefix_nl}{content}"
+            with open(target_file, "a", encoding="utf-8") as f:
+                f.write(to_append)
+
+            new_sha256 = compute_file_sha256(target_file)
+            git_commit_sha = (
+                _auto_commit_shared(git_ledger, workspace_dir, target_file, seat_id, "write_file(append)", rel_path, seq_id)
+                if scope == "shared"
+                else None
+            )
+            return {
+                "status": "success",
+                "scope": scope,
+                "path": rel_path,
+                "sha256": new_sha256,
+                "appended": True,
+                "bytes_written": len(to_append.encode("utf-8")),
+                "git_commit_sha": git_commit_sha,
+            }
 
         # Optimistic concurrency control:
         # - If file exists and not forced, base_sha256 MUST match existing_sha (even if omitted/"")
@@ -1128,6 +1208,10 @@ def execute_patch_file(
         target_file = resolve_scope_path(workspace_dir, seat_id, scope, rel_path)
     except SecurityError as e:
         return make_error_payload("ACCESS_DENIED", str(e), scope=scope, path=rel_path)
+
+    freeze_err = _check_verification_freeze(workspace_dir, seat_id, scope, rel_path)
+    if freeze_err is not None:
+        return freeze_err
 
     expected_sha = (base_sha256 or "").strip()
 
@@ -1939,6 +2023,7 @@ def dispatch_tool(
                 git_ledger=git_ledger,
                 seq_id=seq_id,
                 force=bool(args.get("force", False)),
+                append=bool(args.get("append", False)),
             )
 
         elif tool_name == "patch_file":

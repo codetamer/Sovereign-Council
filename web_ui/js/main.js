@@ -539,6 +539,16 @@ export function handleSessionWsMessage(msg) {
       loadSeats();
       break;
 
+    case "COORDINATOR_CONFIG_UPDATED":
+      state.coordinatorInfo = {
+        ...(state.coordinatorInfo || {}),
+        provider: msg.provider || state.coordinatorInfo?.provider || "ollama",
+        model_id: msg.model_id || state.coordinatorInfo?.model_id || "glm-5.3",
+        thinking_level: msg.thinking_level || "high",
+      };
+      chrome.updateCoordinatorIdentityUI();
+      break;
+
     default:
       break;
   }
@@ -598,6 +608,16 @@ export function handleCoordinatorWsMessage(msg) {
             ? `Seat '${msg.display_name || msg.seat_id}' joined`
             : `Seat '${msg.seat_id}' retired`,
       });
+      break;
+
+    case "COORDINATOR_CONFIG_UPDATED":
+      state.coordinatorInfo = {
+        ...(state.coordinatorInfo || {}),
+        provider: msg.provider || state.coordinatorInfo?.provider || "ollama",
+        model_id: msg.model_id || state.coordinatorInfo?.model_id || "glm-5.3",
+        thinking_level: msg.thinking_level || "high",
+      };
+      chrome.updateCoordinatorIdentityUI();
       break;
 
     default:

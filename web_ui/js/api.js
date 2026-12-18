@@ -228,6 +228,8 @@ export const getModelsCatalog = () => api("/api/models");
 export const getCoordinatorHistory = () => api("/api/coordinator/history");
 export const sendCoordinatorMessage = (payload) =>
   api("/api/coordinator/message", { method: "POST", body: JSON.stringify(payload) });
+export const updateCoordinatorConfig = (payload) =>
+  api("/api/coordinator/config", { method: "POST", body: JSON.stringify(payload) });
 
 // ============================================================================
 // WebSocket Lifecycle Managers

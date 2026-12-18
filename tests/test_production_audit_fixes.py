@@ -1280,7 +1280,6 @@ async def test_sha256_prefix_and_exclusive_perf_and_live_tool_steps_config(monke
             await mgr.shutdown_all()
             mgr.workspaces_dir = old_ws
 
-
 @pytest.mark.anyio
 async def test_coordinator_complete_control_plane_parity(monkeypatch):
     """Verify full Coordinator control-plane parity while preserving 10 tools & sovereignty."""
@@ -1426,6 +1425,315 @@ async def test_coordinator_complete_control_plane_parity(monkeypatch):
                 })
                 assert chk_ro["result"]["exit_code"] != 0
                 assert not (rt.shared_dir / "ro_test.txt").exists()
+        finally:
+            await mgr.shutdown_all()
+            mgr.workspaces_dir = old_ws
+
+
+def test_math_doc_stack_and_live_market_handler_provenance():
+    """Verify scientific/doc packages, headless matplotlib, and MarketHandler live/fallback provenance."""
+    from orchestrator.ipc_broker import MarketHandler
+    from orchestrator.sandbox import SandboxRunner
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws_dir = Path(tmpdir)
+        sr = SandboxRunner(ws_dir)
+        res = sr.run(
+            cmd=(
+                "python3 -c \"import numpy, scipy, sympy, pandas, matplotlib, pypdf, docx, openpyxl, z3; "
+                "import matplotlib.pyplot as plt; plt.plot([1,2],[3,4]); plt.savefig('/workspace/private/test.png'); "
+                "print('STACK_OK')\""
+            ),
+            session_id="sess_stack",
+            seat_id="seat_1",
+            cwd_scope="shared",
+            workspace_dir=ws_dir,
+        )
+        assert res.exit_code == 0, res.output + "\n" + res.stderr
+        assert "STACK_OK" in res.output
+        assert (ws_dir / "private" / "seat_1" / "test.png").exists()
+
+    # Live MarketHandler parsing via mocked httpx.Client
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict | list):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str, params=None):
+            if "api.exchange.coinbase.com/products/BTC-USD/ticker" in url:
+                return _FakeResp(200, {"price": "91234.50", "volume": "100.0"})
+            if "api.exchange.coinbase.com/products/BTC-USD/candles" in url:
+                return _FakeResp(200, [[1700003600, 90000, 92000, 90500, 91200, 12.5]])
+            if "api.exchange.coinbase.com/products/BTC-USD/book" in url:
+                return _FakeResp(200, {"bids": [["91200.0", "1.2", 1]], "asks": [["91250.0", "0.8", 1]]})
+            if "query1.finance.yahoo.com/v8/finance/chart/AAPL" in url:
+                return _FakeResp(200, {
+                    "chart": {
+                        "result": [{
+                            "meta": {"regularMarketPrice": 245.5, "chartPreviousClose": 240.0, "regularMarketVolume": 1000},
+                            "timestamp": [1700000000],
+                            "indicators": {"quote": [{"open": [241.0], "high": [246.0], "low": [240.5], "close": [245.5], "volume": [1000]}]},
+                        }]
+                    }
+                })
+            return _FakeResp(404, {})
+
+    mh_live = MarketHandler(client_factory=lambda: _FakeClient(), enable_live=True)
+    candles_btc = mh_live.get_ohlcv("BTC/USD", timeframe="1h", limit=5)
+    assert candles_btc[0]["source"] == "live:coinbase" and candles_btc[0]["is_simulated"] is False
+    assert candles_btc[0]["close"] == 91200.0
+
+    book_btc = mh_live.get_orderbook("BTC/USD", depth=5)
+    assert book_btc["source"] == "live:coinbase" and book_btc["is_simulated"] is False
+    assert book_btc["bids"][0][0] == 91200.0
+
+    candles_aapl = mh_live.get_ohlcv("AAPL", timeframe="1d", limit=5)
+    assert candles_aapl[0]["source"] == "live:yahoo" and candles_aapl[0]["close"] == 245.5
+
+    ord_live = mh_live.place_order("BTC/USD", "buy", 0.1, mode="paper")
+    assert ord_live["price"] == 91234.50 and ord_live["price_source"] == "live:coinbase" and ord_live["is_simulated_price"] is False
+
+    cal = mh_live.get_macro_calendar()
+    assert cal and all(ev["is_simulated"] is True and ev["source"] == "synthetic:calendar_template" for ev in cal)
+
+    mh_offline = MarketHandler(enable_live=False)
+    fb_candles = mh_offline.get_ohlcv("BTC/USD", timeframe="1h", limit=3)
+    assert len(fb_candles) == 3 and fb_candles[0]["source"] == "fallback:simulated" and fb_candles[0]["is_simulated"] is True
+
+
+@pytest.mark.anyio
+async def test_session_py_packages_coordinator_thinking_and_config_endpoint(monkeypatch):
+    """Verify session py_packages ro-bind, unsafe spec rejection, and Coordinator thinking_level API."""
+    from orchestrator.coordinator import ControlPlaneCoordinator
+    from orchestrator.main import app, get_council_manager
+    from orchestrator.sandbox import SandboxRunner, check_bwrap_support
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws_dir = Path(tmpdir)
+        mgr = get_council_manager()
+        monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", ws_dir)
+        old_ws = mgr.workspaces_dir
+        mgr.workspaces_dir = ws_dir
+
+        coord = ControlPlaneCoordinator(manager=mgr, provider_name="mock", model_id="mock-model")
+        assert coord.thinking_level == "high"
+        coord.set_thinking_level("medium")
+        assert coord.thinking_level == "medium"
+
+        # Confirm generation passes Coordinator's thinking_level
+        captured_cfgs = []
+        orig_gen = coord.provider_adapter.generate
+
+        async def _capture_gen(*args, **kwargs):
+            captured_cfgs.append(dict(kwargs.get("config") or {}))
+            return await orig_gen(*args, **kwargs)
+
+        coord.provider_adapter.generate = _capture_gen  # type: ignore[method-assign]
+        await coord.process_user_message("Say hello.")
+        assert captured_cfgs and captured_cfgs[-1]["thinking_level"] == "medium"
+
+        try:
+            rt = await mgr.create_council(
+                name="Pkg Council",
+                objective="Verify session-isolated packages.",
+                seats=[{"id": "seat_1", "display_name": "Alpha", "provider": "mock", "model_id": "m1"}],
+                start_immediately=False,
+            )
+            sid = rt.session_id
+
+            # Unsafe package spec rejected before pip invocation
+            bad_pkg = await coord.execute_tool("control_council", {
+                "session_id": sid,
+                "action": "install_package",
+                "value": "../evil; rm -rf /",
+            })
+            assert bad_pkg["status"] == "error" and "unsafe" in bad_pkg["error"].lower()
+
+            # Session py_packages mounted cleanly onto PYTHONPATH & read-only in bwrap
+            py_dir = rt.workspace_dir / "py_packages"
+            py_dir.mkdir(parents=True, exist_ok=True)
+            (py_dir / "custom_v23_mod.py").write_text("MAGIC = 'V23_OK'\n", encoding="utf-8")
+
+            sr = SandboxRunner(ws_dir)
+            imp_res = await sr.execute(
+                cmd="python3 -c \"import custom_v23_mod; print(custom_v23_mod.MAGIC)\"",
+                session_id=sid,
+                seat_id="seat_1",
+                cwd_scope="shared",
+                workspace_dir=rt.workspace_dir,
+            )
+            assert imp_res.exit_code == 0 and "V23_OK" in imp_res.output
+
+            if check_bwrap_support():
+                ro_res = await sr.execute(
+                    cmd="python3 -c \"open('/workspace/py_packages/pwn.py','w').write('x')\"",
+                    session_id=sid,
+                    seat_id="seat_1",
+                    cwd_scope="shared",
+                    workspace_dir=rt.workspace_dir,
+                )
+                assert ro_res.exit_code != 0
+                assert not (py_dir / "pwn.py").exists()
+
+            # POST /api/coordinator/config & GET /api/models expose thinking_level
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                r_set = await client.post("/api/coordinator/config", json={"thinking_level": "xhigh"})
+                assert r_set.status_code == 200 and r_set.json()["thinking_level"] == "xhigh"
+                r_mod = await client.get("/api/models")
+                assert r_mod.status_code == 200 and r_mod.json()["coordinator"]["thinking_level"] == "xhigh"
+                await client.post("/api/coordinator/config", json={"thinking_level": "high"})
+        finally:
+            await mgr.shutdown_all()
+            mgr.workspaces_dir = old_ws
+
+
+@pytest.mark.anyio
+async def test_context_hygiene_append_mode_and_verification_freeze(monkeypatch):
+    """Verify range-safe read folding, old thought compaction, concurrent append, and verification_freeze."""
+    import concurrent.futures
+    from orchestrator.context_builder import ContextBuilder, Event, SeatInfo
+    from orchestrator.git_ledger import GitLedger
+    from orchestrator.main import get_council_manager
+    from orchestrator.sandbox import SandboxRunner, check_bwrap_support
+    from orchestrator.tools import dispatch_tool
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws_dir = Path(tmpdir)
+        (ws_dir / "shared").mkdir()
+        (ws_dir / "private" / "seat_1").mkdir(parents=True)
+
+        # 1. ContextBuilder: range-safe read_file folding & stale wave THOUGHT compaction
+        cb = ContextBuilder(ws_dir)
+        s1 = SeatInfo(id="seat_1", display_name="Alpha", provider="mock", model_id="m1", role_brief="Systems checks.")
+        long_read_a = "A" * 5000
+        long_read_b = "B" * 5000
+        long_thought = "T" * 2000
+
+        events = [
+            Event(seq_id=1, session_id="s1", wave_id=1, seat_id="seat_1", event_type="THOUGHT", visibility="PRIVATE", payload={"content": long_thought}),
+            Event(seq_id=2, session_id="s1", wave_id=1, seat_id="seat_1", event_type="TOOL_RESULT", visibility="PRIVATE", payload={
+                "tool_name": "read_file",
+                "result": {"status": "success", "scope": "shared", "path": "ai.js", "start_line": 1, "end_line": 200, "content": long_read_a},
+            }),
+            Event(seq_id=3, session_id="s1", wave_id=2, seat_id="seat_1", event_type="TOOL_RESULT", visibility="PRIVATE", payload={
+                "tool_name": "read_file",
+                "result": {"status": "success", "scope": "shared", "path": "partial.js", "start_line": 1, "end_line": 50, "content": long_read_a},
+            }),
+            Event(seq_id=4, session_id="s1", wave_id=2, seat_id="seat_1", event_type="TOOL_RESULT", visibility="PRIVATE", payload={
+                "tool_name": "read_file",
+                "result": {"status": "success", "scope": "shared", "path": "partial.js", "start_line": 10, "end_line": 20, "content": "SUB_SLICE"},
+            }),
+            Event(seq_id=5, session_id="s1", wave_id=3, seat_id="seat_1", event_type="THOUGHT", visibility="PRIVATE", payload={"content": long_thought}),
+            Event(seq_id=6, session_id="s1", wave_id=3, seat_id="seat_1", event_type="TOOL_RESULT", visibility="PRIVATE", payload={
+                "tool_name": "read_file",
+                "result": {"status": "success", "scope": "shared", "path": "ai.js", "start_line": 1, "end_line": 250, "content": long_read_b},
+            }),
+        ]
+        pkg = cb.build_prompt_package(s1, [s1], "Verify context hygiene.", events, wave_id=4)
+        hist = pkg["messages"][0]["content"]
+        assert "Superseded 'ai.js' lines 1-200 — re-read at seq_6" in hist
+        assert long_read_b in hist  # Latest read preserved verbatim
+        assert long_read_a in hist  # partial.js lines 1-50 NOT superseded by narrow 10-20 read!
+        assert "compacted 1100 chars from wave 1" in hist  # Wave 1 compacted at wave 4
+        assert hist.count("T" * 2000) == 1  # Wave 3 kept verbatim
+
+        # 2. Concurrent write_file(append=True) succeeds without CONFLICT & keeps newline separators
+        gl = GitLedger(ws_dir / "shared")
+        gl.auto_init()
+
+        def _append_worker(idx: int):
+            return dispatch_tool(
+                ws_dir, f"seat_{idx}", "write_file",
+                {"scope": "shared", "path": "STATUS.md", "content": f"## Entry {idx}\nline {idx}", "append": True},
+                git_ledger=gl,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(_append_worker, range(1, 5)))
+        assert all(r["status"] == "success" and r.get("appended") is True for r in results)
+        status_txt = (ws_dir / "shared" / "STATUS.md").read_text(encoding="utf-8")
+        for i in range(1, 5):
+            assert f"## Entry {i}\nline {i}" in status_txt
+
+        # 3. verification_freeze enforces read-only /shared/ in tools AND bwrap while allowing allowlisted paths/seats
+        mgr = get_council_manager()
+        monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", ws_dir)
+        old_ws = mgr.workspaces_dir
+        mgr.workspaces_dir = ws_dir
+        try:
+            rt = await mgr.create_council(
+                name="Freeze Council",
+                objective="Verify write freeze.",
+                seats=[
+                    {"id": "seat_1", "display_name": "Coder", "provider": "mock", "model_id": "m1"},
+                    {"id": "seat_qa", "display_name": "QA", "provider": "mock", "model_id": "m2"},
+                ],
+                start_immediately=False,
+            )
+            sid = rt.session_id
+            sr = SandboxRunner(ws_dir)
+
+            frz = await mgr.control_council(sid, "verification_freeze", {
+                "enabled": True,
+                "allowed_paths": ["qa_log.md"],
+                "allowed_seats": ["seat_qa"],
+                "reason": "QA matrix freeze",
+            })
+            assert frz["verification_freeze"]["enabled"] is True
+
+            # Non-exempt seat blocked on src/ but allowed on qa_log.md
+            blocked = dispatch_tool(
+                rt.workspace_dir, "seat_1", "write_file",
+                {"scope": "shared", "path": "src/ai.js", "content": "// blocked\n"},
+                git_ledger=rt.git_ledger,
+            )
+            assert blocked["status"] == "error" and blocked["code"] == "FROZEN"
+
+            allowed_log = dispatch_tool(
+                rt.workspace_dir, "seat_1", "write_file",
+                {"scope": "shared", "path": "qa_log.md", "content": "Matrix row\n", "append": True},
+                git_ledger=rt.git_ledger,
+            )
+            assert allowed_log["status"] == "success"
+
+            # Exempt seat_qa can write src/
+            qa_ok = dispatch_tool(
+                rt.workspace_dir, "seat_qa", "write_file",
+                {"scope": "shared", "path": "src/qa_fix.js", "content": "// ok\n"},
+                git_ledger=rt.git_ledger,
+            )
+            assert qa_ok["status"] == "success"
+
+            if check_bwrap_support():
+                sh_block = await sr.execute(
+                    cmd="python3 -c \"open('/workspace/shared/sh_bypass.txt','w').write('x')\"",
+                    session_id=sid,
+                    seat_id="seat_1",
+                    cwd_scope="shared",
+                    workspace_dir=rt.workspace_dir,
+                )
+                assert sh_block.exit_code != 0
+                assert not (rt.shared_dir / "sh_bypass.txt").exists()
+
+            # Lift freeze and confirm writes resume
+            unfrz = await mgr.control_council(sid, "verification_freeze", False)
+            assert unfrz["verification_freeze"]["enabled"] is False
+            resumed = dispatch_tool(
+                rt.workspace_dir, "seat_1", "write_file",
+                {"scope": "shared", "path": "src/ai.js", "content": "// resumed\n"},
+                git_ledger=rt.git_ledger,
+            )
+            assert resumed["status"] == "success"
         finally:
             await mgr.shutdown_all()
             mgr.workspaces_dir = old_ws

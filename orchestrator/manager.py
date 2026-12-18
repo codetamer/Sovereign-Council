@@ -265,6 +265,7 @@ class CouncilManager:
 
         self.councils: Dict[str, CouncilRuntime] = {}
         self._lock = asyncio.Lock()
+        self._install_locks: Dict[str, asyncio.Lock] = {}
         self._session_subscribers: Dict[str, List[Callable[[Dict[str, Any]], Any]]] = {}
         self.coordinator: Optional[Any] = None
 
@@ -1551,12 +1552,53 @@ class CouncilManager:
             timeout_val = float(value.get("timeout_sec", 30.0)) if isinstance(value, dict) and value.get("timeout_sec") is not None else 30.0
             return await self.run_workspace_check(session_id=session_id, cmd=str(cmd_val), timeout_sec=timeout_val)
 
+        elif act == "install_package":
+            if isinstance(value, dict):
+                pkgs = value.get("packages") or value.get("package") or value.get("specs")
+                req_fw = bool(value.get("require_firewall", False))
+                allow_src = bool(value.get("allow_source_build", False))
+                w_seats = value.get("wake_seats") or ([value["wake_seat"]] if value.get("wake_seat") else None)
+            else:
+                pkgs = value
+                req_fw = False
+                allow_src = False
+                w_seats = None
+            if not pkgs:
+                raise ValueError("install_package requires package name(s) in value (e.g. 'networkx' or {'packages': ['networkx'], 'require_firewall': false}).")
+            pkg_list = [str(p).strip() for p in pkgs] if isinstance(pkgs, list) else [p.strip() for p in str(pkgs).split(",") if p.strip()]
+            return await self.install_session_package(
+                session_id=session_id,
+                packages=pkg_list,
+                require_firewall=req_fw,
+                allow_source_build=allow_src,
+                wake_seats=w_seats,
+            )
+
+        elif act == "verification_freeze":
+            if isinstance(value, dict):
+                enabled = bool(value.get("enabled", True))
+                a_paths = value.get("allowed_paths")
+                a_seats = value.get("allowed_seats")
+                reason = str(value.get("reason") or "")
+            else:
+                enabled = bool(value) if value is not None else True
+                a_paths = None
+                a_seats = None
+                reason = ""
+            return await self.set_verification_freeze(
+                session_id=session_id,
+                enabled=enabled,
+                allowed_paths=a_paths,
+                allowed_seats=a_seats,
+                reason=reason,
+            )
+
         else:
             raise ValueError(
                 f"Unknown control action: '{action}'. Allowed: pause, resume, step, reopen, update_budget, fork, "
                 "set_thinking_level, set_seat_model, resolve_firewall, update_config, update_objective, "
                 "rename_council, update_seat, wake_seats, cancel_closing_window, delete_shared_file, "
-                "rename_shared_file, git_revert, run_check."
+                "rename_shared_file, git_revert, run_check, install_package, verification_freeze."
             )
 
     async def update_session_config(
@@ -1615,6 +1657,21 @@ class CouncilManager:
         if "auto_close_on_handoff" in updates and updates["auto_close_on_handoff"] is not None:
             new_auto_close = bool(updates["auto_close_on_handoff"])
             runtime.metadata["auto_close_on_handoff"] = new_auto_close
+
+        if "verification_freeze" in updates and updates["verification_freeze"] is not None:
+            vf = updates["verification_freeze"]
+            vf_dict = dict(vf) if isinstance(vf, dict) else {"enabled": bool(vf)}
+            sess_cfg["verification_freeze"] = {
+                "enabled": bool(vf_dict.get("enabled", False)),
+                "allowed_paths": list(vf_dict.get("allowed_paths") or []),
+                "allowed_seats": list(vf_dict.get("allowed_seats") or []),
+                "reason": str(vf_dict.get("reason") or ""),
+            }
+            freeze_file = runtime.workspace_dir / ".verification_freeze.json"
+            if sess_cfg["verification_freeze"]["enabled"]:
+                freeze_file.write_text(json.dumps(sess_cfg["verification_freeze"], indent=2), encoding="utf-8")
+            elif freeze_file.exists():
+                freeze_file.unlink()
 
         await runtime.storage.update_session(
             session_id=session_id,
@@ -2177,6 +2234,180 @@ class CouncilManager:
             "read_only_shared": True,
             "output": (res.output or "")[:12000],
             "stderr": (res.stderr or "")[:4000],
+        }
+
+    async def set_verification_freeze(
+        self,
+        session_id: str,
+        enabled: bool,
+        allowed_paths: Optional[List[str]] = None,
+        allowed_seats: Optional[List[str]] = None,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """Enable or lift /shared/ verification_freeze for a council session."""
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+
+        freeze_state = {
+            "enabled": bool(enabled),
+            "allowed_paths": [str(p).strip() for p in (allowed_paths or []) if str(p).strip()],
+            "allowed_seats": [str(s).strip().lstrip("@") for s in (allowed_seats or []) if str(s).strip()],
+            "reason": str(reason or "").strip(),
+        }
+        res = await self.update_session_config(
+            session_id=session_id,
+            updates={"verification_freeze": freeze_state},
+        )
+        current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
+        msg = (
+            f"[OBSERVER] Verification freeze ENABLED on /shared/ ({freeze_state['reason'] or 'QA / benchmark lock'}). Allowed paths: {freeze_state['allowed_paths'] or 'none'}."
+            if enabled
+            else "[OBSERVER] Verification freeze LIFTED — /shared/ writes resumed."
+        )
+        await runtime.storage.log_event(
+            session_id=session_id,
+            wave_id=current_wave,
+            seat_id="OBSERVER",
+            event_type="SYSTEM_NOTE",
+            visibility="PUBLIC",
+            target_seats=[],
+            payload={"message": msg, "action": "verification_freeze", "freeze_state": freeze_state},
+        )
+        return {**res, "verification_freeze": freeze_state}
+
+    async def install_session_package(
+        self,
+        session_id: str,
+        packages: Sequence[str],
+        require_firewall: bool = False,
+        allow_source_build: bool = False,
+        wake_seats: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Install Python packages into session-isolated workspaces/<sid>/py_packages/ without mutating host .venv."""
+        import subprocess, sys, tempfile
+
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+
+        spec_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\],<>=!~ ]{0,120}$")
+        clean_specs: List[str] = []
+        for raw in packages:
+            spec = str(raw or "").strip()
+            if not spec or spec.startswith("-") or any(ch in spec for ch in (";", "|", "&", "`", "$", "/", "\\", ":")):
+                raise ValueError(f"Unsafe or invalid package specification: '{raw}'.")
+            if not spec_re.fullmatch(spec):
+                raise ValueError(f"Invalid PEP 508 package name/spec: '{raw}'.")
+            clean_specs.append(spec)
+        if not clean_specs:
+            raise ValueError("At least one valid package specification is required.")
+
+        if require_firewall:
+            ipc = getattr(runtime, "ipc_broker", None)
+            fw = getattr(ipc, "firewall", None) if ipc else None
+            if fw is not None and hasattr(fw, "register_pending"):
+                approved, obs_reason = await fw.register_pending(
+                    seat_id="coordinator",
+                    bridge_module="control_plane",
+                    action="install_package",
+                    request_summary={"session_id": session_id, "packages": clean_specs, "allow_source_build": allow_source_build},
+                    reason=f"Install specialty Python package(s) into session py_packages: {', '.join(clean_specs)}",
+                )
+                if not approved:
+                    return {
+                        "status": "rejected",
+                        "session_id": session_id,
+                        "packages": clean_specs,
+                        "reason": obs_reason or "Rejected by ExecutionRiskFirewall.",
+                    }
+
+        install_lock = self._install_locks.setdefault(session_id, asyncio.Lock())
+        target_dir = (runtime.workspace_dir / "py_packages").resolve()
+        target_dir.relative_to(runtime.workspace_dir.resolve())
+
+        async with install_lock:
+            def _run_pip_install() -> Tuple[int, str, str]:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                req_names = {re.split(r"[<>=!~\[\s]", s, 1)[0].strip().lower().replace("_", "-") for s in clean_specs}
+
+                freeze_res = subprocess.run(
+                    [sys.executable, "-m", "pip", "freeze"],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                constraint_lines: List[str] = []
+                if freeze_res.returncode == 0:
+                    for line in freeze_res.stdout.splitlines():
+                        line = line.strip()
+                        if not line or line.startswith(("#", "-")) or "==" not in line:
+                            continue
+                        pkg_key = line.split("==", 1)[0].strip().lower().replace("_", "-")
+                        if pkg_key not in req_names:
+                            constraint_lines.append(line)
+
+                tmp_c_path: Optional[str] = None
+                try:
+                    cmd = [
+                        sys.executable, "-m", "pip", "install",
+                        "--no-cache-dir",
+                        "--disable-pip-version-check",
+                        "--upgrade",
+                        "--target", str(target_dir),
+                    ]
+                    if not allow_source_build:
+                        cmd.extend(["--only-binary", ":all:"])
+                    if constraint_lines:
+                        tf = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
+                        tf.write("\n".join(constraint_lines) + "\n")
+                        tf.close()
+                        tmp_c_path = tf.name
+                        cmd.extend(["-c", tmp_c_path])
+                    cmd.extend(clean_specs)
+
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                    return res.returncode, res.stdout or "", res.stderr or ""
+                finally:
+                    if tmp_c_path and os.path.exists(tmp_c_path):
+                        try:
+                            os.unlink(tmp_c_path)
+                        except OSError:
+                            pass
+
+            code, out, err = await asyncio.to_thread(_run_pip_install)
+
+        if code != 0:
+            return {
+                "status": "error",
+                "session_id": session_id,
+                "packages": clean_specs,
+                "exit_code": code,
+                "error": (err or out or "pip install failed")[-4000:],
+            }
+
+        current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
+        note_msg = f"[OBSERVER] Installed session-isolated package(s): {', '.join(clean_specs)} (available via PYTHONPATH /workspace/py_packages)."
+        await runtime.storage.log_event(
+            session_id=session_id,
+            wave_id=current_wave,
+            seat_id="OBSERVER",
+            event_type="SYSTEM_NOTE",
+            visibility="PUBLIC",
+            target_seats=[],
+            payload={"message": note_msg, "action": "install_package", "packages": clean_specs},
+        )
+        woken: List[str] = []
+        if wake_seats:
+            wake_res = await self.wake_seats(session_id=session_id, seat_ids=list(wake_seats))
+            woken = wake_res.get("woken_seats", [])
+        return {
+            "status": "success",
+            "session_id": session_id,
+            "packages": clean_specs,
+            "py_packages_dir": str(target_dir),
+            "woken_seats": woken,
+            "output": (out or "")[-3000:],
         }
 
     # --------------------------------------------------------------------------

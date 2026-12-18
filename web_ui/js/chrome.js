@@ -250,6 +250,24 @@ export function initChrome() {
     loadCoordinatorHistory();
   });
 
+  document.getElementById("coord-thinking-select")?.addEventListener("change", async (e) => {
+    const level = e.target.value || "high";
+    try {
+      const res = await api.updateCoordinatorConfig({ thinking_level: level });
+      state.coordinatorInfo = {
+        ...(state.coordinatorInfo || {}),
+        provider: res.provider || state.coordinatorInfo?.provider || "ollama",
+        model_id: res.model_id || state.coordinatorInfo?.model_id || "glm-5.3",
+        thinking_level: res.thinking_level || level,
+      };
+      updateCoordinatorIdentityUI();
+      showToast(`Coordinator thinking set to ${state.coordinatorInfo.thinking_level}`, "success", 2000);
+    } catch (err) {
+      showToast(`Failed updating Coordinator thinking level: ${err.message}`, "error");
+      updateCoordinatorIdentityUI();
+    }
+  });
+
   document.getElementById("btn-send-coordinator")?.addEventListener("click", submitCoordinatorInput);
   document.getElementById("coordinator-input")?.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -782,12 +800,17 @@ export function setCoordinatorActivity(isWorking, activeLabel = "Architecting Co
 export function updateCoordinatorIdentityUI() {
   const titleEl = document.getElementById("coord-drawer-title");
   const subEl = document.getElementById("coord-drawer-sub");
-  const info = state.coordinatorInfo || { provider: "ollama", model_id: "glm-5.3" };
+  const thinkEl = document.getElementById("coord-thinking-select");
+  const info = state.coordinatorInfo || { provider: "ollama", model_id: "glm-5.3", thinking_level: "high" };
+  const thinkLevel = info.thinking_level || "high";
   if (titleEl) {
     titleEl.textContent = "Coordinator";
   }
+  if (thinkEl && thinkEl.value !== thinkLevel) {
+    thinkEl.value = thinkLevel;
+  }
   if (subEl && !state.coordinatorBusy) {
-    subEl.textContent = `Idle · Dormant · 0 tokens · ${info.model_id || "glm-5.3"} (${info.provider || "ollama"})`;
+    subEl.textContent = `Idle · Dormant · 0 tokens · ${info.model_id || "glm-5.3"} (${info.provider || "ollama"}) · ${thinkLevel}`;
   }
 }
 

@@ -2283,16 +2283,41 @@ class BrowserHandler:
 
 
 class MarketHandler:
-    """Market Read Plane (OHLCV, orderbook, macro) + Write Plane (paper/live execution)."""
+    """Market Read Plane (live zero-key OHLCV, orderbook, tickers with offline fallback) + Paper Execution."""
 
-    def __init__(self):
+    _YAHOO_INTERVAL_MAP = {
+        "1m": ("1m", "1d"),
+        "5m": ("5m", "5d"),
+        "15m": ("15m", "5d"),
+        "1h": ("1h", "1mo"),
+        "4h": ("1h", "3mo"),
+        "1d": ("1d", "1y"),
+    }
+    _COINBASE_GRANULARITY_MAP = {
+        "1m": 60,
+        "5m": 300,
+        "15m": 900,
+        "1h": 3600,
+        "6h": 21600,
+        "1d": 86400,
+    }
+
+    def __init__(
+        self,
+        client_factory: Optional[Callable[[], httpx.Client]] = None,
+        enable_live: Optional[bool] = None,
+    ):
         # Initial paper portfolio
         self.cash_balance = 100000.0
         self.positions: Dict[str, Dict[str, Any]] = {}  # symbol -> {qty, avg_price, unrealized_pnl}
         self.orders: List[Dict[str, Any]] = []
         self.order_counter = 1
+        self._client_factory = client_factory
+        self._enable_live = enable_live
+        self._cache_lock = threading.Lock()
+        self._cache: Dict[str, Tuple[float, Any]] = {}
 
-        # Base prices for assets
+        # Offline fallback base prices for standard test/sandbox symbols
         self.base_prices = {
             "BTC/USD": 65000.0,
             "ETH/USD": 3400.0,
@@ -2301,21 +2326,220 @@ class MarketHandler:
             "MSFT": 440.0,
             "NVDA": 125.0,
             "GOOGL": 175.0,
-            "TSLA": 250.0
+            "TSLA": 250.0,
         }
 
-    def _get_current_price(self, symbol: str) -> float:
+    def _should_fetch_live(self) -> bool:
+        if self._enable_live is not None:
+            return bool(self._enable_live)
+        if self._client_factory is not None:
+            return True
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return False
+        if os.environ.get("COUNCIL_MARKET_LIVE", "1").strip().lower() in ("0", "false", "no"):
+            return False
+        return True
+
+    def _new_sync_client(self, timeout: float = 8.0) -> httpx.Client:
+        if self._client_factory is not None:
+            return self._client_factory()
+        return httpx.Client(
+            timeout=timeout,
+            follow_redirects=True,
+            headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"},
+        )
+
+    def _cache_get(self, key: str, ttl_sec: float) -> Optional[Any]:
+        now = time.time()
+        with self._cache_lock:
+            entry = self._cache.get(key)
+            if entry and (now - entry[0]) < ttl_sec:
+                return entry[1]
+        return None
+
+    def _cache_set(self, key: str, value: Any) -> Any:
+        with self._cache_lock:
+            self._cache[key] = (time.time(), value)
+        return value
+
+    @staticmethod
+    def _is_crypto_pair(symbol: str) -> Optional[str]:
+        sym = symbol.upper().strip()
+        if "/" in sym:
+            base, quote = sym.split("/", 1)
+            if base and quote:
+                return f"{base}-{quote}"
+        if "-" in sym and len(sym.split("-")) == 2:
+            return sym
+        return None
+
+    @staticmethod
+    def _to_yahoo_symbol(symbol: str) -> str:
+        sym = symbol.upper().strip()
+        if "/" in sym:
+            return sym.replace("/", "-")
+        return sym
+
+    def _fetch_live_quote_meta(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Fetch live price + 24h delta + volume via Coinbase (crypto) or Yahoo Finance (equities/other)."""
+        if not self._should_fetch_live():
+            return None
+        sym = symbol.upper().strip()
+        cached = self._cache_get(f"quote:{sym}", ttl_sec=15.0)
+        if cached is not None:
+            return cached
+
+        pair = self._is_crypto_pair(sym)
+        if pair:
+            try:
+                with self._new_sync_client(timeout=6.0) as client:
+                    r = client.get(f"https://api.exchange.coinbase.com/products/{pair}/ticker")
+                    if r.status_code == 200:
+                        data = r.json()
+                        price = float(data.get("price") or 0.0)
+                        if price > 0.0 and math.isfinite(price):
+                            vol = float(data.get("volume") or 0.0)
+                            return self._cache_set(
+                                f"quote:{sym}",
+                                {
+                                    "price": round(price, 4),
+                                    "volume_usd": round(vol * price, 2),
+                                    "change_pct_24h": None,
+                                    "source": "live:coinbase",
+                                    "is_simulated": False,
+                                },
+                            )
+            except Exception as e:
+                logger.debug(f"Coinbase ticker fetch failed for {sym}: {e}")
+
+        y_sym = self._to_yahoo_symbol(sym)
+        try:
+            with self._new_sync_client(timeout=6.0) as client:
+                r = client.get(
+                    f"https://query1.finance.yahoo.com/v8/finance/chart/{y_sym}",
+                    params={"interval": "1d", "range": "5d"},
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    res_list = (data.get("chart") or {}).get("result") or []
+                    if res_list:
+                        meta = res_list[0].get("meta") or {}
+                        price = float(meta.get("regularMarketPrice") or 0.0)
+                        prev = float(meta.get("chartPreviousClose") or meta.get("previousClose") or 0.0)
+                        vol = float(meta.get("regularMarketVolume") or 0.0)
+                        if price > 0.0 and math.isfinite(price):
+                            pct = round(((price - prev) / prev) * 100.0, 2) if prev > 0.0 else 0.0
+                            return self._cache_set(
+                                f"quote:{sym}",
+                                {
+                                    "price": round(price, 4),
+                                    "volume_usd": round(vol * price, 2),
+                                    "change_pct_24h": pct,
+                                    "source": "live:yahoo",
+                                    "is_simulated": False,
+                                },
+                            )
+        except Exception as e:
+            logger.debug(f"Yahoo quote fetch failed for {sym}: {e}")
+        return None
+
+    def _get_price_with_provenance(self, symbol: str) -> Tuple[float, str, bool]:
+        live = self._fetch_live_quote_meta(symbol)
+        if live and live.get("price"):
+            return float(live["price"]), str(live["source"]), False
         base = self.base_prices.get(symbol.upper(), 100.0)
-        # Jitter slightly to simulate live ticking market
         jitter = random.uniform(-0.002, 0.002)
-        return round(base * (1.0 + jitter), 2)
+        return round(base * (1.0 + jitter), 2), "fallback:simulated", True
+
+    def _get_current_price(self, symbol: str) -> float:
+        price, _, _ = self._get_price_with_provenance(symbol)
+        return price
 
     def get_ohlcv(self, symbol: str, timeframe: str = "1h", limit: int = 100) -> List[Dict[str, Any]]:
-        """Generate realistic geometric Brownian motion candles."""
-        symbol = symbol.upper()
-        base_p = self.base_prices.get(symbol, 100.0)
-        limit = max(1, min(limit, 500))
+        """Fetch live OHLCV candles from Coinbase/Yahoo when available, or deterministic Brownian fallback."""
+        symbol = symbol.upper().strip()
+        limit = max(1, min(int(limit), 500))
+        cache_key = f"ohlcv:{symbol}:{timeframe}:{limit}"
+        cached = self._cache_get(cache_key, ttl_sec=60.0)
+        if cached is not None:
+            return cached
 
+        if self._should_fetch_live():
+            pair = self._is_crypto_pair(symbol)
+            if pair and timeframe in self._COINBASE_GRANULARITY_MAP:
+                gran = self._COINBASE_GRANULARITY_MAP[timeframe]
+                try:
+                    with self._new_sync_client(timeout=8.0) as client:
+                        r = client.get(
+                            f"https://api.exchange.coinbase.com/products/{pair}/candles",
+                            params={"granularity": gran},
+                        )
+                        if r.status_code == 200:
+                            raw = r.json()
+                            if isinstance(raw, list) and raw:
+                                parsed = []
+                                for row in sorted(raw, key=lambda x: x[0])[-limit:]:
+                                    if len(row) >= 6:
+                                        parsed.append({
+                                            "timestamp": int(row[0]),
+                                            "open": round(float(row[3]), 4),
+                                            "high": round(float(row[2]), 4),
+                                            "low": round(float(row[1]), 4),
+                                            "close": round(float(row[4]), 4),
+                                            "volume": round(float(row[5]), 4),
+                                            "source": "live:coinbase",
+                                            "is_simulated": False,
+                                        })
+                                if parsed:
+                                    return self._cache_set(cache_key, parsed)
+                except Exception as e:
+                    logger.debug(f"Coinbase candles failed for {symbol}: {e}")
+
+            y_sym = self._to_yahoo_symbol(symbol)
+            y_interval, y_range = self._YAHOO_INTERVAL_MAP.get(timeframe, ("1h", "1mo"))
+            try:
+                with self._new_sync_client(timeout=8.0) as client:
+                    r = client.get(
+                        f"https://query1.finance.yahoo.com/v8/finance/chart/{y_sym}",
+                        params={"interval": y_interval, "range": y_range},
+                    )
+                    if r.status_code == 200:
+                        data = r.json()
+                        res_list = (data.get("chart") or {}).get("result") or []
+                        if res_list:
+                            block = res_list[0]
+                            ts_list = block.get("timestamp") or []
+                            quote = ((block.get("indicators") or {}).get("quote") or [{}])[0]
+                            opens = quote.get("open") or []
+                            highs = quote.get("high") or []
+                            lows = quote.get("low") or []
+                            closes = quote.get("close") or []
+                            vols = quote.get("volume") or []
+                            parsed = []
+                            for idx, ts in enumerate(ts_list):
+                                o = opens[idx] if idx < len(opens) else None
+                                h = highs[idx] if idx < len(highs) else None
+                                lo = lows[idx] if idx < len(lows) else None
+                                c = closes[idx] if idx < len(closes) else None
+                                v = vols[idx] if idx < len(vols) else 0
+                                if None in (o, h, lo, c):
+                                    continue
+                                parsed.append({
+                                    "timestamp": int(ts),
+                                    "open": round(float(o), 4),
+                                    "high": round(float(h), 4),
+                                    "low": round(float(lo), 4),
+                                    "close": round(float(c), 4),
+                                    "volume": round(float(v or 0), 4),
+                                    "source": "live:yahoo",
+                                    "is_simulated": False,
+                                })
+                            if parsed:
+                                return self._cache_set(cache_key, parsed[-limit:])
+            except Exception as e:
+                logger.debug(f"Yahoo candles failed for {symbol}: {e}")
+
+        base_p = self.base_prices.get(symbol, 100.0)
         now = int(time.time())
         tf_seconds = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}.get(timeframe, 3600)
 
@@ -2338,18 +2562,47 @@ class MarketHandler:
                 "high": round(high_p, 2),
                 "low": round(low_p, 2),
                 "close": round(close_p, 2),
-                "volume": round(volume, 2)
+                "volume": round(volume, 2),
+                "source": "fallback:simulated",
+                "is_simulated": True,
             })
             price = close_p
 
         return candles
 
     def get_orderbook(self, symbol: str, depth: int = 20) -> Dict[str, Any]:
-        symbol = symbol.upper()
+        symbol = symbol.upper().strip()
         depth = max(1, min(int(depth), 100))
-        mid = self._get_current_price(symbol)
-        spread = mid * 0.0004
 
+        if self._should_fetch_live():
+            pair = self._is_crypto_pair(symbol)
+            if pair:
+                try:
+                    with self._new_sync_client(timeout=6.0) as client:
+                        r = client.get(
+                            f"https://api.exchange.coinbase.com/products/{pair}/book",
+                            params={"level": 2},
+                        )
+                        if r.status_code == 200:
+                            data = r.json()
+                            raw_bids = data.get("bids") or []
+                            raw_asks = data.get("asks") or []
+                            if raw_bids and raw_asks:
+                                bids = [[round(float(row[0]), 4), round(float(row[1]), 6)] for row in raw_bids[:depth]]
+                                asks = [[round(float(row[0]), 4), round(float(row[1]), 6)] for row in raw_asks[:depth]]
+                                return {
+                                    "symbol": symbol,
+                                    "timestamp": int(time.time()),
+                                    "bids": bids,
+                                    "asks": asks,
+                                    "source": "live:coinbase",
+                                    "is_simulated": False,
+                                }
+                except Exception as e:
+                    logger.debug(f"Coinbase orderbook failed for {symbol}: {e}")
+
+        mid, price_src, is_sim_price = self._get_price_with_provenance(symbol)
+        spread = mid * 0.0004
         bids = []
         asks = []
         for i in range(depth):
@@ -2362,30 +2615,88 @@ class MarketHandler:
             "symbol": symbol,
             "timestamp": int(time.time()),
             "bids": bids,
-            "asks": asks
+            "asks": asks,
+            "source": "derived:live_mid" if not is_sim_price else price_src,
+            "is_simulated": True,
         }
 
     def get_macro_calendar(self) -> List[Dict[str, Any]]:
         today = datetime.date.today()
         return [
-            {"date": str(today), "country": "US", "event": "CPI Inflation Rate YoY", "actual": "2.8%", "forecast": "2.9%", "previous": "3.1%", "impact": "HIGH"},
-            {"date": str(today + datetime.timedelta(days=2)), "country": "US", "event": "FOMC Interest Rate Decision", "actual": None, "forecast": "4.50%", "previous": "4.75%", "impact": "CRITICAL"},
-            {"date": str(today + datetime.timedelta(days=4)), "country": "US", "event": "Non-Farm Payrolls (NFP)", "actual": None, "forecast": "180K", "previous": "195K", "impact": "HIGH"},
-            {"date": str(today + datetime.timedelta(days=7)), "country": "US", "event": "GDP Growth Rate QoQ", "actual": None, "forecast": "2.4%", "previous": "2.8%", "impact": "HIGH"}
+            {
+                "date": str(today),
+                "country": "US",
+                "event": "CPI Inflation Rate YoY",
+                "actual": "2.8%",
+                "forecast": "2.9%",
+                "previous": "3.1%",
+                "impact": "HIGH",
+                "source": "synthetic:calendar_template",
+                "is_simulated": True,
+            },
+            {
+                "date": str(today + datetime.timedelta(days=2)),
+                "country": "US",
+                "event": "FOMC Interest Rate Decision",
+                "actual": None,
+                "forecast": "4.50%",
+                "previous": "4.75%",
+                "impact": "CRITICAL",
+                "source": "synthetic:calendar_template",
+                "is_simulated": True,
+            },
+            {
+                "date": str(today + datetime.timedelta(days=4)),
+                "country": "US",
+                "event": "Non-Farm Payrolls (NFP)",
+                "actual": None,
+                "forecast": "180K",
+                "previous": "195K",
+                "impact": "HIGH",
+                "source": "synthetic:calendar_template",
+                "is_simulated": True,
+            },
+            {
+                "date": str(today + datetime.timedelta(days=7)),
+                "country": "US",
+                "event": "GDP Growth Rate QoQ",
+                "actual": None,
+                "forecast": "2.4%",
+                "previous": "2.8%",
+                "impact": "HIGH",
+                "source": "synthetic:calendar_template",
+                "is_simulated": True,
+            },
         ]
 
     def get_tickers(self) -> List[Dict[str, Any]]:
         tickers = []
-        for sym in self.base_prices:
-            curr = self._get_current_price(sym)
-            base = self.base_prices[sym]
-            pct_change = round(((curr - base) / base) * 100, 2)
-            tickers.append({
-                "symbol": sym,
-                "price": curr,
-                "change_pct_24h": pct_change,
-                "volume_usd": round(random.uniform(10000000, 500000000), 2)
-            })
+        for sym, base in self.base_prices.items():
+            live = self._fetch_live_quote_meta(sym)
+            if live and live.get("price"):
+                curr = float(live["price"])
+                pct = live.get("change_pct_24h")
+                if pct is None:
+                    pct = round(((curr - base) / base) * 100.0, 2)
+                tickers.append({
+                    "symbol": sym,
+                    "price": curr,
+                    "change_pct_24h": pct,
+                    "volume_usd": live.get("volume_usd") or 0.0,
+                    "source": live["source"],
+                    "is_simulated": False,
+                })
+            else:
+                curr = self._get_current_price(sym)
+                pct_change = round(((curr - base) / base) * 100, 2)
+                tickers.append({
+                    "symbol": sym,
+                    "price": curr,
+                    "change_pct_24h": pct_change,
+                    "volume_usd": round(random.uniform(10000000, 500000000), 2),
+                    "source": "fallback:simulated",
+                    "is_simulated": True,
+                })
         return tickers
 
     def place_order(
@@ -2417,7 +2728,12 @@ class MarketHandler:
         if order_type == "limit" and (price is None or float(price) <= 0.0):
             raise ValueError(f"Limit order requires positive price, got {price}")
 
-        fill_price = float(price) if (order_type == "limit" and price) else self._get_current_price(symbol)
+        if order_type == "limit" and price:
+            fill_price = float(price)
+            price_source = "limit_order"
+            is_sim_price = False
+        else:
+            fill_price, price_source, is_sim_price = self._get_price_with_provenance(symbol)
         order_val = fill_price * quantity
 
         order_id = f"ord_{self.order_counter}"
@@ -2455,6 +2771,8 @@ class MarketHandler:
             "side": side,
             "quantity": quantity,
             "price": fill_price,
+            "price_source": price_source,
+            "is_simulated_price": is_sim_price,
             "value_usd": round(order_val, 2),
             "realized_pnl": round(realized_pnl, 2),
             "status": "FILLED",
@@ -3397,35 +3715,38 @@ class IPCBroker:
 
         elif module == "market":
             if action == "get_ohlcv":
-                return self.market_handler.get_ohlcv(
+                return await asyncio.to_thread(
+                    self.market_handler.get_ohlcv,
                     symbol=args.get("symbol", "BTC/USD"),
                     timeframe=args.get("timeframe", "1h"),
-                    limit=args.get("limit", 100)
+                    limit=args.get("limit", 100),
                 )
             elif action == "get_orderbook":
-                return self.market_handler.get_orderbook(
+                return await asyncio.to_thread(
+                    self.market_handler.get_orderbook,
                     symbol=args.get("symbol", "BTC/USD"),
-                    depth=args.get("depth", 20)
+                    depth=args.get("depth", 20),
                 )
             elif action == "get_macro_calendar":
-                return self.market_handler.get_macro_calendar()
+                return await asyncio.to_thread(self.market_handler.get_macro_calendar)
             elif action == "get_tickers":
-                return self.market_handler.get_tickers()
+                return await asyncio.to_thread(self.market_handler.get_tickers)
             elif action == "place_order":
-                return self.market_handler.place_order(
+                return await asyncio.to_thread(
+                    self.market_handler.place_order,
                     symbol=args.get("symbol", ""),
                     side=args.get("side", "buy"),
                     quantity=args.get("quantity", 0.0),
                     price=args.get("price"),
                     order_type=args.get("order_type", "market"),
-                    mode=args.get("mode", "paper")
+                    mode=args.get("mode", "paper"),
                 )
             elif action == "get_positions":
-                return self.market_handler.get_positions()
+                return await asyncio.to_thread(self.market_handler.get_positions)
             elif action == "get_balance":
-                return self.market_handler.get_balance()
+                return await asyncio.to_thread(self.market_handler.get_balance)
             elif action == "cancel_order":
-                return self.market_handler.cancel_order(order_id=args.get("order_id", ""))
+                return await asyncio.to_thread(self.market_handler.cancel_order, order_id=args.get("order_id", ""))
 
         elif module == "preview":
             if action == "start":

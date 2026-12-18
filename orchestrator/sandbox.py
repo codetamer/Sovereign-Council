@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import functools
+import json
 import logging
 import os
 import re
@@ -477,6 +478,22 @@ class SandboxRunner:
 
         return session_dir, shared_dir, private_dir, bridge_stubs_dir, sock_path
 
+    @staticmethod
+    def _is_shared_frozen_for_seat(session_dir: Path, seat_id: str) -> bool:
+        """Check whether .verification_freeze.json locks /shared/ read-only for this seat."""
+        freeze_file = session_dir / ".verification_freeze.json"
+        if not freeze_file.is_file():
+            return False
+        try:
+            data = json.loads(freeze_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(data, dict) or not data.get("enabled"):
+            return False
+        allowed = {str(s).strip().lstrip("@") for s in (data.get("allowed_seats") or []) if str(s).strip()}
+        clean_seat = str(seat_id or "").strip().lstrip("@")
+        return clean_seat not in allowed
+
     def build_bwrap_command(
         self,
         cmd: str,
@@ -488,9 +505,11 @@ class SandboxRunner:
         read_only_shared: bool = False,
     ) -> List[str]:
         """Build the complete bwrap + systemd-run command vector."""
-        _, shared_dir, private_dir, bridge_stubs_dir, sock_path = self.resolve_workspace_dirs(
+        session_dir, shared_dir, private_dir, bridge_stubs_dir, sock_path = self.resolve_workspace_dirs(
             session_id=session_id, seat_id=seat_id, workspace_dir=workspace_dir
         )
+        freeze_shared_ro = self._is_shared_frozen_for_seat(session_dir, seat_id)
+        py_packages_dir = session_dir / "py_packages"
 
         bwrap_args: List[str] = [
             "bwrap",
@@ -547,13 +566,21 @@ class SandboxRunner:
         except OSError:
             pass
 
-        # 6. Workspace mounts (read-only shared + scratch private when read_only_shared=True)
+        # 6. Workspace mounts (read-only shared + scratch private on Coordinator run_check,
+        #    or read-only shared + persistent private when verification_freeze is enabled)
         if read_only_shared:
             bwrap_args.extend(["--ro-bind", str(shared_dir.resolve()), "/workspace/shared"])
             bwrap_args.extend(["--tmpfs", "/workspace/private"])
+        elif freeze_shared_ro:
+            bwrap_args.extend(["--ro-bind", str(shared_dir.resolve()), "/workspace/shared"])
+            bwrap_args.extend(["--bind", str(private_dir.resolve()), "/workspace/private"])
         else:
             bwrap_args.extend(["--bind", str(shared_dir.resolve()), "/workspace/shared"])
             bwrap_args.extend(["--bind", str(private_dir.resolve()), "/workspace/private"])
+
+        has_py_packages = py_packages_dir.is_dir()
+        if has_py_packages:
+            bwrap_args.extend(["--ro-bind", str(py_packages_dir.resolve()), "/workspace/py_packages"])
 
         # 7. Working directory
         if cwd_scope == "private":
@@ -570,14 +597,18 @@ class SandboxRunner:
 
         clean_session = self._validate_identifier(session_id, "session_id")
         clean_seat = self._validate_identifier(seat_id, "seat_id")
+        bwrap_pythonpath = "/opt/pylibs:/opt/bridge_sdk:/workspace/.bridge_stubs:/workspace/shared/tools"
+        if has_py_packages:
+            bwrap_pythonpath += ":/workspace/py_packages"
         sterile_env = {
             "PATH": path_str,
-            "PYTHONPATH": "/opt/pylibs:/opt/bridge_sdk:/workspace/.bridge_stubs:/workspace/shared/tools",
+            "PYTHONPATH": bwrap_pythonpath,
             "HOME": "/workspace/private",
             "COUNCIL_SOCK": "/run/council.sock",
             "COUNCIL_IPC_SOCK": "/run/council.sock",
             "SESSION_ID": clean_session,
             "SEAT_ID": clean_seat,
+            "MPLBACKEND": "Agg",
             "TERM": "xterm-256color",
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
@@ -859,7 +890,7 @@ class SandboxRunner:
         - Restricted working directory (shared vs private)
         - Strict timeout enforcement
         """
-        _, shared_dir, private_dir, bridge_stubs_dir, sock_path = self.resolve_workspace_dirs(
+        session_dir, shared_dir, private_dir, bridge_stubs_dir, sock_path = self.resolve_workspace_dirs(
             session_id=session_id, seat_id=seat_id, workspace_dir=workspace_dir
         )
 
@@ -880,6 +911,9 @@ class SandboxRunner:
                 py_parts.append(str(resolved_sdk.parent))
             py_parts.append(str(resolved_sdk))
         py_parts.extend([str(bridge_stubs_dir), str(shared_dir / "tools")])
+        py_packages_dir = session_dir / "py_packages"
+        if py_packages_dir.is_dir():
+            py_parts.append(str(py_packages_dir.resolve()))
         python_path = ":".join(py_parts)
 
         clean_session = self._validate_identifier(session_id, "session_id")
@@ -892,6 +926,7 @@ class SandboxRunner:
             "COUNCIL_IPC_SOCK": str(sock_path),
             "SESSION_ID": clean_session,
             "SEAT_ID": clean_seat,
+            "MPLBACKEND": "Agg",
             "TERM": "xterm-256color",
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
