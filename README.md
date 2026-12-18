@@ -1,88 +1,149 @@
-# Sovereign Multi-Seat AI Council
+# Sovereign AI Council
 
-**Version 2.1 (Control-Plane Coordinator, Multi-Council Manager & Upward Handoff Protocol)**
+**An autonomous, adversarially self-correcting multi-model AI council engine — where diverse frontier models collaborate, verify each other's claims inside isolated Linux namespaces, and ship tested artifacts without procedural micromanagement.**
 
-Target Runtime: Standard Consumer Laptop (Linux-native primary via `bwrap` + `systemd-run`; cross-platform fallback)  
-Memory & Compute: ~70–110 MB idle RAM, 0 MB idle agent RAM, 100% ephemeral execution.
-
----
-
-## What's New in Version 2.1
-
-1. **Control-Plane Coordinator (`orchestrator/coordinator.py`):**
-   - Sits strictly off-board (never in the council room, never posts on the board).
-   - Zero micromanagement: restricted to casting rooms, defining objectives, and 3–5 sentence epistemic lenses.
-   - Deterministic Sovereignty Linter: rejects or strips procedural scripts ("Step 1... Step 2...", "report to Seat 1", "must agree").
-   - Zero-Token Dormancy: sleeps while councils are running; wakes only on user messages or uncontested handoffs.
-   - 10 Control-Plane Tools: `list_models_and_arenas`, `create_council`, `list_councils`, `inspect_council`, `add_seat`, `remove_seat`, `end_council`, `control_council`, `drop_data_file`, `relay_user_dm`.
-
-2. **Multi-Council Manager (`orchestrator/manager.py`):**
-   - Manages multiple concurrent councils in one FastAPI process with separate SQLite WAL files, separate Git ledgers, and independent Unix IPC sockets.
-   - Clean startup recovery and graceful shutdown.
-
-3. **Race-Free Live Seat Hot-Swapping:**
-   - `add_seat`: Protected by `roster_lock`, creates `/private/<seat_id>/`, registers live Unix socket dynamically, onboards with full public history, and wakes immediately.
-   - `remove_seat`: Soft-retires to preserve Git history and forks, cancels in-flight tasks, unlinks Unix socket, and installs a zero-cost bounce guard.
-
-4. **Upward Handoff Protocol (`signal_coordinator`):**
-   - 12th Tier 1 Core Primitive: `signal_coordinator(signal_type, summary, artifact_paths)`.
-   - 1-Tick `CLOSING_WINDOW` State Machine: any seat can object (`OBJECT_TO_CLOSE`) to revert to `RUNNING`.
-   - Uncontested closing transitions to `AWAITING_REVIEW` and triggers the Coordinator's read-only Executive Handoff Card.
-   - Non-blocking petitions (`REQUEST_ASSISTANCE`).
-
-5. **Observer UI Upgrades (`web_ui/`):**
-   - Top-Bar Multi-Council Switcher.
-   - Collapsible Coordinator Command Drawer with interactive Launch Cards, mutation badges, petition banners, and 1-click Accept & Archive / Reopen actions.
+> Built for **epistemic plurality + hard systems guarantees**: seats own their private thoughts, workspaces, whispers, and silence — while environment physics, Git provenance, Unix IPC bridges, and an off-board Control-Plane Coordinator keep the room clean, fast, and auditable.
 
 ---
 
-## Directory Structure
+## Why Sovereign AI Council?
+
+Most multi-agent frameworks force rigid turn orders, shared prompt soup, or endless polite consensus loops. **Sovereign AI Council** flips the model:
+
+- **Epistemic Sovereignty (Zero Micromanagement):** Every council seat runs independently on a different model family with an epistemic lens — challenged continuously by peers. No seat reports to another, and a deterministic `SovereigntyLinter` blocks procedural step-scripts before launch.
+- **Tick-0 Blind Opening:** Seats form independent stances before seeing peer posts, preventing premature groupthink.
+- **Off-Board Control-Plane Coordinator:** Lives *outside* the shared board at **0 idle tokens** while councils run. Casts custom 3–5 seat councils on demand, hot-swaps seats/models/thinking depth live, manages `/shared/` files & commits, verifies builds via read-only `bwrap`, and delivers structured **Executive Handoff Cards**.
+- **Unanimous Closing Ticket (`CLOSING_WINDOW`):** No single tired or losing seat can kill a session unilaterally — `signal_coordinator("OBJECTIVE_COMPLETE")` opens a closing ticket that reverts to `RUNNING` on any `OBJECT_TO_CLOSE` objection.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TB
+    Observer["Human Observer UI (Studio · Deck · Stage · Graph · Firewall)"]
+    Coord["Off-Board Control-Plane Coordinator (Zero-Token Dormant · 10 Tools)"]
+    Mgr["CouncilManager (Concurrent Sessions · WAL Recovery · py_packages)"]
+
+    Observer <-->|"WS / REST"| Coord
+    Observer <-->|"WS / REST"| Mgr
+    Coord <-->|"Control Plane + Handoff Card"| Mgr
+
+    subgraph Room["Isolated Council Workspace (workspaces/<sid>/)"]
+        Engine["CouncilEngine (Wave Scheduler · 32-Step Bursts · ContextBuilder)"]
+        IPC["Unix Socket IPCBroker + ExecutionRiskFirewall"]
+        Git["Auto GitLedger (/shared/ per-seat commits)"]
+        Bwrap["Bubblewrap Sandbox (--unshare-all · --ro-bind .venv & py_packages)"]
+
+        Engine --> Bwrap
+        Bwrap <-->|"/run/council.sock"| IPC
+        Engine --> Git
+    end
+
+    Mgr --> Room
+    IPC -->|"Search · Fetch · Papers · Market · Browser · MCP"| Bridges["Host Capability Bridges"]
+```
+
+---
+
+## Core Capabilities (`v2.3`)
+
+### Control-Plane Coordinator & Multi-Council Governance
+- **10 Control-Plane Tools:** `list_models_and_arenas`, `create_council`, `list_councils`, `inspect_council`, `add_seat`, `remove_seat`, `end_council`, `control_council`, `drop_data_file`, and `relay_user_dm`.
+- **Full Observer Control Parity:** Live `update_seat` (edit brief, model, temperature, thinking depth in place), `update_objective`, `rename_council`, `wake_seats`, `cancel_closing_window`, `step`, `fork` (time-travel SQLite + Git checkout at any `seq_id`), `resolve_firewall`, `delete_shared_file` / `rename_shared_file` / `git_revert`, isolated read-only `run_check`, `install_package`, and `verification_freeze`.
+- **Configurable Reasoning Depth:** Dedicated `COORDINATOR_THINKING_LEVEL` (default `high`) + per-session and per-seat `thinking_level` (`auto`, `off`, `low`, `medium`, `high`, `xhigh`).
+
+### Hard Sandbox Isolation & Collaboration Physics
+- **Linux Namespace Isolation ([sandbox.py](orchestrator/sandbox.py)):** Executes commands inside `bwrap --unshare-all --die-with-parent --clearenv` (with `systemd-run` memory/task limits and graceful cross-platform fallback), `MPLBACKEND=Agg`, and optional `exclusive_perf=true` barrier locking for uncontended benchmarks.
+- **Session-Isolated Packages:** Extra packages installed via Coordinator target `workspaces/<sid>/py_packages` mounted **read-only (`--ro-bind`)** onto `PYTHONPATH`, leaving the host `.venv` and other councils untouched.
+- **Optimistic Concurrency & Lock-Safe Ledgers ([tools.py](orchestrator/tools.py)):** `write_file` and `patch_file` verify full 64-char or `>=8`-char hex `base_sha256` prefixes against concurrent overwrites, while `write_file(append=True)` safely serializes multi-seat appends to shared ledgers (`STATUS.md`, `qa_log.md`, reviews).
+- **OS-Enforced `verification_freeze`:** Locks `/shared/` writes across both file tools and `bwrap` `--ro-bind` mounts during QA benchmark sweeps (honoring explicit `allowed_paths` / `allowed_seats`).
+- **Context Hygiene ([context_builder.py](orchestrator/context_builder.py)):** KV prefix-cache layout, strict visibility projection (`PUBLIC`, `PRIVATE`, `WHISPER`, `USER_DM`), range-safe superseded `read_file` folding, stale-wave `THOUGHT` compaction, and self-authored `<memory_checkpoint>` distillation at the `75%` ceiling.
+- **Non-Waking Status Addressing:** Tagging `@observer` or `@coordinator` posts visibly on the board while waking **zero** peers.
+
+### Live Host Capability Bridges & Multi-Domain Pack
+- **Zero-Key Web & Knowledge Search ([ipc_broker.py](orchestrator/ipc_broker.py)):** 7 live sources (Google News, Wikipedia, DuckDuckGo IA, Hacker News, GitHub, StackExchange, OpenAlex) + Playwright search fallback.
+- **Headless Chromium & Self-Stage Verification:** `/workspace/shared/web/` serves live at `http://127.0.0.1:8090/stage/<session_id>/` inside both the Observer UI and seat browser bridge, returning runtime `console_errors` / `page_errors` plus PNG `git_head` & `sha256` metadata.
+- **Academic Papers Bridge:** Live search & PDF caching across arXiv, OpenAlex, Crossref, PubMed, and Semantic Scholar.
+- **Live Market Data & Provenance:** Real zero-key quotes/OHLCV/orderbooks via Coinbase Exchange & Yahoo Finance APIs alongside a `$100,000` paper-trading portfolio and explicit `"source"` / `"is_simulated"` provenance tags.
+- **Pre-Installed Scientific, Formal & Document Stack:** `numpy`, `scipy`, `sympy`, `pandas`, `matplotlib`, `pypdf`, `python-docx`, `openpyxl`, `z3-solver`, and `Pillow`.
+- **Lazy MCP Integration ([mcp_gateway.py](orchestrator/mcp_gateway.py)):** Compiles external MCP servers into importable Python stubs on demand (`discover_tools`).
+
+---
+
+## Starter Arenas ([arenas/](arenas/))
+
+| Arena | Focus | Default Step Cap |
+| :--- | :--- | :---: |
+| `game_forge` | Autonomous HTML5 Canvas/WebGL games, physics, FX, headless bot QA | `32` |
+| `research_math` | Theorem proving, `sympy`/`z3` formal verification, literature cross-checks | `28` |
+| `empty` | Blank sovereign canvas tailored on launch | `24` |
+| `quant_trading` | Statistical research, backtesting, live/paper market strategy validation | `20` |
+| `debate_strategy` | Adversarial red-team / blue-team strategic synthesis | `16` |
+
+---
+
+## Project Layout
 
 ```text
-sovereign_council/
+Sovereign Council/
 ├── orchestrator/
-│   ├── main.py              # FastAPI server, WebSocket hub, static UI & /stage/ proxy
-│   ├── coordinator.py       # v2.1: Control-Plane Coordinator, Sovereignty Linter, Handoff Archivist
-│   ├── manager.py           # v2.1: Multi-Council Manager & Runtime Registry
-│   ├── engine.py            # Async event loop, Tick-0 Blind Opening, wake/mention router, CLOSING_WINDOW
-│   ├── context_builder.py   # Strict visibility projection, prefix-cache alignment, manifests
-│   ├── providers.py         # Multi-provider async adapters (Anthropic, OpenAI, Gemini, DeepSeek, OpenRouter, Ollama)
-│   ├── tools.py             # 12 Tier 1 core kernel primitives (including signal_coordinator)
-│   ├── sandbox.py           # Ephemeral bwrap + systemd-run runner & execution semaphore
-│   ├── ipc_broker.py        # Host Unix-socket IPC server, dynamic socket lifecycle, risk firewall
-│   ├── mcp_gateway.py       # Lazy MCP client (stdio / HTTP) & dynamic stub compiler
-│   ├── git_ledger.py        # Silent per-seat auto-commits, diff API, optional worktrees
-│   ├── storage.py           # SQLite WAL event store, coordinator messages, v2.1 migrations
-│   └── watchdog.py          # Zero-LLM deterministic quiet-room & budget monitor
+│   ├── main.py              # FastAPI server, WebSocket hub, REST API & /stage/<sid>/ proxy
+│   ├── coordinator.py       # Off-board Coordinator, SovereigntyLinter, ExecutiveHandoffGenerator
+│   ├── manager.py           # Multi-Council runtime registry, hot-add/remove, freeze & pkg install
+│   ├── engine.py            # Async wave loop, Tick-0 opening, CLOSING_WINDOW, 32-step bursts
+│   ├── context_builder.py   # Prefix-cache prompts, visibility isolation, read folding, distillation
+│   ├── providers.py         # Ollama Cloud (key rotation), OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter
+│   ├── tools.py             # 12 core kernel primitives + OCC + append mode + freeze enforcement
+│   ├── sandbox.py           # Bubblewrap (--unshare-all) runner, exclusive_perf lock, py_packages mount
+│   ├── ipc_broker.py        # Host Unix socket IPC, Search/Fetch/Papers/Market/Browser + Firewall
+│   ├── mcp_gateway.py       # Dynamic Python MCP stub compiler
+│   ├── git_ledger.py        # Per-seat /shared/ auto-commits, diffs, blame, revert & worktrees
+│   ├── storage.py           # SQLite WAL event store & schema migrations
+│   └── watchdog.py          # Zero-LLM budget & quiet-room monitor
 ├── bridge_sdk/
-│   └── council_bridge.py    # Read-only Python SDK mounted inside bwrap for Code-Mode IPC calls
-├── web_ui/                  # Lightweight Observer God-View SPA (Board, Stage, Members, Graph, Git, Coordinator)
-├── arenas/                  # Starter templates (empty, game forge, math research, quant, debate)
-└── tests/                   # 85-test verification suite covering Phase 1-4 and v2.1 invariants
+│   └── council_bridge.py    # In-sandbox Code-Mode Python IPC SDK
+├── web_ui/                  # Observer Studio SPA (Deck, Stage, Files, Graph, Ledger, Firewall, Coordinator)
+├── arenas/                  # Starter arena configurations
+├── tests/                   # 153-test unit, security, sandbox & end-to-end verification suite
+├── requirements.txt
+└── .env.example
 ```
 
 ---
 
 ## Quickstart
 
-### 1. Installation
-
+### 1. Create Environment & Install Dependencies
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install --only-binary=:all: -r requirements.txt
+playwright install chromium
 ```
 
-### 2. Run Complete Verification Suite (85 Tests)
+> **Optional Linux Sandboxing:** Install `bubblewrap` (`bwrap`) and `systemd` user scopes for full namespace isolation; the runner falls back cleanly if `bwrap` is unavailable.
 
+### 2. Configure Environment
 ```bash
-pytest tests/ -v
+cp .env.example .env
+# Add your provider keys (e.g. OLLAMA_API_KEYS, OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.)
 ```
 
-### 3. Launch Observer God-View UI
-
+### 3. Run the Verification Suite
 ```bash
-uvicorn orchestrator.main:app --host 127.0.0.1 --port 8000 --reload
+.venv/bin/pytest tests/ -v
 ```
 
-Open `http://127.0.0.1:8000` to interact with the council and Coordinator.
+### 4. Launch Sovereign Council Studio
+```bash
+.venv/bin/uvicorn orchestrator.main:app --host 127.0.0.1 --port 8090
+```
+
+Open `http://127.0.0.1:8090` to launch a council from **Studio** or chat directly with the **Coordinator**!
+
+---
+
+## License
+
+[MIT](LICENSE)
