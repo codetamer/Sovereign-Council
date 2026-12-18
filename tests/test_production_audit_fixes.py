@@ -1281,4 +1281,154 @@ async def test_sha256_prefix_and_exclusive_perf_and_live_tool_steps_config(monke
             mgr.workspaces_dir = old_ws
 
 
+@pytest.mark.anyio
+async def test_coordinator_complete_control_plane_parity(monkeypatch):
+    """Verify full Coordinator control-plane parity while preserving 10 tools & sovereignty."""
+    from orchestrator.coordinator import CONTROL_PLANE_TOOLS, ControlPlaneCoordinator
+    from orchestrator.main import get_council_manager
+    from orchestrator.providers import get_provider_adapter
+    from orchestrator.sandbox import check_bwrap_support
+
+    assert len(CONTROL_PLANE_TOOLS) == 10
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws_dir = Path(tmpdir)
+        mgr = get_council_manager()
+        monkeypatch.setattr("orchestrator.main.WORKSPACES_DIR", ws_dir)
+        old_ws = mgr.workspaces_dir
+        mgr.workspaces_dir = ws_dir
+        coord = ControlPlaneCoordinator(
+            provider_name="mock",
+            model_id="mock-model",
+            manager=mgr,
+        )
+        try:
+            rt = await mgr.create_council(
+                name="Original Title",
+                objective="Design and verify a clean CLI parser in /shared/.",
+                seats=[
+                    {"id": "seat_1", "display_name": "Architect", "provider": "mock", "model_id": "m1", "role_brief": "Focus on modular architecture and clean API contracts."},
+                    {"id": "seat_2", "display_name": "Auditor", "provider": "mock", "model_id": "m2", "role_brief": "Challenge assumptions with adversarial edge-case inputs."},
+                ],
+                start_immediately=False,
+            )
+            sid = rt.session_id
+
+            # 1. SovereigntyLinter still enforces non-scripted briefs/objectives on edits
+            bad_obj = await coord.execute_tool("control_council", {
+                "session_id": sid,
+                "action": "update_objective",
+                "value": "Step 1: discuss. Step 2: report to Seat 1.",
+            })
+            assert bad_obj["status"] == "error" and "sovereignty violation" in bad_obj["error"].lower()
+
+            bad_seat = await coord.execute_tool("control_council", {
+                "session_id": sid,
+                "action": "update_seat",
+                "value": {"seat_id": "seat_1", "role_brief": "You must take turns and report to Seat 2."},
+            })
+            assert bad_seat["status"] == "error" and "sovereignty violation" in bad_seat["error"].lower()
+
+            # 2. Live rename_council, update_objective, update_config(auto_close_on_handoff)
+            r_ren = await coord.execute_tool("control_council", {"session_id": sid, "action": "rename_council", "value": "Renamed Council"})
+            assert r_ren["status"] == "success" and r_ren["result"]["title"] == "Renamed Council"
+
+            r_obj = await coord.execute_tool("control_council", {"session_id": sid, "action": "update_objective", "value": "Design a fault-tolerant parser with reproducible tests in /shared/."})
+            assert r_obj["status"] == "success" and "fault-tolerant parser" in r_obj["result"]["objective"]
+
+            r_cfg = await coord.execute_tool("control_council", {"session_id": sid, "action": "update_config", "value": {"auto_close_on_handoff": True}})
+            assert r_cfg["status"] == "success" and r_cfg["result"]["auto_close_on_handoff"] is True
+
+            # 3. In-place update_seat
+            r_seat = await coord.execute_tool("control_council", {
+                "session_id": sid,
+                "action": "update_seat",
+                "value": {
+                    "seat_id": "seat_1",
+                    "display_name": "Systems Architect",
+                    "role_brief": "Guard modular boundaries and invariants; prove contracts with reproducible tests.",
+                    "temperature": 0.2,
+                    "thinking_level": "high",
+                    "wake": False,
+                },
+            })
+            assert r_seat["status"] == "success"
+            assert r_seat["result"]["display_name"] == "Systems Architect"
+            assert r_seat["result"]["config"]["temperature"] == 0.2
+            assert r_seat["result"]["thinking_level"] == "high"
+
+            # 4. wake_seats & cancel_closing_window
+            w_res = await coord.execute_tool("control_council", {"session_id": sid, "action": "wake_seats", "value": ["seat_2", "missing_seat"]})
+            assert w_res["status"] == "success"
+            assert w_res["result"]["woken_seats"] == ["seat_2"]
+            assert w_res["result"]["skipped_seats"] == ["missing_seat"]
+
+            await rt.storage.update_session(session_id=sid, status="CLOSING_WINDOW", closing_initiator_seat_id="seat_1")
+            c_res = await coord.execute_tool("control_council", {"session_id": sid, "action": "cancel_closing_window", "value": "Observer adding extra requirement"})
+            assert c_res["status"] == "success" and c_res["result"]["session_status"] == "RUNNING"
+            sess_after = await rt.storage.get_session(sid)
+            assert sess_after.status == "RUNNING"
+
+            # 5. /shared/ lifecycle: drop -> rename -> git_revert -> delete & inspect_council parity
+            lines_content = "\n".join(f"line_{i}" for i in range(1, 31))
+            d1 = await coord.execute_tool("drop_data_file", {"session_id": sid, "filename": "specs/draft.md", "content": lines_content})
+            assert d1["status"] == "file_dropped"
+            drop_sha = d1["result"]["commit_sha"]
+
+            d2 = await coord.execute_tool("drop_data_file", {"session_id": sid, "filename": "specs/temp.md", "content": "temporary file"})
+            assert d2["status"] == "file_dropped"
+            temp_sha = d2["result"]["commit_sha"]
+
+            # Revert temp.md commit cleanly
+            rev_res = await coord.execute_tool("control_council", {"session_id": sid, "action": "git_revert", "value": temp_sha})
+            assert rev_res["status"] == "success" and rev_res["result"]["status"] == "reverted"
+            assert not (rt.shared_dir / "specs" / "temp.md").exists()
+
+            # Rename draft.md -> final.md, inspect line slice + whispers + git_sha
+            ren_res = await coord.execute_tool("control_council", {"session_id": sid, "action": "rename_shared_file", "value": {"src": "specs/draft.md", "dst": "specs/final.md"}})
+            assert ren_res["status"] == "success" and (rt.shared_dir / "specs" / "final.md").exists()
+
+            await rt.storage.log_event(
+                session_id=sid, wave_id=1, seat_id="seat_1", event_type="WHISPER",
+                visibility="PRIVATE", target_seats=["seat_2"], payload={"content": "secret peer whisper payload"},
+            )
+            insp = await coord.execute_tool("inspect_council", {
+                "session_id": sid,
+                "detail_level": "diagnostic",
+                "include_whispers": True,
+                "git_sha": drop_sha,
+                "read_file": {"scope": "shared", "path": "specs/final.md", "start_line": 5, "end_line": 8},
+            })
+            assert insp["title"] == "Renamed Council"
+            assert insp["auto_close_on_handoff"] is True
+            assert insp["file_preview"]["content"] == "line_5\nline_6\nline_7\nline_8"
+            assert "specs/draft.md" in (insp.get("git_commit_diff") or "")
+            assert any(ev.get("event_type") == "WHISPER" and "secret peer whisper" in ev.get("excerpt", "") for ev in insp["recent_events"])
+
+            # Delete file
+            del_res = await coord.execute_tool("control_council", {"session_id": sid, "action": "delete_shared_file", "value": "specs/final.md"})
+            assert del_res["status"] == "success" and not (rt.shared_dir / "specs" / "final.md").exists()
+
+            # 6. Isolated read-only workspace check
+            chk_ok = await coord.execute_tool("control_council", {
+                "session_id": sid,
+                "action": "run_check",
+                "value": {"cmd": "python3 -c \"print('check_ok')\""},
+            })
+            assert chk_ok["status"] == "success" and chk_ok["result"]["read_only_shared"] is True
+            assert "check_ok" in chk_ok["result"]["output"]
+
+            if check_bwrap_support():
+                chk_ro = await coord.execute_tool("control_council", {
+                    "session_id": sid,
+                    "action": "run_check",
+                    "value": "python3 -c \"open('/workspace/shared/ro_test.txt','w').write('x')\"",
+                })
+                assert chk_ro["result"]["exit_code"] != 0
+                assert not (rt.shared_dir / "ro_test.txt").exists()
+        finally:
+            await mgr.shutdown_all()
+            mgr.workspaces_dir = old_ws
+
+
 

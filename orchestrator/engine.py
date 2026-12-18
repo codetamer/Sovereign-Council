@@ -2530,6 +2530,78 @@ class CouncilEngine:
                 step_cost_kwargs=step_cost_kwargs,
             )
 
+    async def cancel_closing_window(
+        self,
+        session_id: str,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """Cancel an active CLOSING_WINDOW on behalf of the Observer/Coordinator and restore RUNNING."""
+        async with self._get_closing_lock(session_id):
+            sess = await self._get_session(session_id)
+            sess_status = getattr(sess, "status", "") if sess else ""
+            if not sess:
+                return {"status": "error", "message": f"Session '{session_id}' not found."}
+            if sess_status != "CLOSING_WINDOW":
+                self._closing_states.pop(session_id, None)
+                return {
+                    "status": "no_op",
+                    "session_status": sess_status,
+                    "message": f"Session '{session_id}' is in status '{sess_status}', not CLOSING_WINDOW.",
+                }
+
+            self._closing_states.pop(session_id, None)
+            if hasattr(self.storage, "update_session"):
+                await self._storage_call(
+                    self.storage.update_session,
+                    session_id=session_id,
+                    status="RUNNING",
+                    closing_initiator_seat_id=None,
+                )
+            elif hasattr(self.storage, "update_session_status"):
+                await self._storage_call(
+                    self.storage.update_session_status,
+                    "RUNNING",
+                    session_id=session_id,
+                    closing_initiator_seat_id=None,
+                )
+            else:
+                await self._update_session_status(session_id, "RUNNING")
+
+            await self._broadcast({
+                "type": "SESSION_STATUS",
+                "session_id": session_id,
+                "status": "RUNNING",
+            })
+
+            note_reason = reason.strip() or "Cancelled by Observer Control-Plane."
+            note = f"[ROOM] Closing window cancelled ({note_reason}). Session returned to RUNNING."
+            current_wave = self._current_wave_ids.get(session_id, 0)
+            room_ev = await self._log_event(
+                session_id=session_id,
+                wave_id=current_wave,
+                seat_id="OBSERVER",
+                event_type="SYSTEM_NOTE",
+                visibility="PUBLIC",
+                payload={
+                    "message": note,
+                    "signal_type": "CANCEL_CLOSING_WINDOW",
+                    "reason": note_reason,
+                },
+            )
+            await self._broadcast({
+                "type": "ROOM_EVENT",
+                "session_id": session_id,
+                "message": note,
+                "signal_type": "CANCEL_CLOSING_WINDOW",
+                "seq_id": getattr(room_ev, "seq_id", 0),
+            })
+            return {
+                "status": "success",
+                "session_id": session_id,
+                "session_status": "RUNNING",
+                "seq_id": getattr(room_ev, "seq_id", 0),
+            }
+
     async def _handle_request_assistance(
         self,
         session_id: str,

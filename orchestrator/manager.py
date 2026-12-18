@@ -1474,9 +1474,89 @@ class CouncilManager:
             updates = dict(value) if isinstance(value, dict) else {"max_tool_steps_per_turn": value}
             return await self.update_session_config(session_id=session_id, updates=updates)
 
+        elif act == "update_objective":
+            obj_val = value.get("objective") if isinstance(value, dict) else value
+            if not obj_val or not str(obj_val).strip():
+                raise ValueError("update_objective requires a non-empty objective string.")
+            wake = bool(value.get("wake", False)) if isinstance(value, dict) else False
+            res = await self.update_session_config(
+                session_id=session_id,
+                updates={"objective": str(obj_val).strip()},
+            )
+            if wake:
+                await self.wake_seats(session_id=session_id, seat_ids=None)
+            return res
+
+        elif act in ("rename_council", "update_title"):
+            title_val = value.get("title") if isinstance(value, dict) else value
+            if not title_val or not str(title_val).strip():
+                raise ValueError("rename_council requires a non-empty title string.")
+            return await self.update_session_config(
+                session_id=session_id,
+                updates={"title": str(title_val).strip()},
+            )
+
+        elif act == "update_seat":
+            if not isinstance(value, dict) or not value.get("seat_id"):
+                raise ValueError(
+                    "update_seat requires value={'seat_id': ..., and optional 'display_name', 'role_brief', 'provider', 'model_id', 'thinking_level', 'config', 'wake'}."
+                )
+            return await self.update_seat(
+                session_id=session_id,
+                seat_id=str(value["seat_id"]),
+                updates=value,
+            )
+
+        elif act == "wake_seats":
+            seat_ids: Optional[List[str]] = None
+            if isinstance(value, dict):
+                raw_ids = value.get("seat_ids") or value.get("seats")
+                if isinstance(raw_ids, list):
+                    seat_ids = [str(s) for s in raw_ids]
+                elif isinstance(value.get("seat_id"), str) and value["seat_id"].lower() not in ("all", "*"):
+                    seat_ids = [value["seat_id"]]
+            elif isinstance(value, list):
+                seat_ids = [str(s) for s in value]
+            elif isinstance(value, str) and value.strip() and value.strip().lower() not in ("all", "*"):
+                seat_ids = [s.strip() for s in value.split(",") if s.strip()]
+            return await self.wake_seats(session_id=session_id, seat_ids=seat_ids)
+
+        elif act == "cancel_closing_window":
+            reason = str(value.get("reason", "") if isinstance(value, dict) else (value or "")).strip()
+            return await runtime.engine.cancel_closing_window(session_id=session_id, reason=reason)
+
+        elif act == "delete_shared_file":
+            fname = value.get("filename") if isinstance(value, dict) else value
+            if not fname or not str(fname).strip():
+                raise ValueError("delete_shared_file requires a filename inside /shared/.")
+            return await self.delete_shared_file(session_id=session_id, filename=str(fname))
+
+        elif act == "rename_shared_file":
+            if not isinstance(value, dict) or not (value.get("src") or value.get("source")) or not (value.get("dst") or value.get("destination")):
+                raise ValueError("rename_shared_file requires value={'src': ..., 'dst': ...}.")
+            src_name = str(value.get("src") or value.get("source"))
+            dst_name = str(value.get("dst") or value.get("destination"))
+            return await self.rename_shared_file(session_id=session_id, src=src_name, dst=dst_name)
+
+        elif act == "git_revert":
+            commit_sha = value.get("commit_sha") if isinstance(value, dict) else value
+            if not commit_sha or not str(commit_sha).strip():
+                raise ValueError("git_revert requires a commit_sha string.")
+            return await self.revert_shared_commit(session_id=session_id, commit_sha=str(commit_sha).strip())
+
+        elif act == "run_check":
+            cmd_val = value.get("cmd") or value.get("command") if isinstance(value, dict) else value
+            if not cmd_val or not str(cmd_val).strip():
+                raise ValueError("run_check requires value={'cmd': '...'} or a command string.")
+            timeout_val = float(value.get("timeout_sec", 30.0)) if isinstance(value, dict) and value.get("timeout_sec") is not None else 30.0
+            return await self.run_workspace_check(session_id=session_id, cmd=str(cmd_val), timeout_sec=timeout_val)
+
         else:
             raise ValueError(
-                f"Unknown control action: '{action}'. Allowed: pause, resume, step, reopen, update_budget, fork, set_thinking_level, set_seat_model, resolve_firewall, update_config."
+                f"Unknown control action: '{action}'. Allowed: pause, resume, step, reopen, update_budget, fork, "
+                "set_thinking_level, set_seat_model, resolve_firewall, update_config, update_objective, "
+                "rename_council, update_seat, wake_seats, cancel_closing_window, delete_shared_file, "
+                "rename_shared_file, git_revert, run_check."
             )
 
     async def update_session_config(
@@ -1484,7 +1564,7 @@ class CouncilManager:
         session_id: str,
         updates: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Update mutable runtime session config (e.g. max_tool_steps_per_turn, thinking_level)."""
+        """Update mutable runtime session settings (config, objective, title, auto_close_on_handoff)."""
         runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
         if not runtime:
             raise ValueError(f"Council '{session_id}' not found.")
@@ -1497,6 +1577,10 @@ class CouncilManager:
                 raw_cfg = {}
         sess_cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
 
+        new_title: Optional[str] = None
+        new_objective: Optional[str] = None
+        new_auto_close: Optional[bool] = None
+
         if "max_tool_steps_per_turn" in updates and updates["max_tool_steps_per_turn"] is not None:
             try:
                 steps_val = max(4, min(64, int(updates["max_tool_steps_per_turn"])))
@@ -1508,18 +1592,68 @@ class CouncilManager:
         if "thinking_level" in updates and updates["thinking_level"] is not None:
             sess_cfg["thinking_level"] = normalize_thinking_level(updates["thinking_level"])
 
-        await runtime.storage.update_session(session_id=session_id, config=sess_cfg)
+        if "objective" in updates and updates["objective"] is not None:
+            candidate_obj = str(updates["objective"]).strip()
+            if not candidate_obj:
+                raise ValueError("objective cannot be empty.")
+            from orchestrator.coordinator import SovereigntyLinter
+            valid_obj, issues = SovereigntyLinter.lint(candidate_obj)
+            if not valid_obj:
+                issue_msg = "\n".join(f"- {i}" for i in issues)
+                raise ValueError(f"Sovereignty violation in updated objective:\n{issue_msg}")
+            new_objective = candidate_obj
+            runtime.metadata["objective"] = new_objective
+
+        if "title" in updates and updates["title"] is not None:
+            candidate_title = str(updates["title"]).strip()
+            if not candidate_title:
+                raise ValueError("title cannot be empty.")
+            new_title = candidate_title
+            runtime.metadata["title"] = new_title
+            runtime.metadata["name"] = new_title
+
+        if "auto_close_on_handoff" in updates and updates["auto_close_on_handoff"] is not None:
+            new_auto_close = bool(updates["auto_close_on_handoff"])
+            runtime.metadata["auto_close_on_handoff"] = new_auto_close
+
+        await runtime.storage.update_session(
+            session_id=session_id,
+            title=new_title,
+            objective=new_objective,
+            config=sess_cfg,
+            auto_close_on_handoff=new_auto_close,
+        )
         runtime.metadata["config"] = sess_cfg
+
+        if new_objective is not None:
+            current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
+            note_msg = f"[OBSERVER] Council objective updated: {new_objective}"
+            await runtime.storage.log_event(
+                session_id=session_id,
+                wave_id=current_wave,
+                seat_id="OBSERVER",
+                event_type="SYSTEM_NOTE",
+                visibility="PUBLIC",
+                target_seats=[],
+                payload={"message": note_msg, "action": "update_objective"},
+            )
+
         self._broadcast_event(session_id, {
             "type": "SESSION_CONFIG_UPDATED",
             "session_id": session_id,
             "thinking_level": sess_cfg.get("thinking_level", "auto"),
             "max_tool_steps_per_turn": sess_cfg.get("max_tool_steps_per_turn", runtime.engine.max_tool_steps_per_turn),
+            "title": new_title if new_title is not None else runtime.name,
+            "objective": new_objective if new_objective is not None else runtime.objective,
+            "auto_close_on_handoff": new_auto_close if new_auto_close is not None else bool(getattr(sess, "auto_close_on_handoff", False)),
             "config": sess_cfg,
         })
         return {
             "status": "success",
             "session_id": session_id,
+            "title": new_title if new_title is not None else runtime.name,
+            "objective": new_objective if new_objective is not None else runtime.objective,
+            "auto_close_on_handoff": new_auto_close if new_auto_close is not None else bool(getattr(sess, "auto_close_on_handoff", False)),
             "config": sess_cfg,
         }
 
@@ -1707,6 +1841,342 @@ class CouncilManager:
             "filename": str(safe_rel),
             "size_bytes": size_bytes,
             "commit_sha": commit_sha,
+        }
+
+    def _resolve_shared_path(self, runtime: CouncilRuntime, filename: str) -> Tuple[Path, str]:
+        """Resolve a user-supplied filename strictly inside runtime.shared_dir (forbids .git & root)."""
+        clean_name = str(filename or "").strip().lstrip("/")
+        if clean_name.startswith("shared/"):
+            clean_name = clean_name[len("shared/"):]
+        if not clean_name:
+            raise ValueError("Filename inside /shared/ cannot be empty.")
+        shared_root = runtime.shared_dir.resolve()
+        dest_path = (shared_root / clean_name).resolve()
+        try:
+            rel = dest_path.relative_to(shared_root)
+        except ValueError as exc:
+            raise ValueError(f"Security violation: path '{filename}' escapes /shared/ directory.") from exc
+        if ".git" in rel.parts or rel.as_posix() in ("", "."):
+            raise ValueError(f"Forbidden path inside /shared/: '{filename}'.")
+        return dest_path, rel.as_posix()
+
+    async def update_seat(
+        self,
+        session_id: str,
+        seat_id: str,
+        updates: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Update an existing active seat's brief, name, provider/model, or config in-place."""
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+
+        clean_seat = validate_safe_identifier(str(seat_id), "seat_id")
+        role_brief_changed = False
+        async with runtime.roster_lock:
+            seat = await runtime.storage.get_seat(clean_seat, session_id=session_id)
+            if not seat or getattr(seat, "status", "ACTIVE") != "ACTIVE":
+                raise ValueError(f"Active seat '{clean_seat}' not found in council '{session_id}'.")
+
+            new_display = str(updates.get("display_name") or seat.display_name).strip()
+            new_provider = str(updates.get("provider") or seat.provider).strip()
+            new_model = str(updates.get("model_id") or seat.model_id).strip()
+            new_brief = seat.role_brief
+
+            if "role_brief" in updates and updates["role_brief"] is not None:
+                candidate_brief = str(updates["role_brief"]).strip()
+                if not candidate_brief:
+                    raise ValueError("role_brief cannot be empty.")
+                from orchestrator.coordinator import SovereigntyLinter
+                valid_brief, issues = SovereigntyLinter.lint(candidate_brief)
+                if not valid_brief:
+                    issue_msg = "\n".join(f"- {i}" for i in issues)
+                    raise ValueError(
+                        f"Sovereignty violation in updated role_brief for seat '{new_display}':\n{issue_msg}"
+                    )
+                role_brief_changed = candidate_brief != seat.role_brief
+                new_brief = candidate_brief
+
+            scfg: Dict[str, Any] = {}
+            if getattr(seat, "config_json", None):
+                try:
+                    scfg = json.loads(seat.config_json)
+                except Exception:
+                    scfg = {}
+            if not isinstance(scfg, dict):
+                scfg = {}
+            if isinstance(updates.get("config"), dict):
+                scfg.update(updates["config"])
+            for k in ("temperature", "max_tokens", "reasoning_effort"):
+                if k in updates and updates[k] is not None:
+                    scfg[k] = updates[k]
+            if "thinking_level" in updates and updates["thinking_level"] is not None:
+                scfg["thinking_level"] = normalize_thinking_level(updates["thinking_level"])
+            elif "thinking_level" in scfg and scfg["thinking_level"] is not None:
+                scfg["thinking_level"] = normalize_thinking_level(scfg["thinking_level"])
+
+            await runtime.storage.upsert_seat(SeatRecord(
+                id=seat.id,
+                session_id=session_id,
+                display_name=new_display,
+                provider=new_provider,
+                model_id=new_model,
+                role_brief=new_brief,
+                state=seat.state,
+                status=seat.status,
+                joined_at_seq_id=seat.joined_at_seq_id,
+                config_json=json.dumps(scfg),
+                onboarding_mode=getattr(seat, "onboarding_mode", "full_public"),
+            ))
+
+        if role_brief_changed:
+            current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
+            await runtime.storage.log_event(
+                session_id=session_id,
+                wave_id=current_wave,
+                seat_id="OBSERVER",
+                event_type="SYSTEM_NOTE",
+                visibility="PUBLIC",
+                target_seats=[],
+                payload={
+                    "message": f"[OBSERVER] Updated epistemic lens for seat '{new_display}' ({clean_seat}).",
+                    "seat_id": clean_seat,
+                    "action": "update_seat",
+                },
+            )
+
+        self._broadcast_event(session_id, {
+            "type": "SEAT_UPDATED",
+            "session_id": session_id,
+            "seat_id": clean_seat,
+            "display_name": new_display,
+            "provider": new_provider,
+            "model_id": new_model,
+            "role_brief": new_brief,
+            "thinking_level": scfg.get("thinking_level", "auto"),
+            "config": scfg,
+        })
+
+        should_wake = bool(updates.get("wake", False))
+        if should_wake:
+            runtime.engine.queue_seat_wake(session_id, [clean_seat])
+
+        return {
+            "status": "success",
+            "session_id": session_id,
+            "seat_id": clean_seat,
+            "display_name": new_display,
+            "provider": new_provider,
+            "model_id": new_model,
+            "role_brief": new_brief,
+            "thinking_level": scfg.get("thinking_level", "auto"),
+            "config": scfg,
+            "woken": should_wake,
+        }
+
+    async def wake_seats(
+        self,
+        session_id: str,
+        seat_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Silently queue wakeups for specific active seats (or all active seats)."""
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+
+        seats = await runtime.storage.list_seats(session_id=session_id)
+        active_ids = [s.id for s in seats if getattr(s, "status", "ACTIVE") == "ACTIVE"]
+        if not seat_ids:
+            targets = active_ids
+            skipped: List[str] = []
+        else:
+            active_set = set(active_ids)
+            targets = []
+            skipped = []
+            for raw in seat_ids:
+                cid = str(raw).strip().lstrip("@")
+                if cid in active_set and not runtime.engine.is_seat_removed(session_id, cid):
+                    if cid not in targets:
+                        targets.append(cid)
+                else:
+                    skipped.append(cid)
+
+        if targets:
+            runtime.engine.queue_seat_wake(session_id, targets)
+        return {
+            "status": "success",
+            "session_id": session_id,
+            "woken_seats": targets,
+            "skipped_seats": skipped,
+        }
+
+    async def delete_shared_file(self, session_id: str, filename: str) -> Dict[str, Any]:
+        """Delete a file inside /shared/ and commit removal with OBSERVER_DATA attribution."""
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+
+        dest_path, rel_str = self._resolve_shared_path(runtime, filename)
+        if not dest_path.exists() or dest_path.is_dir():
+            raise ValueError(f"Shared file not found (or is a directory): '{rel_str}'.")
+
+        await asyncio.to_thread(dest_path.unlink)
+        commit_sha = await asyncio.to_thread(
+            runtime.git_ledger.auto_commit,
+            seat_id="OBSERVER_DATA",
+            message=f"Observer deleted shared file: {rel_str}",
+        )
+        current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
+        payload = {
+            "message": f"[OBSERVER] Deleted shared file: {rel_str}",
+            "filename": rel_str,
+            "action": "delete",
+            "commit_sha": commit_sha,
+        }
+        ev = await runtime.storage.log_event(
+            session_id=session_id,
+            wave_id=current_wave,
+            seat_id="OBSERVER_DATA",
+            event_type="OBSERVER_FILE_DROP",
+            visibility="PUBLIC",
+            target_seats=[],
+            payload=payload,
+            git_commit_sha=commit_sha,
+        )
+        self._broadcast_event(session_id, {
+            "type": "OBSERVER_FILE_DROP",
+            "session_id": session_id,
+            "seq_id": getattr(ev, "seq_id", 0),
+            "wave_id": getattr(ev, "wave_id", current_wave),
+            "seat_id": "OBSERVER_DATA",
+            "filename": rel_str,
+            "action": "delete",
+            "commit_sha": commit_sha,
+            "payload": payload,
+        })
+        self._broadcast_event(session_id, {"type": "STAGE_RELOAD", "session_id": session_id})
+        return {"status": "deleted", "session_id": session_id, "filename": rel_str, "commit_sha": commit_sha}
+
+    async def rename_shared_file(self, session_id: str, src: str, dst: str) -> Dict[str, Any]:
+        """Rename/move a file inside /shared/ and commit with OBSERVER_DATA attribution."""
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+
+        src_path, src_rel = self._resolve_shared_path(runtime, src)
+        dst_path, dst_rel = self._resolve_shared_path(runtime, dst)
+        if not src_path.exists() or src_path.is_dir():
+            raise ValueError(f"Source file not found (or is a directory): '{src_rel}'.")
+
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(shutil.move, str(src_path), str(dst_path))
+        commit_sha = await asyncio.to_thread(
+            runtime.git_ledger.auto_commit,
+            seat_id="OBSERVER_DATA",
+            message=f"Observer moved shared file: {src_rel} -> {dst_rel}",
+        )
+        current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
+        payload = {
+            "message": f"[OBSERVER] Moved shared file: {src_rel} -> {dst_rel}",
+            "filename": dst_rel,
+            "previous_filename": src_rel,
+            "action": "rename",
+            "commit_sha": commit_sha,
+        }
+        ev = await runtime.storage.log_event(
+            session_id=session_id,
+            wave_id=current_wave,
+            seat_id="OBSERVER_DATA",
+            event_type="OBSERVER_FILE_DROP",
+            visibility="PUBLIC",
+            target_seats=[],
+            payload=payload,
+            git_commit_sha=commit_sha,
+        )
+        self._broadcast_event(session_id, {
+            "type": "OBSERVER_FILE_DROP",
+            "session_id": session_id,
+            "seq_id": getattr(ev, "seq_id", 0),
+            "wave_id": getattr(ev, "wave_id", current_wave),
+            "seat_id": "OBSERVER_DATA",
+            "filename": dst_rel,
+            "action": "rename",
+            "commit_sha": commit_sha,
+            "payload": payload,
+        })
+        self._broadcast_event(session_id, {"type": "STAGE_RELOAD", "session_id": session_id})
+        return {"status": "renamed", "session_id": session_id, "src": src_rel, "dst": dst_rel, "commit_sha": commit_sha}
+
+    async def revert_shared_commit(self, session_id: str, commit_sha: str) -> Dict[str, Any]:
+        """Safely revert a commit in /shared/ via GitLedger."""
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+
+        res = await asyncio.to_thread(
+            runtime.git_ledger.revert_commit,
+            commit_sha=commit_sha,
+            seat_id="OBSERVER_DATA",
+        )
+        if res.get("status") == "reverted":
+            current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
+            payload = {
+                "message": f"[OBSERVER] Reverted /shared/ commit {res['reverted_sha'][:8]}.",
+                "reverted_sha": res["reverted_sha"],
+                "commit_sha": res.get("commit_sha"),
+                "action": "git_revert",
+            }
+            ev = await runtime.storage.log_event(
+                session_id=session_id,
+                wave_id=current_wave,
+                seat_id="OBSERVER_DATA",
+                event_type="SYSTEM_NOTE",
+                visibility="PUBLIC",
+                target_seats=[],
+                payload=payload,
+                git_commit_sha=res.get("commit_sha"),
+            )
+            self._broadcast_event(session_id, {
+                "type": "STAGE_RELOAD",
+                "session_id": session_id,
+                "seq_id": getattr(ev, "seq_id", 0),
+            })
+        return {"session_id": session_id, **res}
+
+    async def run_workspace_check(
+        self,
+        session_id: str,
+        cmd: str,
+        timeout_sec: float = 30.0,
+    ) -> Dict[str, Any]:
+        """Run an isolated read-only verification command against /shared/ inside sandbox."""
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+
+        runner = getattr(runtime.engine, "sandbox_runner", None)
+        if runner is None:
+            runner = SandboxRunner()
+        clamped_timeout = max(1.0, min(120.0, float(timeout_sec)))
+        res = await runner.execute(
+            cmd=cmd,
+            session_id=session_id,
+            seat_id="coordinator_check",
+            cwd_scope="shared",
+            timeout_sec=clamped_timeout,
+            workspace_dir=runtime.workspace_dir,
+            read_only_shared=True,
+        )
+        return {
+            "status": "success" if res.exit_code == 0 else "failed",
+            "session_id": session_id,
+            "exit_code": res.exit_code,
+            "timed_out": res.timed_out,
+            "duration_sec": res.duration_sec,
+            "is_sandboxed": res.is_sandboxed,
+            "read_only_shared": True,
+            "output": (res.output or "")[:12000],
+            "stderr": (res.stderr or "")[:4000],
         }
 
     # --------------------------------------------------------------------------

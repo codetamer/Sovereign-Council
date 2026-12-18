@@ -465,6 +465,71 @@ class GitLedger:
             res = self._run_git(args, check=False)
             return res.stdout if res.returncode == 0 else res.stderr
 
+    def revert_commit(
+        self,
+        commit_sha: str,
+        seat_id: str = "OBSERVER_DATA",
+    ) -> Dict[str, Any]:
+        """Safely revert a specific commit in /shared/ with Observer attribution.
+
+        On conflict, aborts cleanly and preserves the existing working tree.
+        """
+        with self._lock:
+            if not self.is_initialized():
+                raise GitLedgerError("Repository not initialized.")
+
+            safe_sha = self._validate_ref(commit_sha, "commit_sha")
+            rev_res = self._run_git(["rev-parse", "--verify", "--quiet", f"{safe_sha}^{{commit}}"], check=False)
+            if rev_res.returncode != 0:
+                raise GitLedgerError(f"Commit '{commit_sha}' not found.")
+            resolved_sha = rev_res.stdout.strip()
+
+            author_name = (seat_id or "OBSERVER_DATA").strip()
+            env_override = {
+                "GIT_AUTHOR_NAME": author_name,
+                "GIT_AUTHOR_EMAIL": f"{author_name}@council.local",
+                "GIT_COMMITTER_NAME": author_name,
+                "GIT_COMMITTER_EMAIL": f"{author_name}@council.local",
+            }
+            res = self._run_git(
+                ["revert", "--no-commit", resolved_sha],
+                check=False,
+                extra_env=env_override,
+            )
+            if res.returncode != 0:
+                self._run_git(["revert", "--abort"], check=False)
+                err_msg = res.stderr.strip() or res.stdout.strip() or "Revert conflict"
+                return {
+                    "status": "conflict",
+                    "reverted_sha": resolved_sha,
+                    "error": err_msg,
+                }
+
+            commit_res = self._run_git(
+                [
+                    "commit",
+                    "--no-edit",
+                    "-m",
+                    f"Observer reverted commit {resolved_sha[:8]}",
+                ],
+                check=False,
+                extra_env=env_override,
+            )
+            if commit_res.returncode != 0:
+                self._run_git(["revert", "--abort"], check=False)
+                err_msg = commit_res.stderr.strip() or commit_res.stdout.strip() or "Commit failed"
+                return {
+                    "status": "error",
+                    "reverted_sha": resolved_sha,
+                    "error": err_msg,
+                }
+
+            return {
+                "status": "reverted",
+                "reverted_sha": resolved_sha,
+                "commit_sha": self.get_head_commit(),
+            }
+
     # -----------------------------------------------------------------
     # Optional Worktree Management (Section 4 & 10)
     # -----------------------------------------------------------------

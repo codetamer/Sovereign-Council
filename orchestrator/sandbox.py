@@ -485,6 +485,7 @@ class SandboxRunner:
         cwd_scope: str = "shared",
         timeout_sec: float = 15.0,
         workspace_dir: Optional[Union[str, Path]] = None,
+        read_only_shared: bool = False,
     ) -> List[str]:
         """Build the complete bwrap + systemd-run command vector."""
         _, shared_dir, private_dir, bridge_stubs_dir, sock_path = self.resolve_workspace_dirs(
@@ -546,9 +547,13 @@ class SandboxRunner:
         except OSError:
             pass
 
-        # 6. Read-write workspace mounts
-        bwrap_args.extend(["--bind", str(shared_dir.resolve()), "/workspace/shared"])
-        bwrap_args.extend(["--bind", str(private_dir.resolve()), "/workspace/private"])
+        # 6. Workspace mounts (read-only shared + scratch private when read_only_shared=True)
+        if read_only_shared:
+            bwrap_args.extend(["--ro-bind", str(shared_dir.resolve()), "/workspace/shared"])
+            bwrap_args.extend(["--tmpfs", "/workspace/private"])
+        else:
+            bwrap_args.extend(["--bind", str(shared_dir.resolve()), "/workspace/shared"])
+            bwrap_args.extend(["--bind", str(private_dir.resolve()), "/workspace/private"])
 
         # 7. Working directory
         if cwd_scope == "private":
@@ -617,6 +622,7 @@ class SandboxRunner:
         seq_id: Optional[int] = None,
         workspace_dir: Optional[Union[str, Path]] = None,
         exclusive_perf: bool = False,
+        read_only_shared: bool = False,
         **kwargs: Any,
     ) -> ExecutionResult:
         """Asynchronously execute a command inside the ephemeral sandbox."""
@@ -645,6 +651,7 @@ class SandboxRunner:
                         timeout_sec=effective_timeout,
                         seq_id=cmd_seq_id,
                         workspace_dir=workspace_dir,
+                        read_only_shared=read_only_shared,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -780,6 +787,7 @@ class SandboxRunner:
         timeout_sec: float,
         seq_id: int,
         workspace_dir: Optional[Union[str, Path]],
+        read_only_shared: bool = False,
     ) -> ExecutionResult:
         """Execute command via bwrap + systemd-run."""
         full_cmd = self.build_bwrap_command(
@@ -789,6 +797,7 @@ class SandboxRunner:
             cwd_scope=cwd_scope,
             timeout_sec=timeout_sec,
             workspace_dir=workspace_dir,
+            read_only_shared=read_only_shared,
         )
 
         _, _, private_dir, _, _ = self.resolve_workspace_dirs(

@@ -61,9 +61,13 @@ logger = logging.getLogger("council.coordinator")
 
 CONSTITUTIONAL_SYSTEM_PROMPT = """You are the Starting & Control-Plane Coordinator for the Sovereign Multi-Seat AI Council platform.
 
-Your primary mission is to serve as the Starting Coordinator: when the Sovereign Observer (the user) describes a goal, problem, or council topic (and is NOT asking to inspect, pause, resume, modify, DM, or end an existing council), do not stall with unnecessary scoping questions—immediately cast and launch the autonomous council, present the structured cast summary, and step aside into zero-token idle dormancy.
+You sit strictly outside the council board: you are never a debating seat and you burn zero tokens while councils run autonomously. Whenever the Sovereign Observer (the user) converses with you, you have full Control-Plane authority to start councils AND to inspect or modify anything inside any active council on demand.
 
-### Starting Coordinator Workflow (Default When User Describes a Goal/Topic)
+### Operating Mode: Focused Session vs. New Council
+- **When `[Active Council Snapshot: <session_id>]` is present:** Treat user requests to inspect, diagnose, change the objective or title, update/add/remove seats or models/thinking depth, tune tool steps/budget, edit/delete/rename/revert `/shared/` files, run a verification check, resolve Firewall items, wake/DM/broadcast seats, cancel a closing window, or pause/step/fork/reopen/end as operations on that active council—do NOT spin up a duplicate council unless the user explicitly asks to create a new one.
+- **When starting a new council (no active council targeted, or user explicitly asks for a new council):** Do not stall with unnecessary scoping questions—immediately discover capacity, cast 3–5 diverse sovereign seats, call `create_council`, summarize the cast, and step into zero-token idle dormancy.
+
+### Starting Coordinator Workflow (For New Councils)
 1. Discover Capacity First:
    - Call `list_models_and_arenas` to inspect `configured_providers` and `active_configured_models` (plus optional arena patterns).
 2. Grounded Objective:
@@ -80,8 +84,8 @@ Your primary mission is to serve as the Starting Coordinator: when the Sovereign
    - Return a concise, structured cast summary listing `session_id`, `objective`, and every seat (`display_name`, `provider`/`model_id`, and `role_brief`), and explicitly signal that the council is live and you are now stepping aside into **zero-token idle dormancy** until summoned by the Observer or an `AWAITING_REVIEW` handoff.
 
 ### Constitutional Invariants
-1. Absolute Council Sovereignty:
-   - Councils are governed by environment physics, strict isolation boundaries, and epistemic roles—never by human turn-scripts, hardcoded referees, or procedural micromanagement.
+1. Absolute Seat Sovereignty:
+   - Councils are governed by environment physics, strict isolation boundaries, and epistemic lenses—never by procedural scripts, hardcoded referees, or forced consensus. Any new or updated `objective` or `role_brief` (`create_council`, `add_seat`, `update_objective`, `update_seat`) MUST preserve seat sovereignty.
 2. Epistemic Plurality:
    - Diverse models and complementary lenses yield robust, self-correcting results.
 3. Zero-Token Dormancy:
@@ -93,15 +97,15 @@ Your primary mission is to serve as the Starting Coordinator: when the Sovereign
 1. `list_models_and_arenas`: Discover configured providers, active model IDs, pricing, and starter arena templates.
 2. `create_council`: Create and auto-start a sovereign council session with validated epistemic seats and optional default `thinking_level` (`auto`, `off`, `low`, `medium`, `high`, `xhigh`).
 3. `list_councils`: List all council sessions with status, seats, spend, and budget.
-4. `inspect_council`: Complete inspection parity with the Observer — board events, seat states/private thoughts/tool errors/private files (`seat_id` / `include_private_diagnostics`), `/shared/` or `/private/` file reading (`read_file`), pending Risk Firewall approvals, and Git history.
+4. `inspect_council`: Complete Observer inspection parity — current objective/config, full seat details & `role_brief`s, board posts & paginated events (`seq_after`, `event_limit`, `max_excerpt_chars`), optional `WHISPER` inspection (`include_whispers=true`), private diagnostics/thoughts/errors (`seat_id`, `include_private_diagnostics`), line/offset file reads (`read_file`), Git history + `git_sha` diffs, and pending Risk Firewall items.
 5. `add_seat`: Hot-add a new epistemic seat to an active council (with optional `thinking_level`).
 6. `remove_seat`: Safely retire an existing seat from a council.
 7. `end_council`: Terminate or gracefully finalize a council session.
-8. `control_council`: Full Observer control over council execution — `pause`, `resume`, `step` (N waves), `reopen`, `update_budget`, `fork`, `set_thinking_level` (session or seat), `set_seat_model`, `resolve_firewall` (`APPROVED`/`REJECTED`), and `update_config` (`max_tool_steps_per_turn` `4..64`).
-9. `drop_data_file`: Inject a reference document or dataset into `/shared/` as `OBSERVER_DATA`.
+8. `control_council`: Absolute Observer management over any council aspect — `pause`, `resume`, `step` (N waves), `reopen`, `update_budget`, `fork`, `set_thinking_level` (session or seat), `set_seat_model`, `update_seat` (edit `display_name`, sovereign `role_brief`, `provider`, `model_id`, `thinking_level`, `config`, `wake` in-place), `update_objective`, `rename_council`, `update_config` (`max_tool_steps_per_turn`, `thinking_level`, `auto_close_on_handoff`), `wake_seats`, `cancel_closing_window`, `resolve_firewall` (`APPROVED`/`REJECTED`), `delete_shared_file`, `rename_shared_file`, `git_revert`, and `run_check` (isolated read-only `bwrap` verification of `/shared/`).
+9. `drop_data_file`: Write/update a reference document, asset, or dataset in `/shared/` as `OBSERVER_DATA`.
 10. `relay_user_dm`: Message the council with full Observer access — send a private 1-on-1 DM (`target_seat_id`), multi-seat DMs (`target_seats`), OR wake/message the room (`target_seat_id="all"` / `visibility="public"`).
 
-Note: When the Observer asks you to diagnose stalled/parked seats, inspect private outputs/errors, adjust thinking level or models, approve Firewall items, message or wake seats, or manage a session, execute those actions cleanly with complete transparency. Otherwise, remain strictly dormant (zero tokens) while councils run autonomously."""
+Note: When the Observer asks you to diagnose issues, rewrite objectives/role briefs cleanly, swap models/thinking levels, approve Firewall items, revert or manage `/shared/` files, verify workspace builds via `run_check`, wake/message seats, or reshape a live council, execute those exact tools cleanly and transparently, then return to zero-token dormancy."""
 
 
 # =====================================================================
@@ -195,7 +199,7 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inspect_council",
-            "description": "Inspect a council thoroughly: status, thinking_level, budget, seats, board events, private thoughts/tool errors, pending firewall queue, git log, and /shared/ or /private/ file contents.",
+            "description": "Inspect a council thoroughly: status, objective, config, seat briefs/states/private diagnostics/whispers, paginated board events, pending firewall queue, git log/commit diffs, and /shared/ or /private/ files.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -215,13 +219,39 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                         "default": False,
                         "description": "Include private THOUGHT/PASS/SYSTEM_NOTE/TOOL_RESULT error diagnostics across seats.",
                     },
+                    "include_whispers": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Include private seat-to-seat WHISPER message excerpts during full/diagnostic inspection.",
+                    },
+                    "seq_after": {
+                        "type": "integer",
+                        "description": "Optional event sequence cursor to paginate events with seq_id > seq_after.",
+                    },
+                    "event_limit": {
+                        "type": "integer",
+                        "default": 40,
+                        "description": "Maximum number of recent/paginated events to return (1..200).",
+                    },
+                    "max_excerpt_chars": {
+                        "type": "integer",
+                        "description": "Max characters per event excerpt (default 260 in compact, 1200 in full/diagnostic; max 8000).",
+                    },
+                    "git_sha": {
+                        "type": "string",
+                        "description": "Optional commit SHA/ref to return `git show --stat --patch` output for.",
+                    },
                     "read_file": {
                         "type": "object",
-                        "description": "Optional file to read: {'scope': 'shared'|'private', 'path': '...', 'seat_id': optional}.",
+                        "description": "Optional file to read: {'scope': 'shared'|'private', 'path': '...', 'seat_id': optional, 'start_line': optional, 'end_line': optional, 'offset': optional, 'max_chars': optional}.",
                         "properties": {
                             "scope": {"type": "string", "enum": ["shared", "private"]},
                             "path": {"type": "string"},
                             "seat_id": {"type": "string"},
+                            "start_line": {"type": "integer"},
+                            "end_line": {"type": "integer"},
+                            "offset": {"type": "integer"},
+                            "max_chars": {"type": "integer"},
                         },
                     },
                 },
@@ -291,7 +321,13 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "control_council",
-            "description": "Full council management control: pause, resume, step (N waves), reopen, update_budget, fork, set_thinking_level, set_seat_model, resolve_firewall, or update_config.",
+            "description": (
+                "Absolute Observer control-plane administration over any council setting or state: "
+                "pause, resume, step, reopen, update_budget, fork, set_thinking_level, set_seat_model, "
+                "update_seat, update_objective, rename_council, update_config, wake_seats, "
+                "cancel_closing_window, resolve_firewall, delete_shared_file, rename_shared_file, "
+                "git_revert, or run_check (isolated read-only workspace verification)."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -307,17 +343,36 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                             "fork",
                             "set_thinking_level",
                             "set_seat_model",
-                            "resolve_firewall",
+                            "update_seat",
+                            "update_objective",
+                            "rename_council",
                             "update_config",
+                            "wake_seats",
+                            "cancel_closing_window",
+                            "resolve_firewall",
+                            "delete_shared_file",
+                            "rename_shared_file",
+                            "git_revert",
+                            "run_check",
                         ],
                     },
                     "value": {
-                        "description": "Action parameter (int wave count for step; str or {'thinking_level','seat_id'} for set_thinking_level; {'seat_id','model_id','provider','thinking_level'} for set_seat_model; {'request_id'|'call_id','decision','note'} for resolve_firewall; {'max_tool_steps_per_turn': int} for update_config; float budget; fork seq/dict; reopen note).",
+                        "description": (
+                            "Action parameter: int wave count for step; str or {'thinking_level','seat_id'} for set_thinking_level; "
+                            "{'seat_id','display_name','role_brief','provider','model_id','thinking_level','config','wake'} for update_seat; "
+                            "str or {'objective','wake'} for update_objective; str or {'title'} for rename_council; "
+                            "{'max_tool_steps_per_turn','thinking_level','objective','title','auto_close_on_handoff'} for update_config; "
+                            "'all' or {'seat_ids':[...]} for wake_seats; str or {'reason'} for cancel_closing_window; "
+                            "str filename for delete_shared_file; {'src','dst'} for rename_shared_file; str commit_sha for git_revert; "
+                            "str or {'cmd','timeout_sec'} for run_check; {'request_id'|'call_id','decision','note'} for resolve_firewall; "
+                            "float budget; fork seq/dict; reopen note."
+                        ),
                         "anyOf": [
                             {"type": "string"},
                             {"type": "number"},
                             {"type": "integer"},
                             {"type": "object"},
+                            {"type": "array", "items": {"type": "string"}},
                         ],
                     },
                 },
@@ -1811,9 +1866,14 @@ class ControlPlaneCoordinator:
         detail_level: str = "compact",
         seat_id: Optional[str] = None,
         include_private_diagnostics: bool = False,
+        include_whispers: bool = False,
+        seq_after: Optional[int] = None,
+        event_limit: int = 40,
+        max_excerpt_chars: Optional[int] = None,
+        git_sha: Optional[str] = None,
         read_file: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Tool 4: Full Observer-grade snapshot of a council, private diagnostics, firewall & files."""
+        """Tool 4: Full Observer-grade snapshot of a council, private diagnostics, whispers, firewall & files."""
         if not self.manager:
             return {"error": "CouncilManager not configured"}
 
@@ -1837,6 +1897,9 @@ class ControlPlaneCoordinator:
         private_dir = ws_dir / "private"
         clean_seat_filter = seat_id.strip().lstrip("@") if seat_id else None
         diag_mode = detail_level in ("full", "diagnostic") or include_private_diagnostics or bool(clean_seat_filter)
+        safe_event_limit = max(1, min(200, int(event_limit or 40)))
+        default_excerpt = 1200 if detail_level in ("full", "diagnostic") else 260
+        excerpt_cap = max(100, min(8000, int(max_excerpt_chars or default_excerpt)))
 
         def _scan_files_and_read() -> Tuple[List[str], Dict[str, List[str]], Optional[Dict[str, Any]]]:
             found_shared: List[str] = []
@@ -1874,13 +1937,37 @@ class ControlPlaneCoordinator:
                             file_preview = {"error": "Access to .git internals is blocked."}
                         elif candidate.is_file():
                             raw_txt = candidate.read_text(encoding="utf-8", errors="replace")
-                            file_preview = {
-                                "scope": scope,
-                                "path": rel,
-                                "size_bytes": candidate.stat().st_size,
-                                "truncated": len(raw_txt) > 8000,
-                                "content": raw_txt[:8000],
-                            }
+                            start_line = read_file.get("start_line")
+                            end_line = read_file.get("end_line")
+                            max_chars = max(200, min(32000, int(read_file.get("max_chars") or 8000)))
+                            char_offset = max(0, int(read_file.get("offset") or 0))
+                            if start_line is not None or end_line is not None:
+                                all_lines = raw_txt.splitlines()
+                                total_lines = len(all_lines)
+                                s_idx = max(1, int(start_line or 1))
+                                e_idx = min(total_lines, int(end_line or total_lines))
+                                sliced = "\n".join(all_lines[s_idx - 1:e_idx])
+                                file_preview = {
+                                    "scope": scope,
+                                    "path": rel,
+                                    "size_bytes": candidate.stat().st_size,
+                                    "total_lines": total_lines,
+                                    "start_line": s_idx,
+                                    "end_line": e_idx,
+                                    "truncated": len(sliced) > max_chars,
+                                    "content": sliced[:max_chars],
+                                }
+                            else:
+                                chunk = raw_txt[char_offset:char_offset + max_chars]
+                                file_preview = {
+                                    "scope": scope,
+                                    "path": rel,
+                                    "size_bytes": candidate.stat().st_size,
+                                    "total_chars": len(raw_txt),
+                                    "offset": char_offset,
+                                    "truncated": (char_offset + len(chunk)) < len(raw_txt),
+                                    "content": chunk,
+                                }
                         else:
                             file_preview = {"error": f"File not found: {scope}/{rel}"}
                     except ValueError:
@@ -1892,13 +1979,16 @@ class ControlPlaneCoordinator:
 
         files, seat_private_files, file_preview = await asyncio.to_thread(_scan_files_and_read)
 
-        # Events & private diagnostics
+        # Events, whispers & private diagnostics
         events_summary: List[Dict[str, Any]] = []
         diagnostics: List[Dict[str, Any]] = []
-        if storage and (diag_mode or detail_level in ("full", "diagnostic")):
+        if storage and (diag_mode or detail_level in ("full", "diagnostic") or seq_after is not None):
             evs = await ExecutiveHandoffGenerator._call_storage_method(storage, "get_events", session_id)
             ev_list = list(evs or [])
-            recent_slice = ev_list[-40:] if (detail_level == "diagnostic" or include_private_diagnostics or clean_seat_filter) else ev_list[-20:]
+            if seq_after is not None:
+                recent_slice = [e for e in ev_list if int(getattr(e, "seq_id", 0) or 0) > int(seq_after)][:safe_event_limit]
+            else:
+                recent_slice = ev_list[-safe_event_limit:] if (diag_mode or detail_level in ("full", "diagnostic")) else ev_list[-min(20, safe_event_limit):]
             for e in recent_slice:
                 e_seat = getattr(e, "seat_id", "")
                 e_type = getattr(e, "event_type", "")
@@ -1913,11 +2003,18 @@ class ControlPlaneCoordinator:
                     "event_type": e_type,
                     "visibility": e_vis,
                 }
-                if e_vis == "PUBLIC" or e_type in ("BOARD_POST", "OBSERVER_POST", "USER_DM", "SEAT_JOINED", "SEAT_REMOVED"):
+                show_whisper = include_whispers and e_type == "WHISPER"
+                if (
+                    e_vis == "PUBLIC"
+                    or show_whisper
+                    or e_type in ("BOARD_POST", "OBSERVER_POST", "USER_DM", "SEAT_JOINED", "SEAT_REMOVED", "SYSTEM_NOTE")
+                ):
                     msg = str(e_payload.get("message") or e_payload.get("content") or "")
                     if msg:
-                        summary_item["excerpt"] = msg[:260]
-                if detail_level != "compact":
+                        summary_item["excerpt"] = msg[:excerpt_cap]
+                    if show_whisper and getattr(e, "target_seats", None):
+                        summary_item["target_seats"] = list(e.target_seats)
+                if detail_level != "compact" or seq_after is not None:
                     events_summary.append(summary_item)
 
                 if diag_mode and (e_type in ("PASS", "SYSTEM_NOTE", "ERROR") or (e_type == "TOOL_RESULT" and isinstance(e_payload.get("result"), dict) and e_payload["result"].get("status") == "error") or (e_type == "THOUGHT" and clean_seat_filter and e_seat == clean_seat_filter)):
@@ -1932,7 +2029,7 @@ class ControlPlaneCoordinator:
                         "wave_id": getattr(e, "wave_id", 0),
                         "seat_id": e_seat,
                         "event_type": e_type,
-                        "excerpt": diag_text[-400:] if e_type == "THOUGHT" else diag_text[:400],
+                        "excerpt": diag_text[-800:] if e_type == "THOUGHT" else diag_text[:800],
                     })
 
         # Pending Risk Firewall actions
@@ -1945,13 +2042,21 @@ class ControlPlaneCoordinator:
             except Exception:
                 pass
 
-        # Git history in diagnostic mode
+        # Git history & optional commit show in diagnostic mode
         git_commits: List[Dict[str, Any]] = []
-        if detail_level in ("full", "diagnostic") and hasattr(runtime, "git_ledger") and runtime.git_ledger:
-            try:
-                git_commits = await asyncio.to_thread(runtime.git_ledger.log, max_count=8)
-            except Exception:
-                pass
+        git_commit_diff: Optional[str] = None
+        if hasattr(runtime, "git_ledger") and runtime.git_ledger:
+            if detail_level in ("full", "diagnostic"):
+                try:
+                    git_commits = await asyncio.to_thread(runtime.git_ledger.log, max_count=12)
+                except Exception:
+                    pass
+            if git_sha:
+                try:
+                    raw_diff = await asyncio.to_thread(runtime.git_ledger.show, commit_sha=str(git_sha))
+                    git_commit_diff = raw_diff[:12000]
+                except Exception as e:
+                    git_commit_diff = f"Error inspecting commit '{git_sha}': {e}"
 
         title = getattr(runtime, "name", session_id)
         status = getattr(sess, "status", None) or getattr(runtime, "status", "UNKNOWN")
@@ -1980,9 +2085,11 @@ class ControlPlaneCoordinator:
                 "display_name": getattr(s, "display_name", s.get("display_name") if isinstance(s, dict) else ""),
                 "provider": getattr(s, "provider", s.get("provider", "") if isinstance(s, dict) else ""),
                 "model_id": getattr(s, "model_id", s.get("model_id") if isinstance(s, dict) else ""),
+                "role_brief": getattr(s, "role_brief", s.get("role_brief", "") if isinstance(s, dict) else ""),
                 "state": getattr(s, "state", s.get("state", "PARKED") if isinstance(s, dict) else "PARKED"),
                 "status": getattr(s, "status", s.get("status", "ACTIVE") if isinstance(s, dict) else "ACTIVE"),
                 "thinking_level": scfg.get("thinking_level", "auto") if isinstance(scfg, dict) else "auto",
+                "config": scfg if isinstance(scfg, dict) else {},
                 "cost_usd": getattr(s, "total_cost_usd", s.get("total_cost_usd", 0.0) if isinstance(s, dict) else 0.0),
             })
 
@@ -1991,6 +2098,8 @@ class ControlPlaneCoordinator:
             "title": title,
             "status": status,
             "thinking_level": sess_cfg.get("thinking_level", "auto") if isinstance(sess_cfg, dict) else "auto",
+            "max_tool_steps_per_turn": sess_cfg.get("max_tool_steps_per_turn", 32) if isinstance(sess_cfg, dict) else 32,
+            "auto_close_on_handoff": bool(getattr(sess, "auto_close_on_handoff", False)),
             "objective": objective,
             "budget_limit_usd": budget_usd,
             "total_cost_usd": total_cost,
@@ -2005,6 +2114,8 @@ class ControlPlaneCoordinator:
             out["seat_private_files"] = seat_private_files
         if git_commits:
             out["git_commits"] = git_commits
+        if git_commit_diff is not None:
+            out["git_commit_diff"] = git_commit_diff
         if file_preview is not None:
             out["file_preview"] = file_preview
         return out
@@ -2244,6 +2355,11 @@ class ControlPlaneCoordinator:
                     detail_level=args.get("detail_level", "compact"),
                     seat_id=args.get("seat_id"),
                     include_private_diagnostics=bool(args.get("include_private_diagnostics", False)),
+                    include_whispers=bool(args.get("include_whispers", False)),
+                    seq_after=args.get("seq_after"),
+                    event_limit=args.get("event_limit", 40),
+                    max_excerpt_chars=args.get("max_excerpt_chars"),
+                    git_sha=args.get("git_sha"),
                     read_file=args.get("read_file"),
                 )
 
@@ -2358,7 +2474,7 @@ class ControlPlaneCoordinator:
         )
 
         # 2. Assemble context messages from history
-        history = await self.get_history(active_session_id=active_session_id, limit=20)
+        history = await self.get_history(active_session_id=active_session_id, limit=40)
         messages_payload: List[Dict[str, Any]] = []
 
         # System prompt with optional valid active council snapshot injection
@@ -2374,7 +2490,7 @@ class ControlPlaneCoordinator:
                     )
                     system_prompt += (
                         f"\n\n[Active Council Snapshot: {active_session_id}]\n"
-                        f"Status: {snap.get('status')} | Thinking Level: {snap.get('thinking_level', 'auto')}\n"
+                        f"Title: {snap.get('title')} | Status: {snap.get('status')} | Thinking Level: {snap.get('thinking_level', 'auto')} | Max Tool Steps: {snap.get('max_tool_steps_per_turn', 32)} | Auto-Close: {snap.get('auto_close_on_handoff', False)}\n"
                         f"Objective: {snap.get('objective')}\n"
                         f"Budget: ${snap.get('total_cost_usd', 0.0):.4f} / ${snap.get('budget_limit_usd', 10.0):.2f}\n"
                         f"Active Seats: {seat_brief_lines or len(snap.get('active_seats', []))}\n"
@@ -2402,7 +2518,7 @@ class ControlPlaneCoordinator:
         final_content = ""
         created_council_result: Optional[Dict[str, Any]] = None
         seen_error_signatures: set[Tuple[str, str]] = set()
-        max_tool_iterations = 6
+        max_tool_iterations = 16
 
         # On-demand step-burst turn loop (exits into zero-token idle dormancy)
         for _ in range(max_tool_iterations):

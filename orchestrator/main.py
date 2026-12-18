@@ -93,6 +93,9 @@ class SetThinkingLevelRequest(BaseModel):
 class UpdateSessionConfigRequest(BaseModel):
     max_tool_steps_per_turn: Optional[int] = Field(default=None, ge=4, le=64)
     thinking_level: Optional[str] = None
+    objective: Optional[str] = None
+    title: Optional[str] = None
+    auto_close_on_handoff: Optional[bool] = None
 
 
 class ObserverBroadcastRequest(BaseModel):

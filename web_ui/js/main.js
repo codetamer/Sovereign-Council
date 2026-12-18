@@ -471,6 +471,7 @@ export function handleSessionWsMessage(msg) {
     case "STAGE_RELOAD":
       deck.reloadStageIframe();
       loadSharedTree();
+      loadGitLog();
       break;
 
     case "SESSION_STATE":
@@ -517,11 +518,20 @@ export function handleSessionWsMessage(msg) {
 
     case "SESSION_CONFIG_UPDATED":
       if (state.currentSession && (!msg.session_id || state.currentSession.id === msg.session_id)) {
+        const titleChanged = Boolean(msg.title && msg.title !== state.currentSession.title);
         state.currentSession.config = msg.config || {
           ...(state.currentSession.config || {}),
           thinking_level: msg.thinking_level || "auto",
         };
+        if (msg.title !== undefined) state.currentSession.title = msg.title;
+        if (msg.objective !== undefined) state.currentSession.objective = msg.objective;
+        if (msg.auto_close_on_handoff !== undefined) {
+          state.currentSession.auto_close_on_handoff = msg.auto_close_on_handoff;
+        }
         chrome.updateHeaderTelemetry();
+        if (titleChanged) {
+          loadSessions();
+        }
       }
       break;
 
