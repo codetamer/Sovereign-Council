@@ -1923,13 +1923,19 @@ class ControlPlaneCoordinator:
                         found_shared.append(str(Path(root).relative_to(shared_dir) / f))
 
             seat_priv_files: Dict[str, List[str]] = {}
-            if clean_seat_filter and (private_dir / clean_seat_filter).is_dir():
-                target_priv = private_dir / clean_seat_filter
-                priv_list: List[str] = []
-                for root, _, fs in os.walk(target_priv):
-                    for f in fs:
-                        priv_list.append(str(Path(root).relative_to(target_priv) / f))
-                seat_priv_files[clean_seat_filter] = sorted(priv_list)[:50]
+            priv_root = private_dir.resolve()
+            if clean_seat_filter:
+                target_priv = (private_dir / clean_seat_filter).resolve()
+                try:
+                    target_priv.relative_to(priv_root)
+                except ValueError:
+                    target_priv = None
+                if target_priv is not None and target_priv.is_dir():
+                    priv_list: List[str] = []
+                    for root, _, fs in os.walk(target_priv):
+                        for f in fs:
+                            priv_list.append(str(Path(root).relative_to(target_priv) / f))
+                    seat_priv_files[clean_seat_filter] = sorted(priv_list)[:50]
 
             file_preview: Optional[Dict[str, Any]] = None
             if isinstance(read_file, dict) and read_file.get("path"):
@@ -1937,7 +1943,14 @@ class ControlPlaneCoordinator:
                 rel = str(read_file["path"]).strip().lstrip("/")
                 if scope == "private":
                     target_s = str(read_file.get("seat_id") or clean_seat_filter or "").strip().lstrip("@")
-                    base = (private_dir / target_s).resolve() if target_s else None
+                    candidate_base = (private_dir / target_s).resolve() if target_s else None
+                    base = None
+                    if candidate_base is not None:
+                        try:
+                            candidate_base.relative_to(priv_root)
+                            base = candidate_base
+                        except ValueError:
+                            file_preview = {"error": f"Invalid private seat_id '{target_s}'."}
                 else:
                     base = shared_dir.resolve()
                     if rel.startswith("shared/"):
@@ -1957,8 +1970,8 @@ class ControlPlaneCoordinator:
                             if start_line is not None or end_line is not None:
                                 all_lines = raw_txt.splitlines()
                                 total_lines = len(all_lines)
-                                s_idx = max(1, int(start_line or 1))
-                                e_idx = min(total_lines, int(end_line or total_lines))
+                                s_idx = max(1, int(start_line) if start_line is not None else 1)
+                                e_idx = min(total_lines, total_lines if end_line is None else int(end_line))
                                 sliced = "\n".join(all_lines[s_idx - 1:e_idx])
                                 file_preview = {
                                     "scope": scope,

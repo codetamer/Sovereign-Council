@@ -2351,6 +2351,7 @@ class CouncilManager:
                 try:
                     cmd = [
                         sys.executable, "-m", "pip", "install",
+                        "--no-input",
                         "--no-cache-dir",
                         "--disable-pip-version-check",
                         "--upgrade",

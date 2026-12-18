@@ -1739,4 +1739,113 @@ async def test_context_hygiene_append_mode_and_verification_freeze(monkeypatch):
             mgr.workspaces_dir = old_ws
 
 
+@pytest.mark.anyio
+async def test_audit_security_and_edge_case_fixes():
+    """Regression suite for post-v2.3 audit findings."""
+    from orchestrator.ipc_broker import _validate_public_url
+    from orchestrator.tools import _check_verification_freeze
+    from orchestrator.context_builder import Event, _find_superseded_read_seqs
+    from orchestrator.coordinator import ControlPlaneCoordinator
+    from orchestrator.manager import CouncilManager
+
+    # 1. Self-stage SSRF guard: port pinning, double-encoding, and backslash traversal
+    assert await _validate_public_url(
+        "http://127.0.0.1:8090/stage/sess_sec/index.html",
+        allow_loopback=True,
+        allowed_loopback_ports=set(),
+        allowed_loopback_stage_session="sess_sec",
+    ) is None
+    assert await _validate_public_url(
+        "http://127.0.0.1:9999/stage/sess_sec/index.html",
+        allow_loopback=True,
+        allowed_loopback_ports=set(),
+        allowed_loopback_stage_session="sess_sec",
+    ) is not None
+    assert await _validate_public_url(
+        "http://127.0.0.1:8090/stage/sess_sec/%252e%252e/%252e%252e/api/sessions",
+        allow_loopback=True,
+        allowed_loopback_ports=set(),
+        allowed_loopback_stage_session="sess_sec",
+    ) is not None
+    assert await _validate_public_url(
+        "http://127.0.0.1:8090/stage/sess_sec/..\\api\\sessions",
+        allow_loopback=True,
+        allowed_loopback_ports=set(),
+        allowed_loopback_stage_session="sess_sec",
+    ) is not None
+
+    # 2. _check_verification_freeze: ./ normalization, glob match, fail-closed on corrupt JSON
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp)
+        frz_file = ws / ".verification_freeze.json"
+        frz_file.write_text(json.dumps({
+            "enabled": True,
+            "allowed_paths": ["./docs/*.md"],
+            "allowed_seats": [],
+            "reason": "QA lock",
+        }), encoding="utf-8")
+        assert _check_verification_freeze(ws, "seat_1", "shared", "./docs/notes.md") is None
+        blocked = _check_verification_freeze(ws, "seat_1", "shared", "src/main.js")
+        assert blocked is not None and blocked.get("code") == "FROZEN"
+
+        frz_file.write_text("{not valid json", encoding="utf-8")
+        corrupt_blocked = _check_verification_freeze(ws, "seat_1", "shared", "docs/notes.md")
+        assert corrupt_blocked is not None and corrupt_blocked.get("code") == "FROZEN"
+
+    # 3. _find_superseded_read_seqs preserves end_line=0 (empty file) rather than widening to 200
+    evs = [
+        Event(
+            seq_id=1, session_id="s1", wave_id=0, seat_id="seat_1",
+            event_type="TOOL_RESULT", visibility="PRIVATE", target_seats=[],
+            payload={"tool_name": "read_file", "result": {"status": "success", "scope": "shared", "path": "a.txt", "start_line": 1, "end_line": 50}},
+        ),
+        Event(
+            seq_id=2, session_id="s1", wave_id=0, seat_id="seat_1",
+            event_type="TOOL_RESULT", visibility="PRIVATE", target_seats=[],
+            payload={"tool_name": "read_file", "result": {"status": "success", "scope": "shared", "path": "a.txt", "start_line": 1, "end_line": 0}},
+        ),
+    ]
+    assert 1 not in _find_superseded_read_seqs(evs, "seat_1")
+
+    # 4. Coordinator inspect_council blocks private-dir traversal & handles end_line=0 cleanly
+    with tempfile.TemporaryDirectory() as tmp:
+        ws_root = Path(tmp)
+        mgr = CouncilManager()
+        old_ws = mgr.workspaces_dir
+        mgr.workspaces_dir = ws_root
+        try:
+            rt = await mgr.create_council(
+                name="SecTest",
+                objective="Verify coordinator inspect_council path boundaries.",
+                seats=[{"id": "seat_1", "display_name": "S1", "provider": "mock", "model_id": "mock-fast", "role_brief": "Audit security boundaries."}],
+                budget_usd=1.0,
+            )
+            sid = rt.session_id
+            (rt.shared_dir / "sample.txt").write_text("line1\nline2\nline3\n", encoding="utf-8")
+            coord = ControlPlaneCoordinator(manager=mgr, provider_name="mock", model_id="mock-fast")
+
+            trav = await coord.inspect_council(
+                session_id=sid,
+                read_file={"scope": "private", "seat_id": "../../etc", "path": "passwd"},
+            )
+            assert "error" in (trav.get("file_preview") or {})
+
+            trav_filter = await coord.inspect_council(
+                session_id=sid,
+                seat_id="../shared",
+            )
+            assert "../shared" not in (trav_filter.get("seat_private_files") or {})
+
+            zero_end = await coord.inspect_council(
+                session_id=sid,
+                read_file={"scope": "shared", "path": "sample.txt", "start_line": 1, "end_line": 0},
+            )
+            assert zero_end["file_preview"]["content"] == ""
+            assert zero_end["file_preview"]["end_line"] == 0
+        finally:
+            await mgr.shutdown_all()
+            mgr.workspaces_dir = old_ws
+
+
+
 

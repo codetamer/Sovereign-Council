@@ -24,10 +24,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import difflib
+import fnmatch
 import hashlib
 import inspect
 import json
+import logging
 import os
+import posixpath
 import re
 import shlex
 import signal
@@ -36,6 +39,8 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -1037,8 +1042,16 @@ def _check_verification_freeze(
         return None
     try:
         data = json.loads(freeze_file.read_text(encoding="utf-8"))
-    except Exception:
+    except OSError:
         return None
+    except json.JSONDecodeError as exc:
+        logger.warning("Corrupt .verification_freeze.json at %s; failing closed: %s", freeze_file, exc)
+        return make_error_payload(
+            "FROZEN",
+            "Write blocked because .verification_freeze.json is unreadable/corrupt; ask Observer to reset verification_freeze.",
+            scope=scope,
+            path=rel_path,
+        )
     if not isinstance(data, dict) or not data.get("enabled"):
         return None
 
@@ -1047,13 +1060,19 @@ def _check_verification_freeze(
     if clean_seat in allowed_seats:
         return None
 
-    norm_rel = str(rel_path or "").strip().lstrip("/")
+    norm_rel = posixpath.normpath(str(rel_path or "").strip().lstrip("/")).removeprefix("./")
     if norm_rel.startswith("shared/"):
         norm_rel = norm_rel[len("shared/"):]
     allowed_paths = [str(p).strip().lstrip("/") for p in (data.get("allowed_paths") or []) if str(p).strip()]
     for pattern in allowed_paths:
         pat = pattern[len("shared/"):] if pattern.startswith("shared/") else pattern
-        if norm_rel == pat or norm_rel.startswith(pat.rstrip("/") + "/") or pat.endswith("*") and norm_rel.startswith(pat[:-1]):
+        pat = posixpath.normpath(pat).removeprefix("./")
+        if (
+            norm_rel == pat
+            or norm_rel.startswith(pat.rstrip("/") + "/")
+            or (pat.endswith("*") and norm_rel.startswith(pat[:-1]))
+            or fnmatch.fnmatch(norm_rel, pat)
+        ):
             return None
 
     reason = str(data.get("reason") or "Verification freeze is active on /shared/.").strip()

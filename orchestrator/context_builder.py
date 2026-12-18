@@ -600,8 +600,8 @@ def _find_superseded_read_seqs(
         if not rel:
             continue
         if t_name == "read_file":
-            s_line = int(t_res.get("start_line") or 1)
-            e_line = int(t_res.get("end_line") or 200)
+            s_line = int(t_res["start_line"]) if t_res.get("start_line") is not None else 1
+            e_line = int(t_res["end_line"]) if t_res.get("end_line") is not None else 200
             reads.append((ev.seq_id, scope, rel, s_line, e_line))
         elif t_name in ("write_file", "patch_file"):
             writes.append((ev.seq_id, scope, rel))

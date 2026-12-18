@@ -47,7 +47,7 @@ import xml.etree.ElementTree as ET
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, Set
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, unquote, urljoin
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, unquote, urljoin, quote as url_quote
 
 import httpx
 
@@ -141,8 +141,19 @@ async def _validate_public_url(
     def _is_permitted_self_stage() -> bool:
         if not allow_loopback or not allowed_loopback_stage_session:
             return False
-        raw_path = unquote(parsed.path or "/")
-        if ".." in raw_path.split("/"):
+        try:
+            stage_port = int(os.environ.get("COUNCIL_SERVER_PORT", "8090") or "8090")
+        except (TypeError, ValueError):
+            stage_port = 8090
+        if port != stage_port:
+            return False
+        raw_path = parsed.path or "/"
+        for _ in range(4):
+            decoded = unquote(raw_path)
+            if decoded == raw_path:
+                break
+            raw_path = decoded
+        if "\\" in raw_path or ".." in raw_path.split("/"):
             return False
         norm_path = posixpath.normpath(raw_path)
         stage_prefix = f"/stage/{allowed_loopback_stage_session}"
@@ -2393,7 +2404,7 @@ class MarketHandler:
         if pair:
             try:
                 with self._new_sync_client(timeout=6.0) as client:
-                    r = client.get(f"https://api.exchange.coinbase.com/products/{pair}/ticker")
+                    r = client.get(f"https://api.exchange.coinbase.com/products/{url_quote(pair, safe='-')}/ticker")
                     if r.status_code == 200:
                         data = r.json()
                         price = float(data.get("price") or 0.0)
@@ -2416,7 +2427,7 @@ class MarketHandler:
         try:
             with self._new_sync_client(timeout=6.0) as client:
                 r = client.get(
-                    f"https://query1.finance.yahoo.com/v8/finance/chart/{y_sym}",
+                    f"https://query1.finance.yahoo.com/v8/finance/chart/{url_quote(y_sym, safe='-.=^')}",
                     params={"interval": "1d", "range": "5d"},
                 )
                 if r.status_code == 200:
@@ -2471,7 +2482,7 @@ class MarketHandler:
                 try:
                     with self._new_sync_client(timeout=8.0) as client:
                         r = client.get(
-                            f"https://api.exchange.coinbase.com/products/{pair}/candles",
+                            f"https://api.exchange.coinbase.com/products/{url_quote(pair, safe='-')}/candles",
                             params={"granularity": gran},
                         )
                         if r.status_code == 200:
@@ -2500,7 +2511,7 @@ class MarketHandler:
             try:
                 with self._new_sync_client(timeout=8.0) as client:
                     r = client.get(
-                        f"https://query1.finance.yahoo.com/v8/finance/chart/{y_sym}",
+                        f"https://query1.finance.yahoo.com/v8/finance/chart/{url_quote(y_sym, safe='-.=^')}",
                         params={"interval": y_interval, "range": y_range},
                     )
                     if r.status_code == 200:
@@ -2580,7 +2591,7 @@ class MarketHandler:
                 try:
                     with self._new_sync_client(timeout=6.0) as client:
                         r = client.get(
-                            f"https://api.exchange.coinbase.com/products/{pair}/book",
+                            f"https://api.exchange.coinbase.com/products/{url_quote(pair, safe='-')}/book",
                             params={"level": 2},
                         )
                         if r.status_code == 200:
