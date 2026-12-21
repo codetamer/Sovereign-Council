@@ -260,6 +260,7 @@ def test_post_api_sessions_init_system_note_uses_wave_0(tmp_path: Path, monkeypa
         json={
             "title": "Wave 0 Check",
             "objective": "Verify initial system note uses wave zero.",
+            "lifecycle_mode": "mission",
             "seats": [
                 {
                     "id": "alpha",

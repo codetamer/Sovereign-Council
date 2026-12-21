@@ -548,6 +548,15 @@ export function handleSessionWsMessage(msg) {
       chrome.updateCoordinatorIdentityUI();
       break;
 
+    case "MILESTONE_CARD":
+      chrome.renderMilestoneCard(msg);
+      showToast(
+        `${msg.signal_type === "READY_FOR_REVIEW" ? "Review ready" : "Milestone"}: ${msg.label || msg.git_tag || "checkpoint"}`,
+        "info",
+        3500
+      );
+      break;
+
     case "ERROR":
       showToast(msg.message || "WebSocket error", "error");
       break;
@@ -623,6 +632,10 @@ export function handleCoordinatorWsMessage(msg) {
       chrome.updateCoordinatorIdentityUI();
       break;
 
+    case "MILESTONE_CARD":
+      chrome.renderMilestoneCard(msg);
+      break;
+
     case "ERROR":
       showToast(msg.message || "Coordinator WebSocket error", "error");
       break;
@@ -665,6 +678,7 @@ registerActions({
   renderMutationBadge: chrome.renderMutationBadge,
   renderAssistancePetition: chrome.renderAssistancePetition,
   renderHandoffCard: chrome.renderHandoffCard,
+  renderMilestoneCard: chrome.renderMilestoneCard,
   syncHandoffCardsStatus: chrome.syncHandoffCardsStatus,
   openMindDrawer: chrome.openMindDrawer,
   closeMindDrawer: chrome.closeMindDrawer,

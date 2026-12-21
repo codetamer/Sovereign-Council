@@ -174,6 +174,15 @@
           <div class="studio-card-topbar">
             <span class="studio-card-label">Council Brief &amp; Objective</span>
             <div class="studio-topbar-controls">
+              <div class="studio-thinking-control" title="Council lifecycle mode (Coordinator picks optimal mode if left on Auto)">
+                <label for="studio-lifecycle-select">Mode</label>
+                <select id="studio-lifecycle-select" class="form-input studio-thinking-select">
+                  <option value="" selected>Coordinator Picks</option>
+                  <option value="mission">Mission</option>
+                  <option value="continuous">Continuous</option>
+                  <option value="bounded">Bounded</option>
+                </select>
+              </div>
               <div class="studio-thinking-control" title="Reasoning depth for council models">
                 <label for="studio-thinking-select">Thinking</label>
                 <select id="studio-thinking-select" class="form-input studio-thinking-select">
@@ -664,6 +673,22 @@
         <div class="form-group">
           <label for="new-session-objective">Objective</label>
           <textarea id="new-session-objective" class="form-input" rows="3">Collaborate autonomously to analyze inputs, produce verified solutions, co-code in /shared/, and verify results.</textarea>
+        </div>
+        <div class="form-group">
+          <label for="new-session-lifecycle">Lifecycle Mode <span class="dim">(required — no static default)</span></label>
+          <select id="new-session-lifecycle" class="form-input">
+            <option value="" selected disabled>Choose lifecycle mode…</option>
+            <option value="mission">Mission — finishable build/audit (Idle &amp; Synced + Review)</option>
+            <option value="continuous">Continuous — open-ended (never auto-closes, cycle caps optional)</option>
+            <option value="bounded">Bounded — timeboxed exploration/debate (Synthesis on cap)</option>
+          </select>
+        </div>
+        <div class="form-group" id="new-session-caps-row" hidden>
+          <label for="new-session-max-waves">Max Waves / Per-Cycle Waves &amp; Cycle Budget ($ USD)</label>
+          <div style="display:flex; gap:8px;">
+            <input type="number" id="new-session-max-waves" class="form-input mono-num" placeholder="Max waves (e.g. 6)" min="1" step="1" />
+            <input type="number" id="new-session-cycle-budget" class="form-input mono-num" placeholder="Cycle $ cap" min="0.1" step="0.5" />
+          </div>
         </div>
         <div class="form-group">
           <label for="new-session-budget">Budget Cap ($ USD)</label>

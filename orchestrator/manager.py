@@ -41,6 +41,8 @@ from orchestrator.mcp_gateway import mcp_gateway
 from orchestrator.providers import normalize_thinking_level
 from orchestrator.sandbox import SandboxRunner
 from orchestrator.storage import (
+    validate_lifecycle_config,
+    normalize_lifecycle_mode,
     AsyncStorage,
     EventRecord,
     SeatRecord,
@@ -329,12 +331,23 @@ class CouncilManager:
         session_id: Optional[str] = None,
         config: Optional[Dict[str, Any]] = None,
         start_immediately: bool = True,
+        lifecycle_mode: Optional[str] = None,
+        max_waves: Optional[int] = None,
+        max_waves_per_cycle: Optional[int] = None,
+        cycle_budget_usd: Optional[float] = None,
     ) -> CouncilRuntime:
         """Provision and instantiate a new sovereign council session.
 
         Provisions /shared/ and /private/ subdirectories, initializes Git tracking,
         creates the SQLite WAL database, opens Unix IPC sockets, and boots the engine.
         """
+        lifecycle_cfg = validate_lifecycle_config(
+            lifecycle_mode,
+            max_waves=max_waves,
+            cycle_budget_usd=cycle_budget_usd,
+            max_waves_per_cycle=max_waves_per_cycle,
+            require_mode=True,
+        )
         async with self._lock:
             if session_id is not None:
                 sid = validate_safe_identifier(session_id, "session_id")
@@ -450,6 +463,10 @@ class CouncilManager:
                 budget_limit_usd=float(budget_usd),
                 status=initial_status,
                 auto_close_on_handoff=1 if auto_close_on_handoff else 0,
+                lifecycle_mode=lifecycle_cfg["lifecycle_mode"],
+                max_waves=lifecycle_cfg["max_waves"],
+                max_waves_per_cycle=lifecycle_cfg["max_waves_per_cycle"],
+                cycle_budget_usd=lifecycle_cfg["cycle_budget_usd"],
             )
 
             # 5. Provision IPC Broker & Sockets
@@ -628,6 +645,10 @@ class CouncilManager:
                     "auto_close_on_handoff": bool(
                         runtime.metadata.get("auto_close_on_handoff", False)
                     ),
+                    "lifecycle_mode": getattr(sess, "lifecycle_mode", None),
+                    "max_waves": getattr(sess, "max_waves", None),
+                    "max_waves_per_cycle": getattr(sess, "max_waves_per_cycle", None),
+                    "cycle_budget_usd": getattr(sess, "cycle_budget_usd", None),
                     "created_at": runtime.metadata.get("created_at", ""),
                 })
             except Exception as e:
@@ -1692,6 +1713,27 @@ class CouncilManager:
             new_auto_close = bool(updates["auto_close_on_handoff"])
             runtime.metadata["auto_close_on_handoff"] = new_auto_close
 
+        new_lifecycle_mode: Optional[str] = None
+        new_max_waves: Optional[int] = None
+        new_max_waves_per_cycle: Optional[int] = None
+        new_cycle_budget: Optional[float] = None
+        if any(k in updates for k in ("lifecycle_mode", "max_waves", "max_waves_per_cycle", "cycle_budget_usd")):
+            eff_mode = updates.get("lifecycle_mode") if "lifecycle_mode" in updates and updates["lifecycle_mode"] is not None else getattr(sess, "lifecycle_mode", None)
+            eff_mw = updates.get("max_waves") if "max_waves" in updates else getattr(sess, "max_waves", None)
+            eff_mwc = updates.get("max_waves_per_cycle") if "max_waves_per_cycle" in updates else getattr(sess, "max_waves_per_cycle", None)
+            eff_cb = updates.get("cycle_budget_usd") if "cycle_budget_usd" in updates else getattr(sess, "cycle_budget_usd", None)
+            lc = validate_lifecycle_config(
+                eff_mode,
+                max_waves=eff_mw,
+                max_waves_per_cycle=eff_mwc,
+                cycle_budget_usd=eff_cb,
+                require_mode=False,
+            )
+            new_lifecycle_mode = lc["lifecycle_mode"] if "lifecycle_mode" in updates else None
+            new_max_waves = lc["max_waves"] if "max_waves" in updates else None
+            new_max_waves_per_cycle = lc["max_waves_per_cycle"] if "max_waves_per_cycle" in updates else None
+            new_cycle_budget = lc["cycle_budget_usd"] if "cycle_budget_usd" in updates else None
+
         if "verification_freeze" in updates and updates["verification_freeze"] is not None:
             vf = updates["verification_freeze"]
             vf_dict = dict(vf) if isinstance(vf, dict) else {"enabled": bool(vf)}
@@ -1713,6 +1755,10 @@ class CouncilManager:
             objective=new_objective,
             config=sess_cfg,
             auto_close_on_handoff=new_auto_close,
+            lifecycle_mode=new_lifecycle_mode,
+            max_waves=new_max_waves,
+            max_waves_per_cycle=new_max_waves_per_cycle,
+            cycle_budget_usd=new_cycle_budget,
         )
         runtime.metadata["config"] = sess_cfg
         if hasattr(runtime.ipc_broker, "update_session_config"):
@@ -1762,6 +1808,10 @@ class CouncilManager:
                 payload={"message": note_msg, "action": "update_objective"},
             )
 
+        eff_lm = new_lifecycle_mode if new_lifecycle_mode is not None else getattr(sess, "lifecycle_mode", None)
+        eff_mw = new_max_waves if "max_waves" in updates else getattr(sess, "max_waves", None)
+        eff_mwc = new_max_waves_per_cycle if "max_waves_per_cycle" in updates else getattr(sess, "max_waves_per_cycle", None)
+        eff_cb = new_cycle_budget if "cycle_budget_usd" in updates else getattr(sess, "cycle_budget_usd", None)
         self._broadcast_event(session_id, {
             "type": "SESSION_CONFIG_UPDATED",
             "session_id": session_id,
@@ -1770,6 +1820,10 @@ class CouncilManager:
             "title": new_title if new_title is not None else runtime.name,
             "objective": new_objective if new_objective is not None else runtime.objective,
             "auto_close_on_handoff": new_auto_close if new_auto_close is not None else bool(getattr(sess, "auto_close_on_handoff", False)),
+            "lifecycle_mode": eff_lm,
+            "max_waves": eff_mw,
+            "max_waves_per_cycle": eff_mwc,
+            "cycle_budget_usd": eff_cb,
             "config": sess_cfg,
         })
         return {
@@ -1777,6 +1831,10 @@ class CouncilManager:
             "session_id": session_id,
             "title": new_title if new_title is not None else runtime.name,
             "objective": new_objective if new_objective is not None else runtime.objective,
+            "lifecycle_mode": eff_lm,
+            "max_waves": eff_mw,
+            "max_waves_per_cycle": eff_mwc,
+            "cycle_budget_usd": eff_cb,
             "auto_close_on_handoff": new_auto_close if new_auto_close is not None else bool(getattr(sess, "auto_close_on_handoff", False)),
             "config": sess_cfg,
         }
@@ -2124,6 +2182,51 @@ class CouncilManager:
             "woken_seats": targets,
             "skipped_seats": skipped,
         }
+
+    async def generate_handoff_now(
+        self,
+        session_id: str,
+        *,
+        mark_awaiting_review: bool = False,
+        reason: str = "observer_requested",
+    ) -> Dict[str, Any]:
+        """Generate a read-only Executive Handoff / Synthesis Card on demand (works from QUIET_PARKED)."""
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+
+        from orchestrator.coordinator import ExecutiveHandoffGenerator
+        generator = ExecutiveHandoffGenerator()
+        sess = await runtime.storage.get_session(session_id)
+        cur_status = "AWAITING_REVIEW" if mark_awaiting_review else (getattr(sess, "status", "QUIET_PARKED") if sess else "QUIET_PARKED")
+        card_obj = await generator.generate_handoff(
+            session_id=session_id,
+            workspace_dir=runtime.workspace_dir,
+            storage=runtime.storage,
+            git_ledger=runtime.git_ledger,
+            objective=getattr(sess, "objective", "") if sess else runtime.objective,
+            budget_usd=float(getattr(sess, "budget_limit_usd", runtime.budget_usd) if sess else runtime.budget_usd),
+            status=cur_status,
+        )
+        card = card_obj.to_dict() if hasattr(card_obj, "to_dict") else dict(card_obj)
+        card["reason"] = reason
+
+        if mark_awaiting_review:
+            await runtime.storage.update_session_status("AWAITING_REVIEW", session_id=session_id)
+            card["status"] = "AWAITING_REVIEW"
+            self._broadcast_event(session_id, {
+                "type": "SESSION_STATUS",
+                "session_id": session_id,
+                "status": "AWAITING_REVIEW",
+                "reason": reason,
+            })
+
+        self._broadcast_event(session_id, {
+            "type": "HANDOFF_CARD",
+            "session_id": session_id,
+            "handoff": card,
+        })
+        return card
 
     async def delete_shared_file(self, session_id: str, filename: str) -> Dict[str, Any]:
         """Delete a file inside /shared/ and commit removal with OBSERVER_DATA attribution."""

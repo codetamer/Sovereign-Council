@@ -129,6 +129,7 @@ async def test_sovereignty_linter(v21_env):
     ]
     with pytest.raises(ValueError) as excinfo:
         await coordinator.create_council(
+            lifecycle_mode="mission",
             name="Micromanaged Council",
             objective="Step 1: Write code. Step 2: Test code.",
             seats=bad_seats,
@@ -150,6 +151,7 @@ async def test_sovereignty_linter(v21_env):
         "capable of sustaining 5,000 transactions per second under network partitions."
     )
     result = await coordinator.create_council(
+        lifecycle_mode="mission",
         name="Sovereign Consensus Arena",
         objective=clean_objective,
         budget_usd=15.0,
@@ -210,6 +212,7 @@ async def test_multi_council_isolation(v21_env):
 
     r_alpha, r_beta = await asyncio.gather(
         manager.create_council(
+            lifecycle_mode="mission",
             name="Council Alpha",
             objective="Develop autonomous trading algorithm Alpha",
             budget_usd=10.0,
@@ -218,6 +221,7 @@ async def test_multi_council_isolation(v21_env):
             start_immediately=False,
         ),
         manager.create_council(
+            lifecycle_mode="mission",
             name="Council Beta",
             objective="Formulate formal verification proof Beta",
             budget_usd=20.0,
@@ -308,6 +312,7 @@ async def test_hot_add_isolation_and_onboarding(v21_env):
         {"id": "seat_2", "display_name": "Analyst Two", "provider": "mock", "model_id": "mock-v1", "role_brief": "Empirical analyst"},
     ]
     runtime = await manager.create_council(
+        lifecycle_mode="mission",
         name="Hot Add Isolation Council",
         objective="Co-design resilient consensus model",
         budget_usd=10.0,
@@ -436,6 +441,7 @@ async def test_hot_remove_cutoff_and_bounce(v21_env):
         {"id": "seat_3", "display_name": "Seat Three", "provider": "mock", "model_id": "mock-v1", "role_brief": "Verification"},
     ]
     runtime = await manager.create_council(
+        lifecycle_mode="mission",
         name="Hot Remove Council",
         objective="Co-author utility library",
         budget_usd=10.0,
@@ -545,6 +551,7 @@ async def test_closing_window_veto(v21_env):
         {"id": "seat_2", "display_name": "Skeptic Seat", "provider": "mock", "model_id": "mock-v1", "role_brief": "Skeptic verifier"},
     ]
     runtime = await manager.create_council(
+        lifecycle_mode="mission",
         name="Veto Verification Council",
         objective="Reach formal consensus invariant",
         budget_usd=10.0,
@@ -566,13 +573,13 @@ async def test_closing_window_veto(v21_env):
 
     coordinator.handle_council_handoff = counting_handoff
 
-    # 1. Seat 1 calls signal_coordinator("OBJECTIVE_COMPLETE")
-    res1 = await runtime.engine.signal_coordinator(
+    # 1. Legacy closing window handler (direct call for pre-v2.4 compatibility)
+    res1 = await runtime.engine._handle_objective_complete(
         session_id=sid,
         seat_id="seat_1",
-        signal_type="OBJECTIVE_COMPLETE",
         summary="Invariant proof delivered in /shared/proof.lean",
         artifact_paths=["proof.lean"],
+        wave_id=runtime.engine._current_wave_ids.get(sid, 0),
     )
     assert res1["status"] == "success"
     assert res1["signal_type"] == "OBJECTIVE_COMPLETE"
@@ -638,6 +645,7 @@ async def test_uncontested_handoff_and_debrief(v21_env):
         {"id": "seat_2", "display_name": "Validator Seat", "provider": "mock", "model_id": "mock-v1", "role_brief": "Validation and testing"},
     ]
     runtime = await manager.create_council(
+        lifecycle_mode="mission",
         name="Handoff Debrief Council",
         objective="Deliver verified neural net inference module",
         budget_usd=15.0,
@@ -664,13 +672,13 @@ async def test_uncontested_handoff_and_debrief(v21_env):
 
     runtime.engine.handoff_callback = on_handoff
 
-    # 2. Seat 1 calls signal_coordinator("OBJECTIVE_COMPLETE")
-    res1 = await runtime.engine.signal_coordinator(
+    # 2. Legacy closing window handler (direct call for pre-v2.4 compatibility)
+    res1 = await runtime.engine._handle_objective_complete(
         session_id=sid,
         seat_id="seat_1",
-        signal_type="OBJECTIVE_COMPLETE",
         summary="Inference engine verified and committed to /shared/inference_engine.py",
         artifact_paths=["inference_engine.py"],
+        wave_id=runtime.engine._current_wave_ids.get(sid, 0),
     )
     assert res1["status"] == "success"
 

@@ -164,6 +164,7 @@ async def test_executive_handoff_generator(coordinator_env):
     # 1. Create a council
     session_id = "sess_handoff_test"
     runtime = await manager.create_council(
+        lifecycle_mode="mission",
         name="Handoff Test Council",
         objective="Verify multi-agent code generation and produce game deliverables.",
         budget_usd=15.0,
@@ -246,6 +247,7 @@ async def test_coordinator_tools_execution(coordinator_env):
     # Tool 2: create_council (rejected with micromanagement)
     with pytest.raises(ValueError):
         await coordinator.create_council(
+            lifecycle_mode="mission",
             name="Bad Council",
             objective="Step 1: Seat 1 analyzes. Step 2: Seat 2 agrees.",
             budget_usd=5.0,
@@ -262,6 +264,7 @@ async def test_coordinator_tools_execution(coordinator_env):
 
     # Tool 2: create_council (valid)
     created = await coordinator.create_council(
+        lifecycle_mode="mission",
         name="Valid Autonomous Council",
         objective="Develop a high-throughput transaction router in /workspace/shared/router.py",
         budget_usd=8.0,
@@ -454,6 +457,7 @@ async def test_starting_coordinator_single_mission_casting_and_dormancy(coordina
                                     "role_brief": "Evaluates Greeks sensitivity calculations and integrates architectural trade-offs into concise documentation. Ensures deliverables remain cohesive, well-typed, and free of hidden side effects.",
                                 },
                             ],
+                            "lifecycle_mode": "mission",
                         },
                     )
                 ],
@@ -506,6 +510,7 @@ async def test_coordinator_embedded_tool_call_and_minor_slip_sanitization(coordi
 
     # 1. Direct create_council auto-strips minor consensus slip when rich epistemic content remains
     clean_res = await coordinator.create_council(
+        lifecycle_mode="mission",
         name="Auto-Sanitized Council",
         objective=(
             "Design and benchmark a lock-free ring buffer in Python with reproducible throughput metrics in /workspace/shared/ring.py. "
@@ -572,6 +577,7 @@ async def test_coordinator_embedded_tool_call_and_minor_slip_sanitization(coordi
                             "raw": json.dumps({
                                 "name": "Embedded Coerced Council",
                                 "objective": "Build a deterministic JSON schema validator in /workspace/shared/schema.py with unit tests.",
+                                "lifecycle_mode": "mission",
                                 "seats": json.dumps([
                                     {
                                         "display_name": "Schema Engineer",

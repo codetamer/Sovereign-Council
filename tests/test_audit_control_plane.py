@@ -113,6 +113,7 @@ async def test_handoff_generator_naive_datetime_and_string_payload(audit_env):
     _, ws_dir, _, manager, coordinator = audit_env
 
     runtime = await manager.create_council(
+        lifecycle_mode="mission",
         name="Handoff Council",
         objective="Analyze edge cases.",
         seats=[{"id": "seat_1", "display_name": "Seat 1"}],
@@ -168,6 +169,7 @@ async def test_coordinator_tools_and_multi_tool_message_bundling(audit_env):
 
     # 2. create_council tool
     c_res = await coordinator.create_council(
+        lifecycle_mode="mission",
         name="Tool Council",
         objective="Solve equations.",
         seats=[{"id": "seat_1", "display_name": "Seat 1", "provider": "mock", "model_id": "m1", "role_brief": "Role 1"}],
@@ -208,6 +210,7 @@ async def test_council_manager_security_and_initial_files(audit_env):
 
     # 1. Path traversal in drop_data_file
     runtime = await manager.create_council(
+        lifecycle_mode="mission",
         name="Secure Council",
         objective="Test security boundaries.",
         seats=[{"id": "s1", "display_name": "S1"}],
@@ -221,6 +224,7 @@ async def test_council_manager_security_and_initial_files(audit_env):
 
     # 2. initial_files with 'shared/' prefix properly un-nested
     runtime_files = await manager.create_council(
+        lifecycle_mode="mission",
         name="Files Council",
         objective="Verify starter files.",
         seats=[{"id": "s1", "display_name": "S1"}],
@@ -246,6 +250,7 @@ async def test_recovery_wires_manager_and_ipc_broker(audit_env):
     base_dir, ws_dir, _, manager1, _ = audit_env
 
     runtime1 = await manager1.create_council(
+        lifecycle_mode="mission",
         name="Recovery Council",
         objective="Verify full recovery fidelity.",
         seats=[
@@ -312,6 +317,7 @@ async def test_coordinator_async_storage_history_and_dormancy(audit_env):
     _, ws_dir, _, manager, coordinator = audit_env
 
     runtime = await manager.create_council(
+        lifecycle_mode="mission",
         name="Async History Council",
         objective="Verify storage retrieval.",
         seats=[{"id": "s1", "display_name": "S1"}],
@@ -340,6 +346,7 @@ async def test_handoff_generator_datetime_object_and_cost_summary(audit_env):
     _, ws_dir, _, manager, _ = audit_env
 
     runtime = await manager.create_council(
+        lifecycle_mode="mission",
         name="Datetime Council",
         objective="Test datetime resilience.",
         seats=[{"id": "s1", "display_name": "S1"}],
@@ -363,6 +370,7 @@ async def test_council_manager_control_actions_extended(audit_env):
     _, ws_dir, _, manager, coordinator = audit_env
 
     runtime = await manager.create_council(
+        lifecycle_mode="mission",
         name="Control Council",
         objective="Test administrative actions.",
         seats=[{"id": "s1", "display_name": "S1"}],
@@ -402,6 +410,7 @@ async def test_create_council_enriched_seat_metadata_audit(audit_env):
     assert "arenas" in catalog
 
     created = await coordinator.create_council(
+        lifecycle_mode="mission",
         name="Audit Enriched Council",
         objective="Design and verify a deterministic order matching engine in /workspace/shared/matcher.py.",
         budget_usd=10.0,
@@ -519,6 +528,7 @@ async def test_starting_coordinator_casting_and_ironclad_dormancy_audit(audit_en
                                     "role_brief": "Authors automated pytest property tests and verifies deterministic replay across /workspace/shared/test_ledger.py.",
                                 },
                             ],
+                            "lifecycle_mode": "mission",
                         },
                     )
                 ],

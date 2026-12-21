@@ -34,6 +34,7 @@ async def test_council_manager_create_and_isolation(manager_workspace):
     ]
 
     r1 = await mgr.create_council(
+        lifecycle_mode="mission",
         name="Council One",
         objective="Build web canvas v1",
         budget_usd=5.0,
@@ -50,6 +51,7 @@ async def test_council_manager_create_and_isolation(manager_workspace):
     ]
 
     r2 = await mgr.create_council(
+        lifecycle_mode="mission",
         name="Council Two",
         objective="Audit security protocols",
         budget_usd=15.0,
@@ -101,6 +103,7 @@ async def test_hot_add_and_remove_seat(manager_workspace):
     mgr = CouncilManager(base_dir=base_dir, workspaces_dir=ws_dir)
 
     r = await mgr.create_council(
+        lifecycle_mode="mission",
         name="Dynamic Council",
         objective="Test dynamic membership",
         budget_usd=10.0,
@@ -163,6 +166,7 @@ async def test_drop_data_file_and_git_commit(manager_workspace):
     mgr = CouncilManager(base_dir=base_dir, workspaces_dir=ws_dir)
 
     r = await mgr.create_council(
+        lifecycle_mode="mission",
         name="Data Injection Council",
         objective="Ingest external market data",
         session_id="sess_data_drop",
@@ -205,6 +209,7 @@ async def test_control_council_actions(manager_workspace):
     mgr = CouncilManager(base_dir=base_dir, workspaces_dir=ws_dir)
 
     r = await mgr.create_council(
+        lifecycle_mode="mission",
         name="Control Council",
         objective="Test control actions",
         budget_usd=10.0,
@@ -242,6 +247,7 @@ async def test_end_council_graceful_and_immediate(manager_workspace):
     mgr = CouncilManager(base_dir=base_dir, workspaces_dir=ws_dir)
 
     r1 = await mgr.create_council(
+        lifecycle_mode="mission",
         name="Council Graceful",
         objective="Graceful teardown test",
         initial_files={"output.txt": "Final deliverables."},
@@ -258,6 +264,7 @@ async def test_end_council_graceful_and_immediate(manager_workspace):
     assert not any(r1.run_dir.glob("*.sock"))
 
     r2 = await mgr.create_council(
+        lifecycle_mode="mission",
         name="Council Immediate",
         objective="Immediate teardown test",
         session_id="sess_immediate",
@@ -276,6 +283,7 @@ async def test_startup_recovery(manager_workspace):
     mgr1 = CouncilManager(base_dir=base_dir, workspaces_dir=ws_dir)
 
     await mgr1.create_council(
+        lifecycle_mode="mission",
         name="Persistent Council",
         objective="Survive restart",
         seats=[{"id": "seat_pers", "display_name": "Persistent Seat"}],

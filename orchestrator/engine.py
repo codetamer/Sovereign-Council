@@ -523,6 +523,19 @@ class CouncilEngine:
             return False
 
         current_cost = float(getattr(session, "total_cost_usd", 0.0) or 0.0)
+        # Reset cycle window when waking from QUIET_PARKED
+        if prev_status == "QUIET_PARKED":
+            cur_w = self._current_wave_ids.get(session_id, 0)
+            if hasattr(self.storage, "update_session"):
+                try:
+                    await self._storage_call(
+                        self.storage.update_session,
+                        session_id=session_id,
+                        cycle_start_wave=cur_w,
+                        cycle_start_cost_usd=current_cost,
+                    )
+                except Exception as exc:
+                    logger.debug(f"Could not reset cycle counters for {session_id}: {exc}")
         budget_limit = float(getattr(session, "budget_limit_usd", 10.0) or 0.0)
         if not self.watchdog.check_budget_limit(current_cost, budget_limit):
             if session_id in self._pause_events:
@@ -628,6 +641,19 @@ class CouncilEngine:
             return
 
         current_cost = float(getattr(session, "total_cost_usd", 0.0) or 0.0)
+        # Reset cycle window when waking from QUIET_PARKED
+        if prev_status == "QUIET_PARKED":
+            cur_w = self._current_wave_ids.get(session_id, 0)
+            if hasattr(self.storage, "update_session"):
+                try:
+                    await self._storage_call(
+                        self.storage.update_session,
+                        session_id=session_id,
+                        cycle_start_wave=cur_w,
+                        cycle_start_cost_usd=current_cost,
+                    )
+                except Exception as exc:
+                    logger.debug(f"Could not reset cycle counters for {session_id}: {exc}")
         budget_limit = float(getattr(session, "budget_limit_usd", 10.0) or 0.0)
         if not self.watchdog.check_budget_limit(current_cost, budget_limit):
             if prev_status != "BUDGET_PAUSED":
@@ -2060,93 +2086,35 @@ class CouncilEngine:
                         turn_ended = True
                         turn_terminating_tool_ran = True
 
-                    # E. Upward Handoff Primitive via signal_coordinator()
+                    # E. Non-blocking Checkpoint, Review & Assistance Primitive via signal_coordinator()
                     elif tname == "signal_coordinator":
-                        sig_type = str(targs.get("signal_type", "OBJECTIVE_COMPLETE") or "OBJECTIVE_COMPLETE")
+                        sig_type = str(targs.get("signal_type", "MILESTONE_READY") or "MILESTONE_READY")
                         summary = str(targs.get("summary", "") or "")
+                        label = str(targs.get("label", "") or "")
                         artifacts = targs.get("artifact_paths", [])
                         if not isinstance(artifacts, list):
                             artifacts = []
 
-                        if sig_type in ("OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE"):
-                            res = await self._handle_objective_complete(
+                        res = await self._dispatch_signal_coordinator(
+                            session_id=session_id,
+                            seat_id=seat_id,
+                            signal_type=sig_type,
+                            summary=summary,
+                            artifact_paths=artifacts,
+                            label=label,
+                            wave_id=wave_id,
+                            step_cost_kwargs=_peek_step_cost_kwargs(),
+                        )
+                        if res.get("event_logged"):
+                            _mark_step_cost_logged()
+                            await self._log_event(
                                 session_id=session_id,
-                                seat_id=seat_id,
-                                summary=summary,
-                                artifact_paths=artifacts,
                                 wave_id=wave_id,
-                                signal_type=sig_type,
-                                step_cost_kwargs=_peek_step_cost_kwargs(),
-                            )
-                            if res.get("status") != "success":
-                                await self._log_event(
-                                    session_id=session_id,
-                                    wave_id=wave_id,
-                                    seat_id=seat_id,
-                                    event_type="TOOL_RESULT",
-                                    visibility="PRIVATE",
-                                    payload={"tool_name": tname, "result": res},
-                                    **_consume_step_cost_kwargs(),
-                                )
-                            else:
-                                _mark_step_cost_logged()
-                            turn_ended = True
-                            turn_terminating_tool_ran = True
-
-                        elif sig_type == "OBJECT_TO_CLOSE":
-                            res = await self._handle_object_to_close(
-                                session_id=session_id,
                                 seat_id=seat_id,
-                                summary=summary,
-                                wave_id=wave_id,
-                                step_cost_kwargs=_peek_step_cost_kwargs(),
+                                event_type="TOOL_RESULT",
+                                visibility="PRIVATE",
+                                payload={"tool_name": tname, "result": res},
                             )
-                            if res.get("status") != "success":
-                                await self._log_event(
-                                    session_id=session_id,
-                                    wave_id=wave_id,
-                                    seat_id=seat_id,
-                                    event_type="TOOL_RESULT",
-                                    visibility="PRIVATE",
-                                    payload={"tool_name": tname, "result": res},
-                                    **_consume_step_cost_kwargs(),
-                                )
-                            else:
-                                _mark_step_cost_logged()
-                            turn_ended = True
-                            turn_terminating_tool_ran = True
-
-                        elif sig_type == "REQUEST_ASSISTANCE":
-                            res = await self._handle_request_assistance(
-                                session_id=session_id,
-                                seat_id=seat_id,
-                                summary=summary,
-                                artifact_paths=artifacts,
-                                wave_id=wave_id,
-                                step_cost_kwargs=_peek_step_cost_kwargs(),
-                            )
-                            if res.get("status") == "success":
-                                _mark_step_cost_logged()
-                                await self._log_event(
-                                    session_id=session_id,
-                                    wave_id=wave_id,
-                                    seat_id=seat_id,
-                                    event_type="TOOL_RESULT",
-                                    visibility="PRIVATE",
-                                    payload={"tool_name": tname, "result": res},
-                                )
-                            else:
-                                await self._log_event(
-                                    session_id=session_id,
-                                    wave_id=wave_id,
-                                    seat_id=seat_id,
-                                    event_type="TOOL_RESULT",
-                                    visibility="PRIVATE",
-                                    payload={"tool_name": tname, "result": res},
-                                    **_consume_step_cost_kwargs(),
-                                )
-                            # Non-blocking: continues scratchpad burst
-
                         else:
                             await self._log_event(
                                 session_id=session_id,
@@ -2154,16 +2122,12 @@ class CouncilEngine:
                                 seat_id=seat_id,
                                 event_type="TOOL_RESULT",
                                 visibility="PRIVATE",
-                                payload={
-                                    "tool_name": tname,
-                                    "result": {
-                                        "status": "error",
-                                        "code": "INVALID_SIGNAL_TYPE",
-                                        "message": f"Unknown signal_type '{sig_type}'. Expected OBJECTIVE_COMPLETE, AGREE_TO_CLOSE, OBJECT_TO_CLOSE, or REQUEST_ASSISTANCE.",
-                                    },
-                                },
+                                payload={"tool_name": tname, "result": res},
                                 **_consume_step_cost_kwargs(),
                             )
+                        if res.get("end_turn"):
+                            turn_ended = True
+                            turn_terminating_tool_ran = True
 
                     # F. Workspace & Compute Tools (list_files, read_file, write_file, patch_file, git_inspect, run_command, inspect_image, discover_tools)
                     else:
@@ -2455,67 +2419,27 @@ class CouncilEngine:
                                         **_consume_wrap_cost(),
                                     )
                         elif tc.name == "signal_coordinator":
-                            sig_type = str(targs.get("signal_type", "OBJECTIVE_COMPLETE") or "OBJECTIVE_COMPLETE")
+                            sig_type = str(targs.get("signal_type", "MILESTONE_READY") or "MILESTONE_READY")
                             summary = str(targs.get("summary", "") or "")
+                            label = str(targs.get("label", "") or "")
                             artifacts = targs.get("artifact_paths", [])
                             if not isinstance(artifacts, list):
                                 artifacts = []
-                            if sig_type in ("OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE"):
-                                s_res = await self._handle_objective_complete(
-                                    session_id=session_id,
-                                    seat_id=seat_id,
-                                    summary=summary,
-                                    artifact_paths=artifacts,
-                                    wave_id=wave_id,
-                                    signal_type=sig_type,
-                                    step_cost_kwargs=_peek_wrap_cost(),
-                                )
+                            s_res = await self._dispatch_signal_coordinator(
+                                session_id=session_id,
+                                seat_id=seat_id,
+                                signal_type=sig_type,
+                                summary=summary,
+                                artifact_paths=artifacts,
+                                label=label,
+                                wave_id=wave_id,
+                                step_cost_kwargs=_peek_wrap_cost(),
+                            )
+                            if s_res.get("event_logged"):
+                                _mark_wrap_cost_logged()
                                 if s_res.get("status") == "success":
-                                    _mark_wrap_cost_logged()
                                     wrap_posted = True
-                                else:
-                                    await self._log_event(
-                                        session_id=session_id,
-                                        wave_id=wave_id,
-                                        seat_id=seat_id,
-                                        event_type="TOOL_RESULT",
-                                        visibility="PRIVATE",
-                                        payload={"tool_name": "signal_coordinator", "result": s_res},
-                                        **_consume_wrap_cost(),
-                                    )
-                            elif sig_type == "OBJECT_TO_CLOSE":
-                                s_res = await self._handle_object_to_close(
-                                    session_id=session_id,
-                                    seat_id=seat_id,
-                                    summary=summary,
-                                    wave_id=wave_id,
-                                    step_cost_kwargs=_peek_wrap_cost(),
-                                )
-                                if s_res.get("status") == "success":
-                                    _mark_wrap_cost_logged()
-                                    wrap_posted = True
-                                else:
-                                    await self._log_event(
-                                        session_id=session_id,
-                                        wave_id=wave_id,
-                                        seat_id=seat_id,
-                                        event_type="TOOL_RESULT",
-                                        visibility="PRIVATE",
-                                        payload={"tool_name": "signal_coordinator", "result": s_res},
-                                        **_consume_wrap_cost(),
-                                    )
-                            elif sig_type == "REQUEST_ASSISTANCE":
-                                s_res = await self._handle_request_assistance(
-                                    session_id=session_id,
-                                    seat_id=seat_id,
-                                    summary=summary,
-                                    artifact_paths=artifacts,
-                                    wave_id=wave_id,
-                                    step_cost_kwargs=_peek_wrap_cost(),
-                                )
-                                if s_res.get("status") == "success":
-                                    _mark_wrap_cost_logged()
-                                    wrap_posted = True
+                            else:
                                 await self._log_event(
                                     session_id=session_id,
                                     wave_id=wave_id,
@@ -3281,6 +3205,216 @@ class CouncilEngine:
     # Direct Engine Invocation Primitives (API / Test Convenience)
     # -----------------------------------------------------------------------
 
+    async def _handle_milestone_ready(
+        self,
+        session_id: str,
+        seat_id: str,
+        summary: str,
+        artifact_paths: List[str],
+        label: str,
+        wave_id: int,
+        signal_type: str = "MILESTONE_READY",
+        step_cost_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Handle non-blocking MILESTONE_READY or READY_FOR_REVIEW checkpoint (zero voting, never pauses)."""
+        cost_kw = dict(step_cost_kwargs or {})
+        tag_info: Optional[Dict[str, str]] = None
+        if self.git_ledger and (signal_type == "MILESTONE_READY" or label):
+            try:
+                tag_info = await asyncio.to_thread(
+                    self.git_ledger.create_milestone_tag,
+                    label=label,
+                    message=summary,
+                    seat_id=seat_id,
+                    wave_id=wave_id,
+                )
+            except Exception as exc:
+                logger.warning(f"Failed creating milestone Git tag for {session_id}: {exc}")
+
+        git_tag = tag_info.get("tag") if tag_info else None
+        commit_sha = tag_info.get("commit_sha") if tag_info else None
+        payload: Dict[str, Any] = {
+            "session_id": session_id,
+            "seat_id": seat_id,
+            "signal_type": signal_type,
+            "label": label or (git_tag or f"w{wave_id}"),
+            "summary": summary,
+            "artifact_paths": list(artifact_paths or []),
+            "git_tag": git_tag,
+            "commit_sha": commit_sha,
+            "wave_id": wave_id,
+        }
+
+        ev = await self._log_event(
+            session_id=session_id,
+            wave_id=wave_id,
+            seat_id=seat_id,
+            event_type="MILESTONE_READY" if signal_type == "MILESTONE_READY" else "READY_FOR_REVIEW",
+            visibility="PUBLIC",
+            payload=payload,
+            git_commit_sha=commit_sha,
+            **cost_kw,
+        )
+
+        card_msg = {
+            "type": "MILESTONE_CARD",
+            "session_id": session_id,
+            "seat_id": seat_id,
+            "signal_type": signal_type,
+            "label": payload["label"],
+            "summary": summary,
+            "artifact_paths": payload["artifact_paths"],
+            "git_tag": git_tag,
+            "commit_sha": commit_sha,
+            "wave_id": wave_id,
+            "seq_id": getattr(ev, "seq_id", 0),
+        }
+        await self._broadcast(card_msg)
+
+        if self.coordinator_callback:
+            try:
+                cb_res = self.coordinator_callback(session_id, card_msg)
+                if inspect.isawaitable(cb_res):
+                    await cb_res
+            except Exception as exc:
+                logger.error(f"Error in coordinator_callback for {signal_type}: {exc}")
+
+        return {
+            "status": "success",
+            "signal_type": signal_type,
+            "label": payload["label"],
+            "git_tag": git_tag,
+            "commit_sha": commit_sha,
+            "seq_id": getattr(ev, "seq_id", 0),
+            "event_logged": True,
+            "end_turn": False,
+            "message": (
+                f"Milestone '{payload['label']}' recorded"
+                + (f" (Git tag: {git_tag})" if git_tag else "")
+                + ". Room remains open — continue working or pass_turn to rest cleanly at QUIET_PARKED."
+                if signal_type == "MILESTONE_READY"
+                else "Flagged ready for Observer review (no closing vote required). Room remains open — pass_turn when done."
+            ),
+        }
+
+    async def _dispatch_signal_coordinator(
+        self,
+        *,
+        session_id: str,
+        seat_id: str,
+        signal_type: str,
+        summary: str,
+        artifact_paths: List[str],
+        label: str = "",
+        wave_id: int = 0,
+        step_cost_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Unified v2.4 non-voting signal_coordinator dispatcher (with graceful legacy compatibility)."""
+        sig = str(signal_type or "MILESTONE_READY").strip().upper()
+        sess = await self._get_session(session_id)
+        sess_status = getattr(sess, "status", "RUNNING") if sess else "RUNNING"
+        mode = (getattr(sess, "lifecycle_mode", None) or "").strip().lower()
+
+        if sig == "MILESTONE_READY":
+            return await self._handle_milestone_ready(
+                session_id=session_id,
+                seat_id=seat_id,
+                summary=summary,
+                artifact_paths=artifact_paths,
+                label=label,
+                wave_id=wave_id,
+                signal_type="MILESTONE_READY",
+                step_cost_kwargs=step_cost_kwargs,
+            )
+
+        if sig == "READY_FOR_REVIEW":
+            mapped = "MILESTONE_READY" if mode in ("continuous", "bounded") else "READY_FOR_REVIEW"
+            return await self._handle_milestone_ready(
+                session_id=session_id,
+                seat_id=seat_id,
+                summary=summary,
+                artifact_paths=artifact_paths,
+                label=label,
+                wave_id=wave_id,
+                signal_type=mapped,
+                step_cost_kwargs=step_cost_kwargs,
+            )
+
+        if sig == "REQUEST_ASSISTANCE":
+            res = await self._handle_request_assistance(
+                session_id=session_id,
+                seat_id=seat_id,
+                summary=summary,
+                artifact_paths=artifact_paths,
+                wave_id=wave_id,
+                step_cost_kwargs=step_cost_kwargs,
+            )
+            res["event_logged"] = (res.get("status") == "success")
+            res["end_turn"] = False
+            return res
+
+        # Graceful legacy handling for old prompts/models/tests
+        if sig in ("OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE"):
+            if sess_status == "CLOSING_WINDOW":
+                res = await self._handle_objective_complete(
+                    session_id=session_id,
+                    seat_id=seat_id,
+                    summary=summary,
+                    artifact_paths=artifact_paths,
+                    wave_id=wave_id,
+                    signal_type=sig,
+                    step_cost_kwargs=step_cost_kwargs,
+                )
+                res["event_logged"] = (res.get("status") == "success")
+                res["end_turn"] = True
+                return res
+            mapped = "MILESTONE_READY" if mode in ("continuous", "bounded") else "READY_FOR_REVIEW"
+            res = await self._handle_milestone_ready(
+                session_id=session_id,
+                seat_id=seat_id,
+                summary=summary,
+                artifact_paths=artifact_paths,
+                label=label,
+                wave_id=wave_id,
+                signal_type=mapped,
+                step_cost_kwargs=step_cost_kwargs,
+            )
+            res["deprecated_signal"] = sig
+            res["message"] = (
+                f"Legacy '{sig}' mapped to non-blocking '{mapped}' (closing votes are retired). "
+                + res["message"]
+            )
+            return res
+
+        if sig == "OBJECT_TO_CLOSE":
+            if sess_status == "CLOSING_WINDOW":
+                res = await self._handle_object_to_close(
+                    session_id=session_id,
+                    seat_id=seat_id,
+                    summary=summary,
+                    wave_id=wave_id,
+                    step_cost_kwargs=step_cost_kwargs,
+                )
+                res["event_logged"] = (res.get("status") == "success")
+                res["end_turn"] = True
+                return res
+            return {
+                "status": "success",
+                "signal_type": "OBJECT_TO_CLOSE",
+                "deprecated_signal": "OBJECT_TO_CLOSE",
+                "event_logged": False,
+                "end_turn": False,
+                "message": "Closing votes are retired — the council stays open automatically. Use post_board or REQUEST_ASSISTANCE if work remains.",
+            }
+
+        return {
+            "status": "error",
+            "code": "INVALID_SIGNAL_TYPE",
+            "event_logged": False,
+            "end_turn": False,
+            "message": f"Unknown signal_type '{signal_type}'. Expected MILESTONE_READY, READY_FOR_REVIEW, or REQUEST_ASSISTANCE.",
+        }
+
     async def signal_coordinator(
         self,
         session_id: str,
@@ -3289,37 +3423,19 @@ class CouncilEngine:
         summary: str,
         artifact_paths: Optional[List[str]] = None,
         wave_id: Optional[int] = None,
+        label: str = "",
     ) -> Dict[str, Any]:
         """Direct signal_coordinator invocation handler."""
         w_id = wave_id if wave_id is not None else self._current_wave_ids.get(session_id, 0)
-        artifacts = artifact_paths or []
-
-        if signal_type in ("OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE"):
-            return await self._handle_objective_complete(
-                session_id=session_id,
-                seat_id=seat_id,
-                summary=summary,
-                artifact_paths=artifacts,
-                wave_id=w_id,
-                signal_type=signal_type,
-            )
-        elif signal_type == "OBJECT_TO_CLOSE":
-            return await self._handle_object_to_close(
-                session_id=session_id,
-                seat_id=seat_id,
-                summary=summary,
-                wave_id=w_id,
-            )
-        elif signal_type == "REQUEST_ASSISTANCE":
-            return await self._handle_request_assistance(
-                session_id=session_id,
-                seat_id=seat_id,
-                summary=summary,
-                artifact_paths=artifacts,
-                wave_id=w_id,
-            )
-        else:
-            return {"status": "error", "message": f"Unknown signal_type: {signal_type}"}
+        return await self._dispatch_signal_coordinator(
+            session_id=session_id,
+            seat_id=seat_id,
+            signal_type=signal_type,
+            summary=summary,
+            artifact_paths=artifact_paths or [],
+            label=label,
+            wave_id=w_id,
+        )
 
     async def post_board(
         self,
@@ -3695,6 +3811,84 @@ class CouncilEngine:
         pending_waves = self._pending_waves_count(session_id)
         sess_before = await self._get_session(session_id)
         prev_status = getattr(sess_before, "status", "") if sess_before else ""
+
+        # Check v2.4 bounded / continuous per-cycle guardrails before quiet-room park
+        if sess_before and prev_status == "RUNNING":
+            mode = (getattr(sess_before, "lifecycle_mode", None) or "").strip().lower()
+            cur_wave = self._current_wave_ids.get(session_id, 0)
+            cycle_start_wave = int(getattr(sess_before, "cycle_start_wave", 0) or 0)
+            cycle_start_cost = float(getattr(sess_before, "cycle_start_cost_usd", 0.0) or 0.0)
+            cur_cost = float(getattr(sess_before, "total_cost_usd", 0.0) or 0.0)
+            waves_this_cycle = max(0, cur_wave - cycle_start_wave)
+            cost_this_cycle = max(0.0, cur_cost - cycle_start_cost)
+
+            max_waves_total = getattr(sess_before, "max_waves", None)
+            max_waves_cycle = getattr(sess_before, "max_waves_per_cycle", None)
+            cycle_budget = getattr(sess_before, "cycle_budget_usd", None)
+
+            hit_reason: Optional[str] = None
+            if max_waves_total is not None and cur_wave >= int(max_waves_total):
+                hit_reason = f"Reached max_waves cap ({cur_wave}/{max_waves_total})"
+            elif max_waves_cycle is not None and waves_this_cycle >= int(max_waves_cycle):
+                hit_reason = f"Reached max_waves_per_cycle cap ({waves_this_cycle}/{max_waves_cycle})"
+            elif cycle_budget is not None and cost_this_cycle >= float(cycle_budget):
+                hit_reason = f"Reached cycle_budget_usd cap (${cost_this_cycle:.4f}/${float(cycle_budget):.2f})"
+
+            if hit_reason and mode == "bounded":
+                logger.info(f"Bounded cap hit for {session_id}: {hit_reason}")
+                if session_id in self._pause_events:
+                    self._pause_events[session_id].clear()
+                self._coalesce_queues.pop(session_id, None)
+                self._paused_coalesce_queues.pop(session_id, None)
+                await self._update_session_status(session_id, "AWAITING_REVIEW")
+                await self._log_event(
+                    session_id=session_id,
+                    wave_id=cur_wave,
+                    seat_id=None,
+                    event_type="SYSTEM_NOTE",
+                    visibility="PUBLIC",
+                    payload={"message": f"[ROOM] {hit_reason}. Transitioned to AWAITING_REVIEW for synthesis.", "reason": "bounded_cap_reached"},
+                )
+                await self._broadcast({
+                    "type": "SESSION_STATUS",
+                    "session_id": session_id,
+                    "status": "AWAITING_REVIEW",
+                    "reason": "bounded_cap_reached",
+                    "message": hit_reason,
+                })
+                if self.handoff_callback:
+                    try:
+                        res = self.handoff_callback(session_id, {"reason": "bounded_cap_reached", "summary": hit_reason, "mode": "bounded"})
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception as exc:
+                        logger.error(f"Error in handoff_callback for bounded cap on {session_id}: {exc}")
+                return
+
+            if hit_reason and mode == "continuous":
+                logger.info(f"Continuous cycle cap hit for {session_id}: {hit_reason}")
+                if session_id in self._pause_events:
+                    self._pause_events[session_id].clear()
+                self._coalesce_queues.pop(session_id, None)
+                self._paused_coalesce_queues.pop(session_id, None)
+                await self._update_session_status(session_id, "QUIET_PARKED")
+                await self._log_event(
+                    session_id=session_id,
+                    wave_id=cur_wave,
+                    seat_id=None,
+                    event_type="SYSTEM_NOTE",
+                    visibility="PUBLIC",
+                    payload={"message": f"[ROOM] {hit_reason}. Resting cleanly at QUIET_PARKED (Idle & Synced, 0 tokens). Wake anytime for the next cycle.", "reason": "cycle_cap_reached"},
+                )
+                await self._broadcast({
+                    "type": "QUIET_PARKED",
+                    "session_id": session_id,
+                    "status": "QUIET_PARKED",
+                    "reason": "cycle_cap_reached",
+                    "message": hit_reason,
+                })
+                return
+
         wd_status = await self.watchdog.evaluate(session_id, self.storage, pending_waves=pending_waves)
         if getattr(wd_status, "action_taken", None) == "BUDGET_PAUSED":
             if prev_status == "BUDGET_PAUSED":

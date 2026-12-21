@@ -138,6 +138,11 @@ export const resolveHandoff = (sid, payload) =>
     method: "POST",
     body: JSON.stringify(payload),
   });
+export const generateHandoff = (sid, markAwaitingReview = false) =>
+  api(
+    `/api/sessions/${encodeURIComponent(sid)}/handoff/generate?mark_awaiting_review=${markAwaitingReview ? "true" : "false"}`,
+    { method: "POST" }
+  );
 export const getSessionStats = (sid) =>
   api(`/api/sessions/${encodeURIComponent(sid)}/stats`);
 
@@ -240,8 +245,11 @@ export const decideFirewall = (sid, callId, decision, reason = "") =>
 
 // Arenas, Models & Coordinator
 export const getArenas = () => api("/api/arenas");
-export const launchArena = (arenaId) =>
-  api(`/api/arenas/${encodeURIComponent(arenaId)}/launch`, { method: "POST" });
+export const launchArena = (arenaId, payload = {}) =>
+  api(`/api/arenas/${encodeURIComponent(arenaId)}/launch`, {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  });
 export const getModelsCatalog = () => api("/api/models");
 export const getOpenAIOAuthStatus = () => api("/api/auth/openai/status");
 export const startOpenAIOAuth = () => api("/api/auth/openai/start", { method: "POST" });

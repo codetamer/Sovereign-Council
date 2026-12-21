@@ -74,6 +74,7 @@ async def test_full_multi_council_lifecycle_with_hot_mutations_and_unanimous_han
         ]
 
         r_alpha = await mgr.create_council(
+            lifecycle_mode="mission",
             name="Council Alpha",
             objective="Deliver production settlement engine",
             budget_usd=10.0,
@@ -103,6 +104,7 @@ async def test_full_multi_council_lifecycle_with_hot_mutations_and_unanimous_han
         ]
 
         r_beta = await mgr.create_council(
+            lifecycle_mode="mission",
             name="Council Beta",
             objective="Analyze market liquidity dynamics",
             budget_usd=15.0,
@@ -194,13 +196,13 @@ async def test_full_multi_council_lifecycle_with_hot_mutations_and_unanimous_han
 
         # 5. Unanimous Closing Ticket in Council Alpha
         # Active seats in Council Alpha: alpha_arch, alpha_dev, alpha_sec (3 active; alpha_critic is REMOVED!)
-        # Step 1: alpha_arch initiates closing window
-        sig1 = await r_alpha.engine.signal_coordinator(
+        # Step 1: alpha_arch initiates legacy closing window (direct internal handler for pre-v2.4 compatibility)
+        sig1 = await r_alpha.engine._handle_objective_complete(
             session_id="council_alpha",
             seat_id="alpha_arch",
-            signal_type="OBJECTIVE_COMPLETE",
             summary="Payment gateway MVP implemented with atomic settlement",
             artifact_paths=["/shared/gateway.py"],
+            wave_id=r_alpha.engine._current_wave_ids.get("council_alpha", 0),
         )
         assert sig1["status"] == "success"
         sess_alpha = await r_alpha.storage.get_session("council_alpha")

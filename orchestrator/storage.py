@@ -34,6 +34,77 @@ logger = logging.getLogger("council.storage")
 # Data Records (Typed Models)
 # =====================================================================
 
+VALID_LIFECYCLE_MODES = ("mission", "continuous", "bounded")
+
+
+def normalize_lifecycle_mode(raw: Optional[str]) -> Optional[str]:
+    """Normalize lifecycle_mode string or return None when unset."""
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if not val:
+        return None
+    if val not in VALID_LIFECYCLE_MODES:
+        raise ValueError(
+            f"Invalid lifecycle_mode '{raw}'. Must be one of: {', '.join(VALID_LIFECYCLE_MODES)}."
+        )
+    return val
+
+
+def validate_lifecycle_config(
+    lifecycle_mode: Optional[str],
+    *,
+    max_waves: Optional[int] = None,
+    cycle_budget_usd: Optional[float] = None,
+    max_waves_per_cycle: Optional[int] = None,
+    require_mode: bool = True,
+) -> Dict[str, Any]:
+    """Validate explicit lifecycle_mode and optional/required wave/budget caps."""
+    mode = normalize_lifecycle_mode(lifecycle_mode)
+    if require_mode and mode is None:
+        raise ValueError(
+            "lifecycle_mode is required (no static default). Choose one of: mission, continuous, bounded."
+        )
+
+    def _pos_int(val: Any, name: str) -> Optional[int]:
+        if val is None or val == "":
+            return None
+        try:
+            iv = int(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a positive integer.") from exc
+        if iv < 1:
+            raise ValueError(f"{name} must be >= 1.")
+        return iv
+
+    def _pos_float(val: Any, name: str) -> Optional[float]:
+        if val is None or val == "":
+            return None
+        try:
+            fv = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a positive number.") from exc
+        if fv <= 0.0:
+            raise ValueError(f"{name} must be > 0.")
+        return round(fv, 4)
+
+    n_max_waves = _pos_int(max_waves, "max_waves")
+    n_max_waves_per_cycle = _pos_int(max_waves_per_cycle, "max_waves_per_cycle")
+    n_cycle_budget = _pos_float(cycle_budget_usd, "cycle_budget_usd")
+
+    if mode == "bounded" and n_max_waves is None and n_cycle_budget is None:
+        raise ValueError(
+            "bounded lifecycle_mode requires at least one explicit cap: max_waves and/or cycle_budget_usd."
+        )
+
+    return {
+        "lifecycle_mode": mode,
+        "max_waves": n_max_waves,
+        "max_waves_per_cycle": n_max_waves_per_cycle,
+        "cycle_budget_usd": n_cycle_budget,
+    }
+
+
 @dataclass
 class SessionRecord:
     """Represents a session record in the council database."""
@@ -49,6 +120,12 @@ class SessionRecord:
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     auto_close_on_handoff: int = 0
     closing_initiator_seat_id: Optional[str] = None
+    lifecycle_mode: Optional[str] = None  # mission | continuous | bounded | None (legacy unspecified)
+    max_waves_per_cycle: Optional[int] = None
+    cycle_budget_usd: Optional[float] = None
+    max_waves: Optional[int] = None
+    cycle_start_wave: int = 0
+    cycle_start_cost_usd: float = 0.0
 
     @property
     def config(self) -> Dict[str, Any]:
@@ -212,7 +289,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     total_cost_usd REAL NOT NULL DEFAULT 0.0,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     auto_close_on_handoff INTEGER NOT NULL DEFAULT 0,
-    closing_initiator_seat_id TEXT
+    closing_initiator_seat_id TEXT,
+    lifecycle_mode TEXT,
+    max_waves_per_cycle INTEGER,
+    cycle_budget_usd REAL,
+    max_waves INTEGER,
+    cycle_start_wave INTEGER NOT NULL DEFAULT 0,
+    cycle_start_cost_usd REAL NOT NULL DEFAULT 0.0
 );
 
 CREATE TABLE IF NOT EXISTS seats (
@@ -367,6 +450,18 @@ class Storage:
                 conn.execute("ALTER TABLE sessions ADD COLUMN auto_close_on_handoff INTEGER NOT NULL DEFAULT 0;")
             if "closing_initiator_seat_id" not in session_cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN closing_initiator_seat_id TEXT;")
+            if "lifecycle_mode" not in session_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN lifecycle_mode TEXT;")
+            if "max_waves_per_cycle" not in session_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN max_waves_per_cycle INTEGER;")
+            if "cycle_budget_usd" not in session_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN cycle_budget_usd REAL;")
+            if "max_waves" not in session_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN max_waves INTEGER;")
+            if "cycle_start_wave" not in session_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN cycle_start_wave INTEGER NOT NULL DEFAULT 0;")
+            if "cycle_start_cost_usd" not in session_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN cycle_start_cost_usd REAL NOT NULL DEFAULT 0.0;")
 
         # 2. Seats table migrations
         cur = conn.execute("PRAGMA table_info(seats);")
@@ -412,6 +507,12 @@ class Storage:
         keys = row.keys()
         auto_close = int(row["auto_close_on_handoff"]) if "auto_close_on_handoff" in keys and row["auto_close_on_handoff"] is not None else 0
         closing_initiator = row["closing_initiator_seat_id"] if "closing_initiator_seat_id" in keys else None
+        lifecycle_mode = row["lifecycle_mode"] if "lifecycle_mode" in keys else None
+        max_waves_per_cycle = int(row["max_waves_per_cycle"]) if "max_waves_per_cycle" in keys and row["max_waves_per_cycle"] is not None else None
+        cycle_budget_usd = float(row["cycle_budget_usd"]) if "cycle_budget_usd" in keys and row["cycle_budget_usd"] is not None else None
+        max_waves = int(row["max_waves"]) if "max_waves" in keys and row["max_waves"] is not None else None
+        cycle_start_wave = int(row["cycle_start_wave"]) if "cycle_start_wave" in keys and row["cycle_start_wave"] is not None else 0
+        cycle_start_cost_usd = float(row["cycle_start_cost_usd"]) if "cycle_start_cost_usd" in keys and row["cycle_start_cost_usd"] is not None else 0.0
 
         return SessionRecord(
             id=row["id"],
@@ -426,6 +527,12 @@ class Storage:
             created_at=row["created_at"],
             auto_close_on_handoff=auto_close,
             closing_initiator_seat_id=closing_initiator,
+            lifecycle_mode=lifecycle_mode,
+            max_waves_per_cycle=max_waves_per_cycle,
+            cycle_budget_usd=cycle_budget_usd,
+            max_waves=max_waves,
+            cycle_start_wave=cycle_start_wave,
+            cycle_start_cost_usd=cycle_start_cost_usd,
         )
 
     def create_session(
@@ -441,11 +548,18 @@ class Storage:
         session_id: Optional[str] = None,
         auto_close_on_handoff: Union[bool, int] = 0,
         closing_initiator_seat_id: Optional[str] = None,
+        lifecycle_mode: Optional[str] = None,
+        max_waves_per_cycle: Optional[int] = None,
+        cycle_budget_usd: Optional[float] = None,
+        max_waves: Optional[int] = None,
+        cycle_start_wave: int = 0,
+        cycle_start_cost_usd: float = 0.0,
     ) -> SessionRecord:
         """Create a new council session."""
         sess_id = id or session_id or self.session_id
         if not sess_id:
             raise ValueError("session_id or id must be provided")
+        norm_mode = normalize_lifecycle_mode(lifecycle_mode)
         config_json = json.dumps(config or {})
         auto_close_int = 1 if auto_close_on_handoff else 0
         with self._lock, self.get_connection() as conn:
@@ -455,8 +569,10 @@ class Storage:
                 INSERT INTO sessions (
                     id, parent_session_id, forked_from_seq_id, title, objective,
                     status, config_json, budget_limit_usd, total_cost_usd, created_at,
-                    auto_close_on_handoff, closing_initiator_seat_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, datetime('now'), ?, ?)
+                    auto_close_on_handoff, closing_initiator_seat_id,
+                    lifecycle_mode, max_waves_per_cycle, cycle_budget_usd, max_waves,
+                    cycle_start_wave, cycle_start_cost_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sess_id,
@@ -469,6 +585,12 @@ class Storage:
                     budget_limit_usd,
                     auto_close_int,
                     closing_initiator_seat_id,
+                    norm_mode,
+                    max_waves_per_cycle,
+                    cycle_budget_usd,
+                    max_waves,
+                    int(cycle_start_wave or 0),
+                    float(cycle_start_cost_usd or 0.0),
                 )
             )
             conn.execute("COMMIT;")
@@ -509,6 +631,13 @@ class Storage:
         budget_limit_usd: Optional[float] = None,
         auto_close_on_handoff: Optional[Union[bool, int]] = None,
         closing_initiator_seat_id: Optional[str] = None,
+        lifecycle_mode: Optional[str] = None,
+        max_waves_per_cycle: Optional[int] = None,
+        cycle_budget_usd: Optional[float] = None,
+        max_waves: Optional[int] = None,
+        cycle_start_wave: Optional[int] = None,
+        cycle_start_cost_usd: Optional[float] = None,
+        clear_cycle_caps: bool = False,
     ) -> Optional[SessionRecord]:
         """Update session parameters."""
         sid = session_id or self.session_id
@@ -538,6 +667,29 @@ class Storage:
         if closing_initiator_seat_id is not None:
             updates.append("closing_initiator_seat_id = ?")
             params.append(closing_initiator_seat_id)
+        if lifecycle_mode is not None:
+            updates.append("lifecycle_mode = ?")
+            params.append(normalize_lifecycle_mode(lifecycle_mode))
+        if clear_cycle_caps:
+            updates.append("max_waves_per_cycle = NULL")
+            updates.append("cycle_budget_usd = NULL")
+            updates.append("max_waves = NULL")
+        else:
+            if max_waves_per_cycle is not None:
+                updates.append("max_waves_per_cycle = ?")
+                params.append(int(max_waves_per_cycle))
+            if cycle_budget_usd is not None:
+                updates.append("cycle_budget_usd = ?")
+                params.append(float(cycle_budget_usd))
+            if max_waves is not None:
+                updates.append("max_waves = ?")
+                params.append(int(max_waves))
+        if cycle_start_wave is not None:
+            updates.append("cycle_start_wave = ?")
+            params.append(int(cycle_start_wave))
+        if cycle_start_cost_usd is not None:
+            updates.append("cycle_start_cost_usd = ?")
+            params.append(float(cycle_start_cost_usd))
 
         if not updates:
             return self.get_session(sid)
@@ -1686,8 +1838,10 @@ class Storage:
                 INSERT INTO sessions (
                     id, parent_session_id, forked_from_seq_id, title, objective,
                     status, config_json, budget_limit_usd, total_cost_usd, created_at,
-                    auto_close_on_handoff, closing_initiator_seat_id
-                ) VALUES (?, ?, ?, ?, ?, 'PAUSED', ?, ?, ?, datetime('now'), ?, NULL)
+                    auto_close_on_handoff, closing_initiator_seat_id,
+                    lifecycle_mode, max_waves_per_cycle, cycle_budget_usd, max_waves,
+                    cycle_start_wave, cycle_start_cost_usd
+                ) VALUES (?, ?, ?, ?, ?, 'PAUSED', ?, ?, ?, datetime('now'), ?, NULL, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_sid,
@@ -1699,6 +1853,12 @@ class Storage:
                     source_session.budget_limit_usd,
                     total_fork_cost,
                     source_session.auto_close_on_handoff,
+                    source_session.lifecycle_mode,
+                    source_session.max_waves_per_cycle,
+                    source_session.cycle_budget_usd,
+                    source_session.max_waves,
+                    source_session.cycle_start_wave,
+                    source_session.cycle_start_cost_usd,
                 )
             )
 

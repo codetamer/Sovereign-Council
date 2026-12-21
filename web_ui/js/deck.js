@@ -725,7 +725,7 @@ export function updateClosingBanner() {
   }
 
   const status = String(session.status || "").toUpperCase();
-  if (status !== "CLOSING_WINDOW" && status !== "AWAITING_REVIEW") {
+  if (status !== "CLOSING_WINDOW" && status !== "AWAITING_REVIEW" && status !== "QUIET_PARKED") {
     banner.hidden = true;
     banner.classList.remove("is-closing", "is-review");
     return;
@@ -751,12 +751,40 @@ export function updateClosingBanner() {
   const initiatorId = session.closing_initiator_seat_id;
   const initiatorName = initiatorId ? resolveSeatInfo(initiatorId).name : null;
 
+  const isQuiet = status === "QUIET_PARKED";
   const isReview = status === "AWAITING_REVIEW";
   banner.hidden = false;
-  banner.classList.toggle("is-review", isReview);
-  banner.classList.toggle("is-closing", !isReview);
+  banner.classList.toggle("is-review", isReview || isQuiet);
+  banner.classList.toggle("is-closing", !isReview && !isQuiet);
 
-  if (isReview) {
+  if (isQuiet) {
+    const modeLabel = session.lifecycle_mode
+      ? String(session.lifecycle_mode).toUpperCase()
+      : "UNSPECIFIED MODE";
+    if (iconEl) iconEl.textContent = "💤";
+    if (titleEl) titleEl.textContent = "Idle & Synced · $0";
+    if (counterEl) {
+      counterEl.textContent = modeLabel;
+      counterEl.hidden = false;
+    }
+    if (descEl) {
+      descEl.textContent = session.lifecycle_mode
+        ? `All ${totalActive} seat(s) finished cleanly and are resting at 0 tokens. Wake next cycle, synthesize a handoff card, or archive.`
+        : "Legacy session with no lifecycle_mode set. Wake next cycle, generate a handoff card, or assign a mode via Coordinator.";
+    }
+    if (btnView) {
+      btnView.textContent = "Synthesize Handoff";
+      btnView.hidden = false;
+    }
+    if (btnAccept) {
+      btnAccept.textContent = "Archive";
+      btnAccept.hidden = false;
+    }
+    if (btnReopen) {
+      btnReopen.textContent = "Wake Next Cycle…";
+      btnReopen.hidden = false;
+    }
+  } else if (isReview) {
     const agreed =
       session.agreed_count !== undefined && session.agreed_count !== null
         ? Number(session.agreed_count)
@@ -774,12 +802,21 @@ export function updateClosingBanner() {
     }
     if (descEl) {
       descEl.textContent = initiatorName
-        ? `Unanimous agreement reached (initiated by ${initiatorName}). Review handoff to accept or reopen.`
-        : "Council reached unanimous consensus. Review handoff to accept or reopen.";
+        ? `Review ready (initiated by ${initiatorName}). Review handoff to accept or reopen.`
+        : "Synthesis / handoff card is ready. Review to accept or reopen.";
     }
-    if (btnView) btnView.hidden = false;
-    if (btnAccept) btnAccept.hidden = false;
-    if (btnReopen) btnReopen.hidden = false;
+    if (btnView) {
+      btnView.textContent = "Review Handoff";
+      btnView.hidden = false;
+    }
+    if (btnAccept) {
+      btnAccept.textContent = "Accept & Archive";
+      btnAccept.hidden = false;
+    }
+    if (btnReopen) {
+      btnReopen.textContent = "Reopen…";
+      btnReopen.hidden = false;
+    }
   } else {
     const agreed =
       session.agreed_count !== undefined && session.agreed_count !== null
@@ -1157,9 +1194,21 @@ export function initDeck() {
     renderBoardFeed();
   });
 
-  // Closing & Review banner actions
-  document.getElementById("btn-banner-view-handoff")?.addEventListener("click", () => {
+  // Closing, Quiet-Parked & Review banner actions
+  document.getElementById("btn-banner-view-handoff")?.addEventListener("click", async () => {
+    const sid = state.currentSessionId;
+    const status = String(state.currentSession?.status || "").toUpperCase();
     actions.openCoordinatorDrawer?.();
+    if (sid && status === "QUIET_PARKED") {
+      try {
+        const res = await api.generateHandoff(sid, false);
+        if (res?.handoff) {
+          actions.renderHandoffCard?.(res.handoff, { scroll: true });
+        }
+      } catch (err) {
+        showToast(`Could not generate handoff: ${err.message}`, "error");
+      }
+    }
   });
   document.getElementById("btn-banner-accept")?.addEventListener("click", () => {
     actions.resolveHandoff?.("accept");

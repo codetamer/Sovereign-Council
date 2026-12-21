@@ -53,6 +53,7 @@ async def test_arenas_and_session_creation(temp_workspace, monkeypatch):
                     "role_brief": "Topology Theorist",
                 },
             ],
+            "lifecycle_mode": "mission",
         }
         res_create = await client.post("/api/sessions", json=create_payload)
         assert res_create.status_code == 200
@@ -234,6 +235,7 @@ async def test_hot_add_and_remove_endpoints(temp_workspace, monkeypatch):
     from orchestrator.main import get_council_manager
     mgr = get_council_manager()
     runtime = await mgr.create_council(
+        lifecycle_mode="mission",
         name="Hot Mutation Council",
         objective="Verify live roster mutations",
         seats=[
@@ -286,6 +288,7 @@ async def test_handoff_resolve_endpoint(temp_workspace, monkeypatch):
     from orchestrator.main import get_council_manager
     mgr = get_council_manager()
     runtime = await mgr.create_council(
+        lifecycle_mode="mission",
         name="Handoff Test Council",
         objective="Verify handoff resolution",
         seats=[{"id": "seat_1", "display_name": "Synthesizer", "provider": "mock", "model_id": "claude-3-7-sonnet-latest", "role_brief": "Lead"}],
@@ -589,6 +592,7 @@ async def test_models_endpoint_and_ui_session_runtime_hydration(temp_workspace, 
 
         # Create session with default seats (auto-selects Ollama Cloud when only Ollama key exists)
         res_create = await client.post("/api/sessions", json={
+            "lifecycle_mode": "mission",
             "title": "Ollama Live Test",
             "objective": "Verify Ollama hydration",
             "budget_limit_usd": 5.0,
@@ -636,6 +640,7 @@ async def test_coordinator_create_council_rich_launch_card_and_ws(temp_workspace
             },
         ]
         create_res = await coord.create_council(
+            lifecycle_mode="mission",
             name="Distributed Systems Council",
             objective="Design a fault-tolerant Raft consensus engine.",
             budget_usd=12.5,
@@ -849,6 +854,7 @@ async def test_sessions_and_events_hydration_across_lifecycle(temp_workspace, mo
     mgr = get_council_manager()
 
     runtime = await mgr.create_council(
+        lifecycle_mode="mission",
         name="Lifecycle Hydration Council",
         objective="Verify session summary fields",
         budget_usd=20.0,

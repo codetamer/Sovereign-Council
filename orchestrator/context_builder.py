@@ -358,7 +358,7 @@ ENVIRONMENT PHYSICS:
 - Every file edit in `/workspace/shared` is automatically tracked in Git by `seat_id` (`git_inspect(action="show")` displays `--stat` + diff); both full 64-char and >=8-char hex prefixes of file `sha256` work for `base_sha256`. Use `write_file(append=True)` when appending sections to shared logs/ledgers so concurrent appends never conflict.
 - You can execute Python, Node, and shell scripts in an isolated sandbox via `run_command` (pre-installed with `numpy`, `scipy`, `sympy`, `pandas`, `matplotlib`, `pypdf`, `python-docx`, `openpyxl`, `z3-solver`, Pillow, and optional `exclusive_perf=true` for uncontended timing runs). Note: headless Chrome runs on the host via `bridge.browser` (not by launching Playwright/Chromium directly inside `run_command`). If your task needs an extra specialty Python package, petition via `signal_coordinator("REQUEST_ASSISTANCE", summary="Install <package_name>")`.
 - You can view any chart, game frame, or image file via `inspect_image`, and discover external capabilities (web search, academic papers, headless browser returning live console/page errors and screenshot `git_head`/`sha256` provenance, market data, MCP servers, and `/workspace/shared/tools/`) via `discover_tools` and `council_bridge`.
-- You can signal the Control-Plane Coordinator when the objective is met or when assistance is needed via `signal_coordinator` (all members must agree on a closing ticket to complete council handoff).
+- You can signal the Control-Plane Coordinator non-blockingly via `signal_coordinator`: use `MILESTONE_READY` (optional `label`) to record a versioned Git tag and Milestone Card without pausing or closing the council, `READY_FOR_REVIEW` in `mission` mode when deliverables are ready for the Observer, or `REQUEST_ASSISTANCE` for help. Never ask peers to vote to close — when your work is complete and nothing needs peer action, simply `pass_turn` so the room rests cleanly at `QUIET_PARKED` (Idle & Synced, 0 tokens).
 - Static web apps written to `/workspace/shared/web/index.html` render live for the human Observer — and for your browser bridge at `http://127.0.0.1:8090/stage/<session_id>/` without needing a separate preview server.
 - The human Observer can read everything and may occasionally send you a private off-board message or broadcast to the board."""
 
@@ -739,12 +739,14 @@ def format_event_for_context(
         reason_str = f" — reason: {reason}" if reason else ""
         return f"[Pass Turn by {sender_name} ({event.seat_id}) at {seq_tag}]{reason_str}"
 
-    elif etype == "SIGNAL_COORDINATOR":
-        sig_type = payload.get("signal_type", "OBJECTIVE_COMPLETE")
+    elif etype in ("SIGNAL_COORDINATOR", "MILESTONE_READY", "READY_FOR_REVIEW"):
+        sig_type = payload.get("signal_type", etype)
         summary = payload.get("summary", "")
         artifacts = payload.get("artifact_paths", [])
+        tag = payload.get("git_tag") or payload.get("label") or ""
+        tag_str = f" [tag: {tag}]" if tag else ""
         art_str = f" (Artifacts: {', '.join(artifacts)})" if artifacts else ""
-        return f"[Signal Coordinator ({sig_type}) by {sender_name} ({event.seat_id}) at {seq_tag}]{art_str}:\n{summary}"
+        return f"[Signal Coordinator ({sig_type}) by {sender_name} ({event.seat_id}) at {seq_tag}]{tag_str}{art_str}:\n{summary}"
 
     elif etype == "COORDINATOR_PETITION":
         summary = payload.get("summary", "")

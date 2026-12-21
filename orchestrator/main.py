@@ -80,6 +80,10 @@ class CreateSessionRequest(BaseModel):
     arena_id: Optional[str] = None
     budget_limit_usd: float = 10.0
     thinking_level: Optional[str] = None
+    lifecycle_mode: Optional[str] = None  # Required explicit mode: mission | continuous | bounded
+    max_waves: Optional[int] = Field(default=None, ge=1)
+    max_waves_per_cycle: Optional[int] = Field(default=None, ge=1)
+    cycle_budget_usd: Optional[float] = Field(default=None, gt=0.0)
     config: Dict[str, Any] = Field(default_factory=dict)
     seats: List[SeatConfig] = Field(default_factory=list)
     initial_files: Dict[str, str] = Field(default_factory=dict)
@@ -96,6 +100,10 @@ class UpdateSessionConfigRequest(BaseModel):
     objective: Optional[str] = None
     title: Optional[str] = None
     auto_close_on_handoff: Optional[bool] = None
+    lifecycle_mode: Optional[str] = None
+    max_waves: Optional[int] = Field(default=None, ge=1)
+    max_waves_per_cycle: Optional[int] = Field(default=None, ge=1)
+    cycle_budget_usd: Optional[float] = Field(default=None, gt=0.0)
     verification_freeze: Optional[Union[bool, Dict[str, Any]]] = None
 
 
@@ -862,6 +870,12 @@ async def handle_manager_event(event: Dict[str, Any]) -> None:
         })
         return
 
+    if ev_type == "MILESTONE_CARD":
+        if session_id:
+            await hub.broadcast_to_session(session_id, event)
+        await hub.broadcast_coordinator(event)
+        return
+
     if ev_type in ("MUTATION_BADGE", "HANDOFF_CARD", "ASSISTANCE_PETITION", "LAUNCH_CARD", "COORDINATOR_MESSAGE"):
         await hub.broadcast_coordinator(event)
         return
@@ -1156,6 +1170,10 @@ def _build_session_summary(db_path: Path, session_id: str, include_extra: bool =
             "created_at": s_row["created_at"],
             "auto_close_on_handoff": auto_close,
             "closing_initiator_seat_id": closing_initiator,
+            "lifecycle_mode": s_row["lifecycle_mode"] if "lifecycle_mode" in s_keys else None,
+            "max_waves": s_row["max_waves"] if "max_waves" in s_keys else None,
+            "max_waves_per_cycle": s_row["max_waves_per_cycle"] if "max_waves_per_cycle" in s_keys else None,
+            "cycle_budget_usd": s_row["cycle_budget_usd"] if "cycle_budget_usd" in s_keys else None,
             "seats": seat_dicts,
         }
         if include_extra:
@@ -1371,6 +1389,18 @@ async def create_session(req: CreateSessionRequest) -> Dict[str, Any]:
             )
         validated_files.append((target_path, str(content)))
 
+    from orchestrator.storage import validate_lifecycle_config
+    try:
+        lc = validate_lifecycle_config(
+            req.lifecycle_mode,
+            max_waves=req.max_waves,
+            max_waves_per_cycle=req.max_waves_per_cycle,
+            cycle_budget_usd=req.cycle_budget_usd,
+            require_mode=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     def _provision_disk_and_db() -> None:
         init_workspace_dirs(session_id)
         init_session_db(session_id)
@@ -1391,14 +1421,21 @@ async def create_session(req: CreateSessionRequest) -> Dict[str, Any]:
         with open_db_conn(db_path) as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT INTO sessions (id, title, objective, status, config_json, budget_limit_usd, total_cost_usd)
-                VALUES (?, ?, ?, 'PAUSED', ?, ?, 0.0)
+                INSERT INTO sessions (
+                    id, title, objective, status, config_json, budget_limit_usd, total_cost_usd,
+                    lifecycle_mode, max_waves, max_waves_per_cycle, cycle_budget_usd
+                )
+                VALUES (?, ?, ?, 'PAUSED', ?, ?, 0.0, ?, ?, ?, ?)
             """, (
                 session_id,
                 req.title,
                 req.objective,
                 json.dumps(session_cfg),
                 req.budget_limit_usd,
+                lc["lifecycle_mode"],
+                lc["max_waves"],
+                lc["max_waves_per_cycle"],
+                lc["cycle_budget_usd"],
             ))
 
             for seat in validated_seats:
@@ -1661,6 +1698,25 @@ async def resolve_handoff(session_id: str, req: HandoffResolveRequest) -> Dict[s
         raise HTTPException(status_code=400, detail="Action must be 'accept' or 'reopen'")
 
 
+@app.post("/api/sessions/{session_id}/handoff/generate")
+async def generate_handoff_endpoint(
+    session_id: str,
+    mark_awaiting_review: bool = Query(False),
+) -> Dict[str, Any]:
+    """Generate a read-only Executive Handoff / Synthesis Card on demand (works from QUIET_PARKED)."""
+    mgr = get_council_manager()
+    runtime = await mgr.ensure_runtime(session_id)
+    if not runtime:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _ensure_runtime_event_wiring(mgr, runtime)
+    card = await mgr.generate_handoff_now(
+        session_id,
+        mark_awaiting_review=mark_awaiting_review,
+        reason="observer_requested",
+    )
+    return {"status": "ok", "handoff": card}
+
+
 @app.post("/api/sessions/{session_id}/seats/hot-add")
 async def hot_add_seat(session_id: str, req: HotAddSeatRequest) -> Dict[str, Any]:
     """Hot-add a seat dynamically to a running or active council."""
@@ -1834,6 +1890,10 @@ async def _build_launch_card_from_tool_call(
         "auto_close_on_handoff": bool(
             tc_res.get("auto_close_on_handoff", targs.get("auto_close_on_handoff", False))
         ),
+        "lifecycle_mode": tc_res.get("lifecycle_mode") or targs.get("lifecycle_mode"),
+        "max_waves": tc_res.get("max_waves") or targs.get("max_waves"),
+        "max_waves_per_cycle": tc_res.get("max_waves_per_cycle") or targs.get("max_waves_per_cycle"),
+        "cycle_budget_usd": tc_res.get("cycle_budget_usd") or targs.get("cycle_budget_usd"),
     }
     tc["result"] = rich_card
     return rich_card
@@ -2109,18 +2169,35 @@ async def openai_oauth_disconnect() -> Dict[str, Any]:
     return await asyncio.to_thread(get_openai_oauth_manager().disconnect)
 
 
+class LaunchArenaRequest(BaseModel):
+    lifecycle_mode: Optional[str] = None
+    max_waves: Optional[int] = Field(default=None, ge=1)
+    max_waves_per_cycle: Optional[int] = Field(default=None, ge=1)
+    cycle_budget_usd: Optional[float] = Field(default=None, gt=0.0)
+
+
 @app.post("/api/arenas/{arena_id}/launch")
-async def launch_arena(arena_id: str, adapt: bool = Query(True)) -> Dict[str, Any]:
-    """Launch a new session pre-configured with the arena."""
+async def launch_arena(
+    arena_id: str,
+    adapt: bool = Query(True),
+    lifecycle_mode: Optional[str] = Query(None),
+    req_body: Optional[LaunchArenaRequest] = None,
+) -> Dict[str, Any]:
+    """Launch a new session pre-configured with the arena (requires explicit lifecycle_mode)."""
     arena = await get_arena(arena_id)
     seats = [SeatConfig(**s) for s in arena.get("seats", [])]
     if adapt and not os.environ.get("PYTEST_CURRENT_TEST"):
         seats = _adapt_arena_seats_to_configured_providers(seats)
+    eff_mode = (req_body.lifecycle_mode if req_body and req_body.lifecycle_mode else None) or lifecycle_mode or arena.get("lifecycle_mode")
     req = CreateSessionRequest(
         title=arena.get("title", f"Arena {arena_id}"),
         objective=arena.get("objective", ""),
         arena_id=arena_id,
         budget_limit_usd=arena.get("budget_limit_usd", 15.0),
+        lifecycle_mode=eff_mode,
+        max_waves=req_body.max_waves if req_body else None,
+        max_waves_per_cycle=req_body.max_waves_per_cycle if req_body else None,
+        cycle_budget_usd=req_body.cycle_budget_usd if req_body else None,
         config=arena.get("config", {}),
         seats=seats,
     )

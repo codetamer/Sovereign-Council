@@ -827,6 +827,54 @@ class GitLedger:
     # Unified Tool Dispatcher: git_inspect (Section 4 Tier 1 Primitives)
     # -----------------------------------------------------------------
 
+    def create_milestone_tag(
+        self,
+        label: str = "",
+        message: str = "",
+        seat_id: str = "OBSERVER",
+        wave_id: Optional[int] = None,
+    ) -> Optional[Dict[str, str]]:
+        """Create an annotated milestone Git tag at HEAD (collision-safe, sanitized ref)."""
+        with self._lock:
+            if not self.is_initialized():
+                return None
+            head_sha = self.get_head_commit()
+            if not head_sha:
+                return None
+            short_sha = head_sha[:8]
+            raw_label = str(label or "").strip().lower()
+            slug = re.sub(r"[^a-z0-9._-]+", "-", raw_label).strip("-._")[:48]
+            if not slug:
+                slug = f"w{wave_id}" if wave_id is not None else "checkpoint"
+            base_tag = f"milestone/{slug}-{short_sha}"
+
+            # Pick a collision-free valid ref name
+            tag_name = base_tag
+            for idx in range(1, 20):
+                chk = self._run_git(["check-ref-format", "--allow-onelevel", f"refs/tags/{tag_name}"], check=False)
+                if chk.returncode != 0:
+                    tag_name = f"milestone/cp-{short_sha}"
+                exists = self._run_git(["rev-parse", "-q", "--verify", f"refs/tags/{tag_name}"], check=False)
+                if exists.returncode != 0:
+                    break
+                tag_name = f"{base_tag}-{idx}"
+
+            author_name, author_email = self._sanitize_author_identity(seat_id or "OBSERVER")
+            tag_msg = (message or f"Milestone {tag_name} by {author_name}").strip()[:500]
+            res = self._run_git(
+                ["tag", "-a", tag_name, head_sha, "-m", tag_msg],
+                check=False,
+                extra_env={
+                    "GIT_AUTHOR_NAME": author_name,
+                    "GIT_AUTHOR_EMAIL": author_email,
+                    "GIT_COMMITTER_NAME": author_name,
+                    "GIT_COMMITTER_EMAIL": author_email,
+                },
+            )
+            if res.returncode != 0:
+                return None
+            return {"tag": tag_name, "commit_sha": head_sha}
+
     def git_inspect(self, action: str, target: Optional[str] = None, **kwargs) -> Any:
         """Unified dispatch for the Tier 1 `git_inspect(action, target)` tool primitive.
         

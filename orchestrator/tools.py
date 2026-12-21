@@ -435,34 +435,28 @@ TOOL_EXAMPLES: Dict[str, List[Dict[str, Any]]] = {
     ],
     "signal_coordinator": [
         {
-            "description": "Issue or vote for a closing ticket when the council objective is fully achieved",
+            "description": "Publish a non-blocking milestone checkpoint (Git tag + Milestone Card) without pausing or closing the council",
             "arguments": {
-                "signal_type": "OBJECTIVE_COMPLETE",
+                "signal_type": "MILESTONE_READY",
+                "label": "v0.4-playable",
                 "summary": "Core multiplayer game loop and unit test suite completed. All invariants verified.",
                 "artifact_paths": ["/workspace/shared/game.py", "/workspace/shared/test_suite.py"],
             },
         },
         {
-            "description": "Explicitly agree to a proposed closing ticket (all members must agree before handoff)",
+            "description": "Flag deliverables as ready for Observer review in mission mode (non-blocking; no closing vote)",
             "arguments": {
-                "signal_type": "AGREE_TO_CLOSE",
-                "summary": "Reviewed shared deliverables and test evidence. Concur with closing the council.",
-                "artifact_paths": [],
-            },
-        },
-        {
-            "description": "Object to premature closing because a verification or edge case is still pending",
-            "arguments": {
-                "signal_type": "OBJECT_TO_CLOSE",
-                "summary": "Stress tests on WebSocket disconnection are still failing. Do not close yet.",
-                "artifact_paths": [],
+                "signal_type": "READY_FOR_REVIEW",
+                "label": "final-rc1",
+                "summary": "All acceptance checks verified in headless + live browser passes. Ready whenever Observer wants to review.",
+                "artifact_paths": ["/workspace/shared/web/index.html"],
             },
         },
         {
             "description": "Petition the Coordinator for human intervention or external access without blocking the council",
             "arguments": {
                 "signal_type": "REQUEST_ASSISTANCE",
-                "summary": "Need third-party API key provisioned or additional background context on user preferences.",
+                "summary": "Need specialty Python package installed or additional background context on user preferences.",
                 "artifact_paths": [],
             },
         },
@@ -787,19 +781,23 @@ def _raw_tool_definitions() -> List[Dict[str, Any]]:
         },
         {
             "name": "signal_coordinator",
-            "concise_description": "Signal the Control-Plane Coordinator: OBJECTIVE_COMPLETE, AGREE_TO_CLOSE, OBJECT_TO_CLOSE, or REQUEST_ASSISTANCE.",
-            "detailed_description": "Upward handoff protocol primitive. Calling signal_type='OBJECTIVE_COMPLETE' issues a closing ticket proposal and opens a CLOSING_WINDOW. For the council to close and hand off to the Coordinator, ALL members must agree. Calling signal_type='AGREE_TO_CLOSE' or 'OBJECTIVE_COMPLETE' records agreement. Calling signal_type='OBJECT_TO_CLOSE' aborts the closing ticket and returns the session to RUNNING. Calling signal_type='REQUEST_ASSISTANCE' logs a non-blocking petition for Coordinator assistance without pausing council execution.",
+            "concise_description": "Signal the Control-Plane Coordinator (non-blocking): MILESTONE_READY, READY_FOR_REVIEW, or REQUEST_ASSISTANCE.",
+            "detailed_description": "Non-blocking checkpoint and assistance primitive (no closing votes). Calling signal_type='MILESTONE_READY' creates a Git milestone tag and Milestone Card without pausing or closing the council (works in all modes). Calling signal_type='READY_FOR_REVIEW' signals the Observer in mission mode that deliverables are ready for review (still non-blocking; peers simply park naturally when done). Calling signal_type='REQUEST_ASSISTANCE' logs a non-blocking petition for Coordinator help. Legacy OBJECTIVE_COMPLETE/AGREE_TO_CLOSE map cleanly to READY_FOR_REVIEW/MILESTONE_READY.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "signal_type": {
                         "type": "string",
-                        "enum": ["OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE", "OBJECT_TO_CLOSE", "REQUEST_ASSISTANCE"],
-                        "description": "Signal action type: OBJECTIVE_COMPLETE to issue/propose closing ticket, AGREE_TO_CLOSE to vote in agreement, OBJECT_TO_CLOSE to object/abort closing, REQUEST_ASSISTANCE to petition Coordinator. All members must agree before asking the Coordinator to handle from there.",
+                        "enum": ["MILESTONE_READY", "READY_FOR_REVIEW", "REQUEST_ASSISTANCE"],
+                        "description": "Signal type: MILESTONE_READY (Git tag + Milestone Card, keeps room open), READY_FOR_REVIEW (non-blocking review request in mission mode), or REQUEST_ASSISTANCE (petition Coordinator).",
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Optional short milestone label (e.g. 'v0.4-playable', 'daily-memo-2026-12-21') used for Git tagging.",
                     },
                     "summary": {
                         "type": "string",
-                        "description": "Detailed explanation or summary of the signal, completion state, agreement reason, or assistance request.",
+                        "description": "Concise summary of the milestone, review readiness, or assistance request.",
                     },
                     "artifact_paths": {
                         "type": "array",
@@ -2207,7 +2205,8 @@ def dispatch_tool(
         elif tool_name == "signal_coordinator":
             return {
                 "status": "success",
-                "signal_type": args.get("signal_type", "OBJECTIVE_COMPLETE"),
+                "signal_type": args.get("signal_type", "MILESTONE_READY"),
+                "label": args.get("label", ""),
                 "summary": args.get("summary", ""),
                 "artifact_paths": args.get("artifact_paths", []),
             }

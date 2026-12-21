@@ -162,25 +162,29 @@ class Watchdog:
                     },
                 )
 
-        # 3. Check Quiet Room (including stalled CLOSING_WINDOW or ERROR-quiescent seats)
-        elif quiet_room and status_str in ("RUNNING", "CLOSING_WINDOW"):
+        lifecycle_mode = (getattr(session, "lifecycle_mode", None) or "").strip().lower()
+
+        # 3. Check Quiet Room (including stalled legacy CLOSING_WINDOW or ERROR-quiescent seats)
+        if quiet_room and status_str in ("RUNNING", "CLOSING_WINDOW"):
             action_taken = "QUIET_PARKED"
             closing_stalled = (status_str == "CLOSING_WINDOW")
             if closing_stalled:
                 msg = (
-                    f"Closing window stalled without unanimous agreement: all {total_seats} active seats "
-                    f"({parked_count} parked, {error_count} errored) are quiescent. Pausing session for Observer intervention."
+                    f"Legacy closing window stalled: all {total_seats} active seats "
+                    f"({parked_count} parked, {error_count} errored) are quiescent. Parked as Idle & Synced for Observer review."
                 )
+                park_reason = "legacy_closing_stalled"
             elif error_count > 0:
                 msg = (
-                    f"Deterministic quiet room detected: {parked_count} parked, {error_count} errored "
-                    f"(all {total_seats} active seats quiescent). Pausing session to await input."
+                    f"Idle & Synced with errors: {parked_count} parked, {error_count} errored "
+                    f"(all {total_seats} active seats quiescent). Resting at 0 tokens."
                 )
+                park_reason = "idle_with_errors"
             else:
                 msg = (
-                    f"Deterministic quiet room detected: all {total_seats} seats have entered PARKED status. "
-                    f"Pausing session to await input."
+                    f"Idle & Synced: all {total_seats} seats have finished and parked cleanly (0 tokens, 0 CPU)."
                 )
+                park_reason = "idle_synced"
             logger.info(f"Watchdog: {msg} for session {session_id}")
             await self._transition_session(
                 storage=storage,
@@ -192,6 +196,8 @@ class Watchdog:
                     "error_seats": error_count,
                     "previous_status": status_str,
                     "closing_stalled": closing_stalled,
+                    "reason": park_reason,
+                    "lifecycle_mode": lifecycle_mode or None,
                 },
                 callback_payload={
                     "event": "QUIET_PARKED",
@@ -200,6 +206,8 @@ class Watchdog:
                     "previous_status": status_str,
                     "closing_stalled": closing_stalled,
                     "error_seats": error_count,
+                    "reason": park_reason,
+                    "lifecycle_mode": lifecycle_mode or None,
                 },
             )
 

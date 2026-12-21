@@ -664,6 +664,7 @@ async def test_thinking_level_forwarding_and_fallback(monkeypatch):
         mgr.workspaces_dir = test_ws
         try:
             rt = await mgr.create_council(
+                lifecycle_mode="mission",
                 name="Thinking API Test",
                 objective="Verify thinking persistence",
                 budget_usd=1.0,
@@ -868,6 +869,7 @@ async def test_coordinator_full_management_dm_broadcast_and_diagnostics():
 
         try:
             created = await coord.create_council(
+                lifecycle_mode="mission",
                 name="Full Management Test",
                 objective="Verify full coordinator parity, diagnostics, thinking levels, and room broadcast.",
                 budget_usd=12.0,
@@ -988,6 +990,7 @@ async def test_startup_recovery_pauses_stalled_running_with_no_interrupted_seats
 
         mgr1 = CouncilManager(base_dir=base_dir, workspaces_dir=ws_dir)
         rt = await mgr1.create_council(
+            lifecycle_mode="mission",
             name="Stalled Running Recovery",
             objective="Recover stalled running council honestly as PAUSED and resume on Play.",
             seats=[{"id": "seat_1", "display_name": "Alpha", "provider": "mock", "model_id": "mock-v1"}],
@@ -1260,6 +1263,7 @@ async def test_sha256_prefix_and_exclusive_perf_and_live_tool_steps_config(monke
         mgr.workspaces_dir = ws_dir
         try:
             rt = await mgr.create_council(
+                lifecycle_mode="mission",
                 name="Config Steps Council",
                 objective="Test live max_tool_steps_per_turn updates.",
                 seats=[{"id": "seat_1", "display_name": "Alpha", "provider": "mock", "model_id": "m1"}],
@@ -1303,6 +1307,7 @@ async def test_coordinator_complete_control_plane_parity(monkeypatch):
         )
         try:
             rt = await mgr.create_council(
+                lifecycle_mode="mission",
                 name="Original Title",
                 objective="Design and verify a clean CLI parser in /shared/.",
                 seats=[
@@ -1544,6 +1549,7 @@ async def test_session_py_packages_coordinator_thinking_and_config_endpoint(monk
 
         try:
             rt = await mgr.create_council(
+                lifecycle_mode="mission",
                 name="Pkg Council",
                 objective="Verify session-isolated packages.",
                 seats=[{"id": "seat_1", "display_name": "Alpha", "provider": "mock", "model_id": "m1"}],
@@ -1672,6 +1678,7 @@ async def test_context_hygiene_append_mode_and_verification_freeze(monkeypatch):
         mgr.workspaces_dir = ws_dir
         try:
             rt = await mgr.create_council(
+                lifecycle_mode="mission",
                 name="Freeze Council",
                 objective="Verify write freeze.",
                 seats=[
@@ -1815,6 +1822,7 @@ async def test_audit_security_and_edge_case_fixes():
         mgr.workspaces_dir = ws_root
         try:
             rt = await mgr.create_council(
+                lifecycle_mode="mission",
                 name="SecTest",
                 objective="Verify coordinator inspect_council path boundaries.",
                 seats=[{"id": "seat_1", "display_name": "S1", "provider": "mock", "model_id": "mock-fast", "role_brief": "Audit security boundaries."}],

@@ -260,6 +260,12 @@ export function initChrome() {
   document.getElementById("btn-coord-history-refresh")?.addEventListener("click", () => {
     loadCoordinatorHistory();
   });
+  document.getElementById("new-session-lifecycle")?.addEventListener("change", (e) => {
+    const capsRow = document.getElementById("new-session-caps-row");
+    if (!capsRow) return;
+    const mode = e.target.value;
+    capsRow.hidden = !(mode === "bounded" || mode === "continuous");
+  });
   initOpenAIOAuthUI();
 
   document.getElementById("coord-thinking-select")?.addEventListener("change", async (e) => {
@@ -1347,6 +1353,57 @@ export function syncHandoffCardsStatus(sessionId, sessionStatus) {
   });
 }
 
+export function renderMilestoneCard(card) {
+  const stream = document.getElementById("coordinator-chat-stream");
+  if (!stream || !card) return;
+  const welcome = stream.querySelector(".coord-welcome-card");
+  if (welcome) welcome.remove();
+
+  const sid = card.session_id || state.currentSessionId || "";
+  const isReview = String(card.signal_type || "").toUpperCase() === "READY_FOR_REVIEW";
+  const label = card.label || card.git_tag || (isReview ? "Ready for Review" : "Milestone");
+  const artifacts = Array.isArray(card.artifact_paths) ? card.artifact_paths : [];
+  const artifactsHtml = artifacts.length
+    ? `<div class="handoff-deliverables">${artifacts
+        .map((p) => {
+          const clean = String(p).replace(/^\/?(workspace\/)?shared\/?/, "");
+          return `<button type="button" class="handoff-file-btn" data-path="${escapeHtml(clean)}">/shared/${escapeHtml(clean)}</button>`;
+        })
+        .join("")}</div>`
+    : "";
+
+  const el = document.createElement("div");
+  el.className = "coord-handoff-card coord-milestone-card";
+  el.dataset.sessionId = sid;
+  el.innerHTML = `
+    <div class="launch-card-header">
+      <div class="launch-card-title">${isReview ? "📋 Ready for Review" : "🏁 Milestone"} · ${escapeHtml(label)}</div>
+      <span class="badge ${isReview ? "badge-amber" : "badge-purple"} mono-num">${escapeHtml(card.git_tag || `w${card.wave_id ?? 0}`)}</span>
+    </div>
+    ${card.summary ? `<div class="launch-card-objective">${escapeHtml(card.summary)}</div>` : ""}
+    ${artifactsHtml}
+    <div class="handoff-actions-row">
+      ${card.seq_id ? `<button type="button" class="btn btn-xs btn-outline milestone-fork-btn">Fork from here</button>` : ""}
+      <span class="dim" style="font-size:11px;">Non-blocking · by ${escapeHtml(card.seat_id || "seat")}</span>
+    </div>
+  `;
+  el.querySelectorAll(".handoff-file-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = btn.dataset.path;
+      if (p) actions.openSharedFileInDeck?.(p);
+    });
+  });
+  el.querySelector(".milestone-fork-btn")?.addEventListener("click", async () => {
+    const seqInput = document.getElementById("fork-target-seq");
+    const titleInput = document.getElementById("fork-session-title");
+    if (seqInput) seqInput.value = String(card.seq_id);
+    if (titleInput) titleInput.value = `Fork @ ${label}`;
+    openModal("fork-modal");
+  });
+  stream.appendChild(el);
+  stream.scrollTop = stream.scrollHeight;
+}
+
 export function renderHandoffCard(handoff, options = {}) {
   const stream = document.getElementById("coordinator-chat-stream");
   if (!stream || !handoff) return;
@@ -1841,24 +1898,41 @@ export function renderArenasModal() {
         <div class="arena-card-desc">${escapeHtml(arena.description || arena.objective || "")}</div>
       </div>
       ${seatRowsHtml ? `<div class="arena-seats-list">${seatRowsHtml}</div>` : ""}
+      <div class="arena-card-mode-row" style="margin:8px 0 6px; display:flex; gap:6px; align-items:center;">
+        <select class="form-input arena-mode-select" aria-label="Lifecycle Mode" style="font-size:12px; padding:5px 8px;">
+          <option value="" selected disabled>Choose mode…</option>
+          <option value="mission">Mission</option>
+          <option value="continuous">Continuous</option>
+          <option value="bounded">Bounded (6 waves)</option>
+        </select>
+      </div>
       <div class="arena-card-footer">
         <span class="mono-num dim">${formatCurrency(arena.budget_limit_usd ?? 10, 2)} cap</span>
         <button type="button" class="btn btn-primary btn-sm arena-launch-btn">Launch Arena</button>
       </div>
     `;
 
+    const modeSel = card.querySelector(".arena-mode-select");
     const launchBtn = card.querySelector(".arena-launch-btn");
     launchBtn?.addEventListener("click", async () => {
+      const chosenMode = modeSel?.value || "";
+      if (!chosenMode) {
+        showToast("Choose a lifecycle mode (Mission, Continuous, or Bounded) before launching.", "warning");
+        modeSel?.focus();
+        return;
+      }
       launchBtn.disabled = true;
       launchBtn.textContent = "Launching…";
       try {
-        const res = await api.launchArena(arena.id);
+        const payload = { lifecycle_mode: chosenMode };
+        if (chosenMode === "bounded") payload.max_waves = 6;
+        const res = await api.launchArena(arena.id, payload);
         closeAllModals();
         await actions.loadSessions?.();
         if (res?.session_id) {
           await actions.selectSession?.(res.session_id);
         }
-        showToast(`Launched ${arena.title || arena.name}`, "success");
+        showToast(`Launched ${arena.title || arena.name} (${chosenMode})`, "success");
       } catch (err) {
         showToast(`Failed to launch arena: ${err.message}`, "error");
         launchBtn.disabled = false;
@@ -1950,21 +2024,46 @@ async function handleCreateSession() {
   const titleEl = document.getElementById("new-session-title");
   const objEl = document.getElementById("new-session-objective");
   const budgetEl = document.getElementById("new-session-budget");
+  const modeEl = document.getElementById("new-session-lifecycle");
+  const maxWavesEl = document.getElementById("new-session-max-waves");
+  const cycleBudgetEl = document.getElementById("new-session-cycle-budget");
   const btn = document.getElementById("btn-confirm-create-session");
 
   const title = titleEl?.value.trim() || "Autonomous Synthesis Council";
   const objective = objEl?.value.trim() || "Collaborate autonomously to produce verified solutions.";
   const budget_limit_usd = Math.max(1, Number(budgetEl?.value || 10));
+  const lifecycle_mode = modeEl?.value || "";
+  if (!lifecycle_mode) {
+    showToast("Pick a lifecycle mode (Mission, Continuous, or Bounded) — no static default.", "warning");
+    modeEl?.focus();
+    return;
+  }
+
+  const payload = { title, objective, budget_limit_usd, lifecycle_mode };
+  const rawMaxW = Number.parseInt(maxWavesEl?.value || "", 10);
+  const rawCycleB = Number.parseFloat(cycleBudgetEl?.value || "");
+  if (lifecycle_mode === "bounded") {
+    if (Number.isFinite(rawMaxW) && rawMaxW >= 1) payload.max_waves = rawMaxW;
+    if (Number.isFinite(rawCycleB) && rawCycleB > 0) payload.cycle_budget_usd = rawCycleB;
+    if (!payload.max_waves && !payload.cycle_budget_usd) {
+      showToast("Bounded mode requires at least Max Waves or Cycle Budget ($).", "warning");
+      maxWavesEl?.focus();
+      return;
+    }
+  } else if (lifecycle_mode === "continuous") {
+    if (Number.isFinite(rawMaxW) && rawMaxW >= 1) payload.max_waves_per_cycle = rawMaxW;
+    if (Number.isFinite(rawCycleB) && rawCycleB > 0) payload.cycle_budget_usd = rawCycleB;
+  }
 
   if (btn) btn.disabled = true;
   try {
-    const res = await api.createSession({ title, objective, budget_limit_usd });
+    const res = await api.createSession(payload);
     closeAllModals();
     await actions.loadSessions?.();
     if (res?.session_id) {
       await actions.selectSession?.(res.session_id);
     }
-    showToast(`Created council "${title}"`, "success");
+    showToast(`Created ${lifecycle_mode} council "${title}"`, "success");
   } catch (err) {
     showToast(`Failed to create council: ${err.message}`, "error");
   } finally {

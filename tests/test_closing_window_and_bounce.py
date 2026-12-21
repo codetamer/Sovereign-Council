@@ -37,12 +37,12 @@ async def test_closing_window_veto(tmp_path: Path):
     await engine.start_session("sess_cw_veto")
 
     # 1. Seat 1 signals OBJECTIVE_COMPLETE
-    res1 = await engine.signal_coordinator(
+    res1 = await engine._handle_objective_complete(
         session_id="sess_cw_veto",
         seat_id="seat_1",
-        signal_type="OBJECTIVE_COMPLETE",
         summary="Engine ready for production review",
         artifact_paths=["/workspace/shared/game.py"],
+        wave_id=0,
     )
     assert res1["status"] == "success"
 
@@ -91,12 +91,12 @@ async def test_uncontested_closing_handoff(tmp_path: Path):
     await engine.start_session("sess_cw_handoff")
 
     # 1. Seat s1 signals OBJECTIVE_COMPLETE
-    await engine.signal_coordinator(
+    await engine._handle_objective_complete(
         session_id="sess_cw_handoff",
         seat_id="s1",
-        signal_type="OBJECTIVE_COMPLETE",
         summary="All features done",
         artifact_paths=["/workspace/shared/main.py"],
+        wave_id=0,
     )
 
     # 2. Seat s2 confirms via pass_turn
@@ -144,11 +144,12 @@ async def test_auto_close_on_handoff(tmp_path: Path):
     await engine.start_session("sess_auto_close")
 
     # s1 initiates closing
-    await engine.signal_coordinator(
+    await engine._handle_objective_complete(
         session_id="sess_auto_close",
         seat_id="s1",
-        signal_type="OBJECTIVE_COMPLETE",
         summary="Done",
+        artifact_paths=[],
+        wave_id=0,
     )
 
     # s2 passes turn
@@ -266,12 +267,12 @@ async def test_unanimous_closing_ticket_all_members_must_agree(tmp_path: Path):
     await engine.start_session("sess_unanimous")
 
     # Step 1: Seat s1 issues the Closing Ticket (OBJECTIVE_COMPLETE)
-    res1 = await engine.signal_coordinator(
+    res1 = await engine._handle_objective_complete(
         session_id="sess_unanimous",
         seat_id="s1",
-        signal_type="OBJECTIVE_COMPLETE",
         summary="Architecture and initial code ready in /shared/lib.py",
         artifact_paths=["/workspace/shared/lib.py"],
+        wave_id=0,
     )
     assert res1["status"] == "success"
     sess = storage.get_session("sess_unanimous")
@@ -303,12 +304,12 @@ async def test_unanimous_closing_ticket_all_members_must_agree(tmp_path: Path):
     assert len(handoffs) == 0
 
     # Step 4: Seat s1 issues Closing Ticket again after fixes
-    await engine.signal_coordinator(
+    await engine._handle_objective_complete(
         session_id="sess_unanimous",
         seat_id="s1",
-        signal_type="OBJECTIVE_COMPLETE",
         summary="Fuzz test failures fixed.",
         artifact_paths=["/workspace/shared/lib.py"],
+        wave_id=0,
     )
     # Seat s2 agrees
     await engine.signal_coordinator(

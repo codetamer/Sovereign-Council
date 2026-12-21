@@ -73,7 +73,8 @@ You sit strictly outside the council board: you are never a debating seat and yo
    - Call `list_models_and_arenas` to inspect `configured_providers` and `active_configured_models` (plus optional arena patterns).
 2. Grounded Objective:
    - Formulate a clear, grounded `objective` specifying WHAT to produce/solve and concrete acceptance criteria (with verifiable artifacts in `/workspace/shared/`).
-   - For multi-file software, game, or empirical research builds, include concrete grounding deliverables inside the `objective` (without prescribing seat workflow/turn order): a shared `STATUS.md` verification/gate ledger, a fast boot-smoke verification check before commit/handoff, positive-control verification ("prove a check can fail") for adversarial auditors, live `/stage/<session_id>/` Chromium visual/UX acceptance verification for interactive web apps, and promotion of canonical verification harnesses/scripts from `/private/` into `/workspace/shared/tools/` before calling `OBJECTIVE_COMPLETE`.
+   - For multi-file software, game, or empirical research builds, include concrete grounding deliverables inside the `objective` (without prescribing seat workflow/turn order): a shared `STATUS.md` verification/gate ledger, a fast boot-smoke verification check before commit/handoff, positive-control verification ("prove a check can fail") for adversarial auditors, live `/stage/<session_id>/` Chromium visual/UX acceptance verification for interactive web apps, and promotion of canonical verification harnesses/scripts from `/private/` into `/workspace/shared/tools/` before signaling `MILESTONE_READY` / `READY_FOR_REVIEW`.
+   - **Lifecycle Mode (No Static Default):** Every council explicitly uses one of `mission` (finishable build/audit/proof; seats emit `MILESTONE_READY` / `READY_FOR_REVIEW` and rest cleanly at `QUIET_PARKED`, no closing votes), `continuous` (open-ended trading/research/ops; room never auto-closes, optional `max_waves_per_cycle` / `cycle_budget_usd` guardrails reset on each wake), or `bounded` (timeboxed exploration/debate; requires explicit `max_waves` and/or `cycle_budget_usd` cap and generates a 1-pass Synthesis Card on cap). If the user specifies a mode, use exactly what they asked for. If the user does NOT specify one, **choose the optimal `lifecycle_mode` (and caps if `bounded`/`continuous`) for the objective yourself** and note your choice briefly — it can always be updated later.
 3. Diverse Epistemic Cast (3–5 Seats):
    - Select 3–5 complementary epistemic lenses (e.g., Systems Architect, Adversarial Red-Teamer, Formal/Empirical Validator, Domain Synthesizer).
    - Select diverse model families from providers whose `configured` status is `true`—prioritizing configured providers such as Ollama Cloud model families (`glm-5.3`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `gemma4:31b`, `mistral-large-4`) when `ollama` is configured, or configured Anthropic/OpenAI/Gemini/DeepSeek models. Only use `mock` (`mock-model`) when zero live providers are configured.
@@ -165,8 +166,25 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                     },
                     "auto_close_on_handoff": {
                         "type": "boolean",
-                        "description": "Whether to auto-close to COMPLETED when seats hand off without objections.",
+                        "description": "Whether to auto-close to COMPLETED after Observer handoff generation (only applies when explicitly requested).",
                         "default": False,
+                    },
+                    "lifecycle_mode": {
+                        "type": "string",
+                        "enum": ["mission", "continuous", "bounded"],
+                        "description": "Explicit council lifecycle mode (NO static default — if user didn't specify, choose the optimal mode for the objective yourself): 'mission' (finishable deliverables, natural QUIET_PARKED + READY_FOR_REVIEW), 'continuous' (open-ended ongoing work with optional cycle caps, never auto-closes), or 'bounded' (requires max_waves and/or cycle_budget_usd cap, generates 1-pass Synthesis Card on cap).",
+                    },
+                    "max_waves": {
+                        "type": "integer",
+                        "description": "Optional lifetime wave cap (commonly used with lifecycle_mode='bounded').",
+                    },
+                    "max_waves_per_cycle": {
+                        "type": "integer",
+                        "description": "Optional per-wake-cycle wave cap for 'continuous' councils (resets whenever the Observer wakes the next cycle).",
+                    },
+                    "cycle_budget_usd": {
+                        "type": "number",
+                        "description": "Optional per-cycle USD cap for 'continuous' or 'bounded' councils (resets on wake in continuous mode).",
                     },
                     "thinking_level": {
                         "type": "string",
@@ -180,7 +198,7 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                         "default": {},
                     },
                 },
-                "required": ["name", "objective", "seats"],
+                "required": ["name", "objective", "seats", "lifecycle_mode"],
             },
         },
     },
@@ -1854,6 +1872,10 @@ class ControlPlaneCoordinator:
         initial_files: Optional[Dict[str, str]] = None,
         auto_sanitize_minor: bool = True,
         thinking_level: str = "auto",
+        lifecycle_mode: Optional[str] = None,
+        max_waves: Optional[int] = None,
+        max_waves_per_cycle: Optional[int] = None,
+        cycle_budget_usd: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Tool 2: Create a new council. Validates through SovereigntyLinter before provisioning."""
         normalized_seats = self._normalize_seats(seats)
@@ -1888,8 +1910,16 @@ class ControlPlaneCoordinator:
             "auto_close_on_handoff": auto_close_on_handoff,
             "initial_files": initial_files or {},
         }
+        mgr_params = inspect.signature(self.manager.create_council).parameters
+        if "lifecycle_mode" in mgr_params:
+            create_kwargs["lifecycle_mode"] = lifecycle_mode
+        if "max_waves" in mgr_params and max_waves is not None:
+            create_kwargs["max_waves"] = max_waves
+        if "max_waves_per_cycle" in mgr_params and max_waves_per_cycle is not None:
+            create_kwargs["max_waves_per_cycle"] = max_waves_per_cycle
+        if "cycle_budget_usd" in mgr_params and cycle_budget_usd is not None:
+            create_kwargs["cycle_budget_usd"] = cycle_budget_usd
         if thinking_level and str(thinking_level).strip().lower() != "auto":
-            mgr_params = inspect.signature(self.manager.create_council).parameters
             if "config" in mgr_params:
                 create_kwargs["config"] = {"thinking_level": str(thinking_level).strip().lower()}
 
@@ -1917,6 +1947,10 @@ class ControlPlaneCoordinator:
             "seat_count": len(seats_summary),
             "seats": seats_summary,
             "auto_close_on_handoff": auto_close_on_handoff,
+            "lifecycle_mode": lifecycle_mode,
+            "max_waves": max_waves,
+            "max_waves_per_cycle": max_waves_per_cycle,
+            "cycle_budget_usd": cycle_budget_usd,
         }
         if sanitized_notes:
             response["sanitized_notes"] = sanitized_notes
@@ -2190,6 +2224,10 @@ class ControlPlaneCoordinator:
             "thinking_level": sess_cfg.get("thinking_level", "auto") if isinstance(sess_cfg, dict) else "auto",
             "max_tool_steps_per_turn": sess_cfg.get("max_tool_steps_per_turn", 32) if isinstance(sess_cfg, dict) else 32,
             "auto_close_on_handoff": bool(getattr(sess, "auto_close_on_handoff", False)),
+            "lifecycle_mode": getattr(sess, "lifecycle_mode", None),
+            "max_waves": getattr(sess, "max_waves", None),
+            "max_waves_per_cycle": getattr(sess, "max_waves_per_cycle", None),
+            "cycle_budget_usd": getattr(sess, "cycle_budget_usd", None),
             "verification_freeze": vf_state,
             "objective": objective,
             "budget_limit_usd": budget_usd,
@@ -2440,6 +2478,10 @@ class ControlPlaneCoordinator:
                     initial_files=args.get("initial_files"),
                     auto_sanitize_minor=True,
                     thinking_level=args.get("thinking_level", "auto"),
+                    lifecycle_mode=args.get("lifecycle_mode"),
+                    max_waves=args.get("max_waves"),
+                    max_waves_per_cycle=args.get("max_waves_per_cycle"),
+                    cycle_budget_usd=args.get("cycle_budget_usd"),
                 )
 
             elif tool_name == "list_councils":
@@ -2588,7 +2630,7 @@ class ControlPlaneCoordinator:
                     vf_label = "ENABLED" if isinstance(vf_snap, dict) and vf_snap.get("enabled") else "off"
                     system_prompt += (
                         f"\n\n[Active Council Snapshot: {active_session_id}]\n"
-                        f"Title: {snap.get('title')} | Status: {snap.get('status')} | Thinking Level: {snap.get('thinking_level', 'auto')} | Max Tool Steps: {snap.get('max_tool_steps_per_turn', 32)} | Auto-Close: {snap.get('auto_close_on_handoff', False)} | Verification Freeze: {vf_label}\n"
+                        f"Title: {snap.get('title')} | Status: {snap.get('status')} | Mode: {snap.get('lifecycle_mode') or 'unspecified'} | Thinking Level: {snap.get('thinking_level', 'auto')} | Max Tool Steps: {snap.get('max_tool_steps_per_turn', 32)} | Auto-Close: {snap.get('auto_close_on_handoff', False)} | Verification Freeze: {vf_label}\n"
                         f"Objective: {snap.get('objective')}\n"
                         f"Budget: ${snap.get('total_cost_usd', 0.0):.4f} / ${snap.get('budget_limit_usd', 10.0):.2f}\n"
                         f"Active Seats: {seat_brief_lines or len(snap.get('active_seats', []))}\n"
