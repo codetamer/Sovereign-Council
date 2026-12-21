@@ -1,46 +1,51 @@
 # 🏛️ Sovereign AI Council
 
-**Don't ask one AI and hope it's right. Put a team of different AIs in a room — let them debate, build, test each other's work, and hand you the finished result.**
+**One AI guesses. A council debates, builds, tests each other's work, and ships.**
 
-Sovereign AI Council gives you a visual command center where multiple AI models (Ollama Cloud, OpenAI, Anthropic Claude, Gemini, DeepSeek, or OpenRouter) work together as an independent team — while **you** stay in complete control from the outside.
-
----
-
-## What Can You Do With It?
-
-Whether you're building a product, researching a hard topic, or experimenting, just describe what you want and launch a tailored council:
-
-- 🎮 **Build Playable Web Games & Apps:** Spin up a Game Architect, Combat/Mechanics Designer, Visual & Sound FX Artist, and Adversarial QA Tester. Watch them write the game, open it in a real browser, take screenshots to fix UI bugs, and hand you a playable build.
-- 🔬 **Deep Research & Fact-Checking:** Have multiple models search the live web, read academic papers (arXiv, PubMed, OpenAlex), cross-check each other's sources, and surface disagreements instead of hiding them.
-- 🧮 **Math, Data & Code Verification:** Give models real Python tools (`NumPy`, `SciPy`, `SymPy`, `Pandas`, `Matplotlib`, `Z3`) so they don't just guess an answer — they prove it, chart it, and write tests peers must verify.
-- 📈 **Trading & Strategy Simulations:** Test trading hypotheses against live crypto/stock prices and a `$100,000` paper-trading portfolio, or debate business and strategy decisions with built-in red-team critics.
-- 📄 **Polished Reports & Spreadsheets:** Generate real Markdown, Word (`.docx`), PDF, and Excel (`.xlsx`) deliverables audited by multiple reviewers before handoff.
+Put a room full of different AIs together — powered by your **existing ChatGPT subscription (OAuth)**, Ollama Cloud, OpenAI API, Claude, Gemini, DeepSeek, or OpenRouter — and watch them collaborate as an independent team while **you** steer cleanly from the outside.
 
 ---
 
-## How It Works (4 Simple Steps)
+### ✨ Why People Love It
 
-1. **Tell the Coordinator what you need** in plain English — no complex prompt engineering required.
-2. **Your team is assembled & launched automatically:** The Coordinator picks diverse AI models with distinct viewpoints, writes their roles, starts the room, and steps aside so it burns zero extra tokens while they work.
-3. **Watch live or jump in anytime:** Read the council's public discussion, inspect any seat's private workspace, drop your own files, pause or step wave-by-wave, adjust how deeply models think, or just chat with the Coordinator to reshape anything mid-run.
-4. **Get a clean final handoff:** Work only wraps up when the whole team agrees nothing is broken — handing you an executive summary, clickable deliverables, and a live preview.
+Most AI tools give you a single chatbot that agrees with whatever you say. **Sovereign AI Council** builds a real working team where every member thinks privately first, challenges bad ideas, runs real code in a sandbox, inspects live browser screenshots, and refuses to call a project "done" until the whole room signs off.
 
 ---
 
-## Standout Features
+## 🚀 What You Can Build & Do
 
-- **Real Disagreement, Better Answers:** Every seat starts independently before seeing what peers think, and no single AI can force an early shutdown without the rest of the council agreeing.
-- **Live Browser Stage:** Web apps and games built by the council render immediately right inside the app (`Preview / Stage`) — and seats can inspect screenshots and console errors themselves.
-- **1-Click Time-Travel Forking:** Curious what would happen if your council took a different path halfway through? Fork any session from any point in history into a new timeline.
-- **Built-In Safety & Approval Firewall:** Code runs inside isolated sandboxes, external/risky actions pause for your approval, and every edit to shared files is tracked automatically in Git.
-- **Conversation-Driven Control:** Never dig through confusing configs — tell the Coordinator *"switch the QA seat to a deeper thinking mode," "change the goal to focus on mobile,"* or *"check if the tests actually pass right now"* and it handles it live.
-- **5 Ready-Made Starter Arenas:** Launch straight into **Game Forge**, **Math Research**, **Quant Trading**, **Debate & Strategy**, or an **Empty Canvas**.
+- 🎮 **Ship Playable Web Games & Apps** — Cast a Game Architect, Mechanics Designer, Visual/Sound Artist, and Adversarial QA Tester. They write the code, open it in a real browser, take screenshots, catch UI bugs, and hand you a live playable build.
+- 🔬 **Deep Research That Checks Its Own Facts** — Send multiple models onto the live web and academic databases (arXiv, OpenAlex, Crossref, PubMed) to cross-check claims and surface honest disagreements instead of hiding them.
+- 🧮 **Math, Data & Code You Can Trust** — Give models a real isolated Python lab (`NumPy`, `SciPy`, `SymPy`, `Pandas`, `Matplotlib`, `Z3`) so they prove answers, plot charts, and run tests instead of guessing.
+- 📈 **Live Trading & Strategy Labs** — Test ideas against live crypto and stock prices with paper-trading portfolios, or pressure-test business plans with built-in red-team critics.
+- 📄 **Finished Reports & Spreadsheets** — Produce real Markdown, Word (`.docx`), PDF, and Excel (`.xlsx`) files reviewed by multiple seats before delivery.
 
 ---
 
-## Quickstart
+## ⚡ Standout Features
 
-### 1. Install
+- 🔐 **Use Your ChatGPT Subscription (No Separate API Key Needed)** — Click **OpenAI** inside the Coordinator drawer to sign in with ChatGPT Plus, Pro, Team, or Enterprise via local PKCE OAuth (or import your existing `~/.codex/auth.json`). Tokens stay strictly on your machine (`0600`).
+- 🧠 **Zero-Micromanagement Coordinator** — Just describe your goal in plain English. The Coordinator assembles diverse models with sharp roles, starts the room, and steps aside (burning **zero tokens**) while the council works.
+- 🤝 **Honest Debate & Unanimous Sign-Off** — No seat can unilaterally rush an early shutdown. Every member can object, verify, whisper privately, or ask you for help without blocking the team.
+- 🌐 **Live Browser Stage** — Web apps and games render instantly inside the app (`Preview / Stage`), where seats can check console errors and visual screenshots themselves.
+- ⏪ **1-Click Time-Travel Forking** — Wonder what happens if your council chose a different direction halfway through? Fork any session from any moment into a brand-new timeline.
+- 🛡️ **Sandboxed Tools & Approval Firewall** — Code runs inside isolated OS sandboxes (`bwrap`), sensitive actions pause for your approval, and every shared file edit is tracked automatically in Git.
+- 🎯 **5 Ready-to-Launch Arenas** — Jump straight into **Game Forge**, **Math Research**, **Quant Trading**, **Debate & Strategy**, or an **Empty Canvas** — and run multiple councils side by side.
+
+---
+
+## 🛠️ How It Works in 4 Steps
+
+1. **Describe what you want** in plain English (or pick a starter arena).
+2. **Your council launches automatically** with diverse models, isolated workspaces, and clear verification criteria.
+3. **Watch live or reshape mid-run** — inspect public debate, private notes, Git diffs, and live previews, or tell the Coordinator *"switch QA to high thinking"*, *"add a security auditor"*, or *"check if the tests actually pass."*
+4. **Receive an executive handoff** — complete with deliverables, verification status, dissenting notes, and live preview links.
+
+---
+
+## ⚡ Quickstart
+
+### 1. Clone & Install
 ```bash
 git clone https://github.com/codetamer/Sovereign-Council.git
 cd Sovereign-Council
@@ -51,20 +56,22 @@ pip install --only-binary=:all: -r requirements.txt
 playwright install chromium
 ```
 
-### 2. Add Your API Keys
-```bash
-cp .env.example .env
-# Open .env and add your key(s) — e.g. OLLAMA_API_KEYS, OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.
-```
+### 2. Connect a Model (Pick Any!)
+- **ChatGPT Subscription (OAuth):** Just start the app, open the **Coordinator** drawer, and click **OpenAI → Sign in with ChatGPT** (no API key required!).
+- **API Keys (Optional):**
+  ```bash
+  cp .env.example .env
+  # Add OLLAMA_API_KEYS, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, etc.
+  ```
 
-### 3. Start the Studio
+### 3. Launch the Studio
 ```bash
 uvicorn orchestrator.main:app --host 127.0.0.1 --port 8090
 ```
 
-Open **[http://127.0.0.1:8090](http://127.0.0.1:8090)** in your browser, pick a starter arena or tell the Coordinator what you want to build, and watch your council go to work.
+Open **[http://127.0.0.1:8090](http://127.0.0.1:8090)** and put your first AI council to work.
 
-*(Optional: run `.venv/bin/pytest tests/ -v` anytime to verify all 153 built-in checks pass on your setup.)*
+*(Optional: run `.venv/bin/pytest tests/ -q` anytime — **176** automated checks covering safety, sandbox isolation, OAuth, bridges, coordinator, and UI endpoints.)*
 
 ---
 

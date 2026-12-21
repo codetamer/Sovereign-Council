@@ -45,6 +45,9 @@ _OLLAMA_KEY_COUNTER = 0
 _OLLAMA_KEY_LOCK = threading.Lock()
 _OLLAMA_MODELS_CACHE: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
 _OLLAMA_MODELS_CACHE_LOCK = threading.Lock()
+_OLLAMA_REFRESH_TASK: Optional[asyncio.Task] = None
+_REVOKED_KEYS: set[Tuple[str, str]] = set()
+_REVOKED_KEYS_LOCK = threading.Lock()
 _SHARED_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
 _CLIENT_POOL_LOCK = threading.Lock()
 
@@ -235,10 +238,16 @@ def get_ollama_base_url(provider_name: str = "ollama", has_keys: Optional[bool] 
 def get_configured_providers() -> Dict[str, bool]:
     """Return mapping of provider name -> whether credentials/endpoints are configured."""
     load_env_file()
+    try:
+        from orchestrator.openai_oauth import is_openai_oauth_configured
+        oauth_ready = is_openai_oauth_configured()
+    except Exception:
+        oauth_ready = False
     return {
         "ollama": bool(get_ollama_api_keys()) or bool(os.environ.get("OLLAMA_BASE_URL")),
         "anthropic": bool(os.environ.get("ANTHROPIC_API_KEY")),
         "openai": bool(os.environ.get("OPENAI_API_KEY")),
+        "openai_oauth": oauth_ready,
         "deepseek": bool(os.environ.get("DEEPSEEK_API_KEY")),
         "gemini": bool(os.environ.get("GEMINI_API_KEY")),
         "openrouter": bool(os.environ.get("OPENROUTER_API_KEY")),
@@ -369,8 +378,22 @@ def fetch_ollama_models(force_refresh: bool = False) -> List[Dict[str, Any]]:
         running_loop = None
 
     if running_loop is not None and running_loop.is_running():
+        global _OLLAMA_REFRESH_TASK
         try:
-            running_loop.create_task(fetch_ollama_models_async(force_refresh=force_refresh))
+            if _OLLAMA_REFRESH_TASK is None or _OLLAMA_REFRESH_TASK.done():
+                task = running_loop.create_task(fetch_ollama_models_async(force_refresh=force_refresh))
+                _OLLAMA_REFRESH_TASK = task
+
+                def _clear_task(done_task: asyncio.Task) -> None:
+                    global _OLLAMA_REFRESH_TASK
+                    if _OLLAMA_REFRESH_TASK is done_task:
+                        _OLLAMA_REFRESH_TASK = None
+                    try:
+                        done_task.exception()
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+                task.add_done_callback(_clear_task)
         except Exception:
             pass
         with _OLLAMA_MODELS_CACHE_LOCK:
@@ -461,10 +484,22 @@ class LLMResponse:
 
 PRICING_TABLE_PER_MILLION: Dict[str, Tuple[float, float, float]] = {
     # Model prefix/match: (price_input, price_cache_read, price_output)
+    "claude-opus-4-1": (15.00, 1.50, 75.00),
+    "claude-opus-4": (15.00, 1.50, 75.00),
+    "claude-sonnet-4-5": (3.00, 0.30, 15.00),
+    "claude-sonnet-4": (3.00, 0.30, 15.00),
+    "claude-haiku-4-5": (1.00, 0.10, 5.00),
+    "claude-haiku-4": (0.80, 0.08, 4.00),
     "claude-3-7-sonnet": (3.00, 0.30, 15.00),
     "claude-3-5-sonnet": (3.00, 0.30, 15.00),
     "claude-3-5-haiku": (0.80, 0.08, 4.00),
     "claude-3-opus": (15.00, 1.50, 75.00),
+    "gpt-5": (1.25, 0.125, 10.00),
+    "gpt-5-mini": (0.25, 0.025, 2.00),
+    "gpt-5-nano": (0.05, 0.005, 0.40),
+    "gpt-4.1": (2.00, 0.50, 8.00),
+    "gpt-4.1-mini": (0.40, 0.10, 1.60),
+    "gpt-4.1-nano": (0.10, 0.025, 0.40),
     "gpt-4o": (2.50, 1.25, 10.00),
     "gpt-4o-mini": (0.15, 0.075, 0.60),
     "o1": (15.00, 7.50, 60.00),
@@ -472,9 +507,13 @@ PRICING_TABLE_PER_MILLION: Dict[str, Tuple[float, float, float]] = {
     "o3": (2.00, 0.50, 8.00),
     "o3-mini": (1.10, 0.55, 4.40),
     "o4-mini": (1.10, 0.275, 4.40),
-    "deepseek-chat": (0.14, 0.014, 0.28),
+    "deepseek-v3": (0.27, 0.07, 1.10),
+    "deepseek-chat": (0.27, 0.07, 1.10),
     "deepseek-reasoner": (0.55, 0.14, 2.19),
     "deepseek-r1": (0.55, 0.14, 2.19),
+    "gemini-2.5-pro": (1.25, 0.3125, 10.00),
+    "gemini-2.5-flash": (0.30, 0.075, 2.50),
+    "gemini-2.5-flash-lite": (0.10, 0.025, 0.40),
     "gemini-2.0-flash": (0.10, 0.025, 0.40),
     "gemini-1.5-pro": (1.25, 0.3125, 5.00),
     "gemini-1.5-flash": (0.075, 0.01875, 0.30),
@@ -728,6 +767,35 @@ class AnthropicAdapter(ProviderAdapter):
             else:
                 anthropic_messages.append({"role": role, "content": str(content) or "(empty)"})
 
+        # Add ephemeral cache breakpoint on the history block (messages[0]) BEFORE merging
+        # consecutive same-role messages, so Anthropic both receives valid role alternation
+        # AND caches the append-only history prefix separately from the volatile tail block.
+        if len(anthropic_messages) >= 2 and anthropic_messages[0]["role"] == "user":
+            hist_content = anthropic_messages[0]["content"]
+            if isinstance(hist_content, str):
+                anthropic_messages[0]["content"] = [
+                    {
+                        "type": "text",
+                        "text": hist_content,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ]
+            elif isinstance(hist_content, list) and hist_content and isinstance(hist_content[-1], dict):
+                hist_content[-1] = {**hist_content[-1], "cache_control": {"type": "ephemeral"}}
+
+        # Merge consecutive same-role messages (Anthropic requires strict role alternation)
+        merged_messages: List[Dict[str, Any]] = []
+        for msg in anthropic_messages:
+            if merged_messages and merged_messages[-1]["role"] == msg["role"]:
+                prev_c = merged_messages[-1]["content"]
+                curr_c = msg["content"]
+                prev_blocks = prev_c if isinstance(prev_c, list) else [{"type": "text", "text": str(prev_c)}]
+                curr_blocks = curr_c if isinstance(curr_c, list) else [{"type": "text", "text": str(curr_c)}]
+                merged_messages[-1]["content"] = prev_blocks + curr_blocks
+            else:
+                merged_messages.append(msg)
+        anthropic_messages = merged_messages
+
         # Format request payload
         thinking_level = normalize_thinking_level(config.get("thinking_level"))
         anthropic_budgets = {"low": 2048, "medium": 6144, "high": 12288, "xhigh": 20480}
@@ -743,7 +811,7 @@ class AnthropicAdapter(ProviderAdapter):
             "temperature": temperature,
         }
         if thinking_level in anthropic_budgets:
-            budget_tok = int(config.get("thinking_budget_tokens") or anthropic_budgets[thinking_level])
+            budget_tok = max(1024, int(config.get("thinking_budget_tokens") or anthropic_budgets[thinking_level]))
             payload["thinking"] = {"type": "enabled", "budget_tokens": budget_tok}
             payload["max_tokens"] = max(max_tokens, budget_tok + 4096)
             payload["temperature"] = 1.0  # Required by Anthropic Messages API when thinking is enabled
@@ -761,9 +829,24 @@ class AnthropicAdapter(ProviderAdapter):
 
         async def _do_post():
             client = self._client if self._client is not None else get_shared_async_client()
-            resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
-            resp.raise_for_status()
-            return resp.json()
+            active_payload = dict(payload)
+            try:
+                resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=active_payload)
+                resp.raise_for_status()
+                return resp.json()
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 400 and "thinking" in active_payload:
+                    err_body = (exc.response.text or "").lower()
+                    if any(tok in err_body for tok in ("thinking", "budget", "unsupported", "not supported")):
+                        active_payload.pop("thinking", None)
+                        active_payload["temperature"] = temperature
+                        logger.info(
+                            f"anthropic/{model_id} rejected thinking parameter; retrying cleanly without thinking."
+                        )
+                        resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=active_payload)
+                        resp.raise_for_status()
+                        return resp.json()
+                raise
 
         data = await call_with_retry(_do_post)
 
@@ -840,7 +923,6 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         self.default_headers = default_headers or {}
         self._client = client
         self.provider_name = provider_name
-        self._revoked_keys: set[str] = set()
 
     def _next_api_key_sequence(self) -> List[str]:
         """Return ordered API keys for round-robin load sharing and failover."""
@@ -851,17 +933,19 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             start = _OLLAMA_KEY_COUNTER % len(self.api_keys)
             _OLLAMA_KEY_COUNTER += 1
         rotated = self.api_keys[start:] + self.api_keys[:start]
-        if not self._revoked_keys:
+        with _REVOKED_KEYS_LOCK:
+            revoked_snapshot = {k for (ep, k) in _REVOKED_KEYS if ep == self.base_url}
+        if not revoked_snapshot:
             return rotated
-        valid_keys = [k for k in rotated if k not in self._revoked_keys]
-        revoked_keys = [k for k in rotated if k in self._revoked_keys]
+        valid_keys = [k for k in rotated if k not in revoked_snapshot]
+        revoked_keys = [k for k in rotated if k in revoked_snapshot]
         return valid_keys + revoked_keys if valid_keys else rotated
 
     @staticmethod
     def _is_reasoning_model_without_temp_max_tokens(model_id: str) -> bool:
-        """Return True for OpenAI o1/o3/o4-series models that reject temperature/max_tokens."""
+        """Return True for OpenAI o1/o3/o4/gpt-5 series models that reject temperature/max_tokens."""
         bare_model = (model_id or "").strip().lower().split("/")[-1].split(":")[0]
-        return bool(re.match(r"^o[134](?:$|[-.])", bare_model))
+        return bool(re.match(r"^(?:o[134]|gpt-5)(?:$|[-.])", bare_model))
 
     async def generate(
         self,
@@ -881,19 +965,26 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     if isinstance(b, dict):
                         btype = b.get("type")
                         if btype == "image":
+                            detail = b.get("detail")
                             if "source" in b:
                                 src = b["source"]
                                 media_type = src.get("media_type", "image/png")
                                 data = src.get("data", "")
+                                img_obj: Dict[str, Any] = {"url": f"data:{media_type};base64,{data}"}
+                                if detail in ("low", "high", "auto"):
+                                    img_obj["detail"] = detail
                                 openai_blocks.append({
                                     "type": "image_url",
-                                    "image_url": {"url": f"data:{media_type};base64,{data}"},
+                                    "image_url": img_obj,
                                 })
                             elif "path" in b:
                                 mime, b64 = encode_image_file_to_base64(b["path"])
+                                img_obj = {"url": f"data:{mime};base64,{b64}"}
+                                if detail in ("low", "high", "auto"):
+                                    img_obj["detail"] = detail
                                 openai_blocks.append({
                                     "type": "image_url",
-                                    "image_url": {"url": f"data:{mime};base64,{b64}"},
+                                    "image_url": img_obj,
                                 })
                             else:
                                 openai_blocks.append(b)
@@ -965,27 +1056,30 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     headers["Authorization"] = f"Bearer {candidate_key}"
                 headers.update(self.default_headers)
                 try:
-                    resp = await client.post(endpoint, headers=headers, json=active_payload)
-                    resp.raise_for_status()
-                    return resp.json()
-                except httpx.HTTPStatusError as exc:
-                    last_err = exc
-                    # Gracefully fall back if a provider/model rejects reasoning_effort (or xhigh) with HTTP 400
-                    if exc.response.status_code == 400 and "reasoning_effort" in active_payload:
-                        err_body = (exc.response.text or "").lower()
-                        if any(tok in err_body for tok in ("reasoning_effort", "reasoning", "effort", "xhigh", "unsupported")):
-                            if active_payload.get("reasoning_effort") == "xhigh":
-                                active_payload["reasoning_effort"] = "high"
-                            else:
-                                active_payload.pop("reasoning_effort", None)
-                            logger.info(
-                                f"{self.provider_name}/{model_id} rejected reasoning_effort; retrying cleanly with {active_payload.get('reasoning_effort', 'provider default')}."
-                            )
+                    while True:
+                        try:
                             resp = await client.post(endpoint, headers=headers, json=active_payload)
                             resp.raise_for_status()
                             return resp.json()
+                        except httpx.HTTPStatusError as exc:
+                            # Gracefully fall back in a loop: xhigh -> high -> pop("reasoning_effort")
+                            if exc.response.status_code == 400 and "reasoning_effort" in active_payload:
+                                err_body = (exc.response.text or "").lower()
+                                if any(tok in err_body for tok in ("reasoning_effort", "reasoning", "effort", "xhigh", "unsupported")):
+                                    if active_payload.get("reasoning_effort") == "xhigh":
+                                        active_payload["reasoning_effort"] = "high"
+                                    else:
+                                        active_payload.pop("reasoning_effort", None)
+                                    logger.info(
+                                        f"{self.provider_name}/{model_id} rejected reasoning_effort; retrying cleanly with {active_payload.get('reasoning_effort', 'provider default')}."
+                                    )
+                                    continue
+                            raise
+                except httpx.HTTPStatusError as exc:
+                    last_err = exc
                     if exc.response.status_code == 401 and candidate_key:
-                        self._revoked_keys.add(candidate_key)
+                        with _REVOKED_KEYS_LOCK:
+                            _REVOKED_KEYS.add((self.base_url, candidate_key))
                     # Fail over immediately to next rotated key on quota/auth errors before outer backoff
                     if exc.response.status_code in (401, 403, 429) and idx + 1 < len(key_sequence):
                         logger.warning(
@@ -1002,10 +1096,30 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         choices = data.get("choices") or []
         choice = choices[0] if choices else {}
         message = choice.get("message") or {}
-        content = message.get("content") or ""
+        raw_content = message.get("content")
+        thought_parts: List[str] = []
+        if isinstance(raw_content, list):
+            text_parts: List[str] = []
+            for blk in raw_content:
+                if isinstance(blk, dict):
+                    btype = str(blk.get("type") or "").lower()
+                    if btype in ("thinking", "reasoning", "reasoning_content"):
+                        t_val = blk.get("thinking") or blk.get("reasoning") or blk.get("text") or ""
+                        if isinstance(t_val, str) and t_val.strip():
+                            thought_parts.append(t_val.strip())
+                    else:
+                        txt_val = blk.get("text") or blk.get("content") or ""
+                        if isinstance(txt_val, str) and txt_val:
+                            text_parts.append(txt_val)
+                elif isinstance(blk, str) and blk:
+                    text_parts.append(blk)
+            content = "".join(text_parts)
+        elif isinstance(raw_content, str):
+            content = raw_content
+        else:
+            content = str(raw_content) if raw_content is not None else ""
 
         # Extract reasoning content (DeepSeek R1 / o-series / Ollama Cloud thinking models)
-        thought_parts: List[str] = []
         existing_thought = message.get("reasoning_content") or message.get("reasoning") or None
         if existing_thought:
             thought_parts.append(str(existing_thought).strip())
@@ -1048,7 +1162,18 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
         cost = 0.0
         if self.provider_name not in ("ollama", "ollama_cloud", "ollama-cloud", "local"):
-            cost = calculate_cost_usd(model_id, in_tok, cached_tok, out_tok)
+            raw_reported_cost = usage.get("cost")
+            used_reported = False
+            if raw_reported_cost is not None:
+                try:
+                    c_val = float(raw_reported_cost)
+                    if math.isfinite(c_val) and c_val >= 0.0:
+                        cost = round(c_val, 6)
+                        used_reported = True
+                except (TypeError, ValueError):
+                    pass
+            if not used_reported:
+                cost = calculate_cost_usd(model_id, in_tok, cached_tok, out_tok)
 
         return LLMResponse(
             content=content,
@@ -1066,6 +1191,460 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 # ---------------------------------------------------------------------------
 # Mock / Test Provider (Offline Deterministic Testing)
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# OpenAI ChatGPT / Codex Subscription OAuth Adapter (Responses API SSE)
+# ---------------------------------------------------------------------------
+
+def _convert_tools_to_responses_api(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Translate Chat Completions tool schemas to flat OpenAI Responses API tool schemas."""
+    out: List[Dict[str, Any]] = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+            fn = tool["function"]
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            out.append({
+                "type": "function",
+                "name": name,
+                "description": str(fn.get("description") or ""),
+                "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+                "strict": False,
+            })
+        elif tool.get("name"):
+            out.append({
+                "type": "function",
+                "name": str(tool["name"]).strip(),
+                "description": str(tool.get("description") or ""),
+                "parameters": tool.get("parameters") or {"type": "object", "properties": {}},
+                "strict": False,
+            })
+    return out
+
+
+def _convert_messages_to_responses_input(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Convert Council internal messages into OpenAI Responses API `input` items."""
+    items: List[Dict[str, Any]] = []
+    seen_call_ids: set[str] = set()
+
+    for msg in messages or []:
+        role = str(msg.get("role") or "user").lower()
+        content = msg.get("content")
+
+        if role in ("system", "developer"):
+            text = content if isinstance(content, str) else json.dumps(content or "")
+            if text.strip():
+                items.append({
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": text}],
+                })
+            continue
+
+        if role == "tool":
+            call_id = str(msg.get("tool_call_id") or msg.get("call_id") or "").strip()
+            if not call_id:
+                continue
+            if call_id not in seen_call_ids:
+                # Avoid Codex backend rejecting orphan function_call_output items
+                items.append({
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": f"[Tool Output ({call_id})]: {content if isinstance(content, str) else json.dumps(content)}"}],
+                })
+                continue
+            out_str = content if isinstance(content, str) else json.dumps(content)
+            items.append({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": out_str,
+            })
+            continue
+
+        if role == "assistant":
+            text_parts: List[str] = []
+            if isinstance(content, str) and content:
+                text_parts.append(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, str) and block:
+                        text_parts.append(block)
+                    elif isinstance(block, dict) and block.get("text"):
+                        text_parts.append(str(block["text"]))
+            joined = "\n".join(text_parts).strip()
+            if joined:
+                items.append({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": joined}],
+                })
+            for tc in msg.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                tc_name = str(fn.get("name") or "").strip()
+                if not tc_name:
+                    continue
+                call_id = str(tc.get("id") or tc.get("call_id") or f"call_{len(seen_call_ids) + 1}").strip()
+                raw_args = fn.get("arguments", "{}")
+                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
+                seen_call_ids.add(call_id)
+                items.append({
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": tc_name,
+                    "arguments": args_str,
+                })
+            continue
+
+        # Default: user message (supports multimodal content blocks / vision data URLs)
+        parts: List[Dict[str, Any]] = []
+        if isinstance(content, str):
+            parts.append({"type": "input_text", "text": content})
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, str):
+                    parts.append({"type": "input_text", "text": block})
+                elif isinstance(block, dict):
+                    btype = block.get("type", "")
+                    if btype in ("text", "input_text"):
+                        parts.append({"type": "input_text", "text": str(block.get("text") or "")})
+                    elif btype in ("image_url", "input_image"):
+                        img_val = block.get("image_url")
+                        if isinstance(img_val, dict):
+                            url = str(img_val.get("url") or "").strip()
+                            detail = img_val.get("detail")
+                        else:
+                            url = str(img_val or "").strip()
+                            detail = block.get("detail")
+                        if url.startswith(("data:image/", "http://", "https://")):
+                            img_item: Dict[str, Any] = {"type": "input_image", "image_url": url}
+                            if detail in ("low", "high", "auto"):
+                                img_item["detail"] = detail
+                            parts.append(img_item)
+        elif content is not None:
+            parts.append({"type": "input_text", "text": str(content)})
+
+        if parts:
+            items.append({"role": "user", "content": parts})
+
+    return items
+
+
+def parse_codex_sse_lines(lines: List[str]) -> LLMResponse:
+    """Parse OpenAI Codex Responses API SSE event stream lines into `LLMResponse`."""
+    text_chunks: List[str] = []
+    thought_chunks: List[str] = []
+    done_text_parts: List[str] = []
+    done_thought_parts: List[str] = []
+    tool_calls: List[ToolCall] = []
+    seen_tool_call_ids: set[str] = set()
+    partial_fn_args: Dict[str, str] = {}
+    partial_fn_meta: Dict[str, Tuple[str, str]] = {}
+
+    input_tokens = 0
+    cached_tokens = 0
+    output_tokens = 0
+    finish_reason: Optional[str] = None
+    last_event_payload: Dict[str, Any] = {}
+    current_event_name: str = ""
+
+    def _handle_event(event_name: str, payload: Dict[str, Any]) -> None:
+        nonlocal input_tokens, cached_tokens, output_tokens, finish_reason, last_event_payload
+        last_event_payload = payload
+        etype = str(payload.get("type") or event_name or "").strip()
+
+        if etype in ("error", "response.failed"):
+            err_obj = payload.get("error")
+            if isinstance(err_obj, dict):
+                msg = err_obj.get("message") or json.dumps(err_obj)
+            else:
+                resp_err = (payload.get("response") or {}).get("error") if isinstance(payload.get("response"), dict) else None
+                if isinstance(resp_err, dict):
+                    msg = resp_err.get("message") or json.dumps(resp_err)
+                else:
+                    msg = str(err_obj or payload.get("message") or "Codex Responses stream error")
+            raise RuntimeError(f"OpenAI Codex stream error: {msg}")
+
+        if etype == "response.output_text.delta":
+            delta = payload.get("delta")
+            if isinstance(delta, str):
+                text_chunks.append(delta)
+            return
+
+        if etype in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+            delta = payload.get("delta")
+            if isinstance(delta, str):
+                thought_chunks.append(delta)
+            return
+
+        if etype == "response.output_item.added":
+            item = payload.get("item")
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                item_id = str(item.get("id") or "")
+                call_id = str(item.get("call_id") or item_id or f"call_{len(seen_tool_call_ids) + 1}")
+                name = str(item.get("name") or "")
+                if item_id:
+                    partial_fn_meta[item_id] = (call_id, name)
+            return
+
+        if etype == "response.function_call_arguments.delta":
+            item_id = str(payload.get("item_id") or payload.get("call_id") or "")
+            delta = payload.get("delta")
+            if item_id and isinstance(delta, str):
+                partial_fn_args[item_id] = partial_fn_args.get(item_id, "") + delta
+            return
+
+        if etype == "response.output_item.done":
+            item = payload.get("item")
+            if not isinstance(item, dict):
+                return
+            itype = item.get("type")
+            if itype == "function_call":
+                item_id = str(item.get("id") or "")
+                call_id = str(item.get("call_id") or item_id or f"call_{len(tool_calls) + 1}")
+                name = str(item.get("name") or "").strip()
+                raw_args = item.get("arguments")
+                if raw_args is None or raw_args == "":
+                    raw_args = partial_fn_args.get(item_id, "{}")
+                if name and call_id not in seen_tool_call_ids:
+                    seen_tool_call_ids.add(call_id)
+                    tool_calls.append(ToolCall(
+                        id=call_id,
+                        name=name,
+                        arguments=parse_tool_arguments(raw_args),
+                    ))
+            elif itype == "message":
+                for c in item.get("content") or []:
+                    if isinstance(c, dict) and c.get("type") in ("output_text", "text") and c.get("text"):
+                        done_text_parts.append(str(c["text"]))
+            elif itype == "reasoning":
+                for s in item.get("summary") or []:
+                    if isinstance(s, dict) and s.get("text"):
+                        done_thought_parts.append(str(s["text"]))
+            return
+
+        if etype in ("response.completed", "response.done"):
+            resp_obj = payload.get("response") if isinstance(payload.get("response"), dict) else payload
+            usage = resp_obj.get("usage") if isinstance(resp_obj.get("usage"), dict) else {}
+            if usage:
+                input_tokens = int(usage.get("input_tokens") or 0)
+                output_tokens = int(usage.get("output_tokens") or 0)
+                in_details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
+                cached_tokens = int(in_details.get("cached_tokens") or usage.get("cached_tokens") or 0)
+
+            status = str(resp_obj.get("status") or "").lower()
+            if status == "incomplete":
+                finish_reason = "length"
+            elif status == "completed":
+                finish_reason = "tool_calls" if tool_calls else "stop"
+
+            # Fallback extraction if no output_item.done events were seen
+            for item in resp_obj.get("output") or []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "function_call":
+                    call_id = str(item.get("call_id") or item.get("id") or f"call_{len(tool_calls) + 1}")
+                    name = str(item.get("name") or "").strip()
+                    if name and call_id not in seen_tool_call_ids:
+                        seen_tool_call_ids.add(call_id)
+                        tool_calls.append(ToolCall(
+                            id=call_id,
+                            name=name,
+                            arguments=parse_tool_arguments(item.get("arguments", "{}")),
+                        ))
+                elif item.get("type") == "message" and not text_chunks and not done_text_parts:
+                    for c in item.get("content") or []:
+                        if isinstance(c, dict) and c.get("type") in ("output_text", "text") and c.get("text"):
+                            done_text_parts.append(str(c["text"]))
+                elif item.get("type") == "reasoning" and not thought_chunks and not done_thought_parts:
+                    for s in item.get("summary") or []:
+                        if isinstance(s, dict) and s.get("text"):
+                            done_thought_parts.append(str(s["text"]))
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            current_event_name = ""
+            continue
+        if line.startswith("event:"):
+            current_event_name = line[6:].strip()
+            continue
+        if line.startswith("data:"):
+            data_str = line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                parsed = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                _handle_event(current_event_name, parsed)
+
+    # Flush any partial streamed function calls that lacked an output_item.done event
+    for item_id, (call_id, name) in partial_fn_meta.items():
+        if name and call_id not in seen_tool_call_ids:
+            seen_tool_call_ids.add(call_id)
+            tool_calls.append(ToolCall(
+                id=call_id,
+                name=name,
+                arguments=parse_tool_arguments(partial_fn_args.get(item_id, "{}")),
+            ))
+
+    content = "".join(text_chunks) if text_chunks else "\n".join(done_text_parts)
+    thought_text = "".join(thought_chunks) if thought_chunks else "\n".join(done_thought_parts)
+    if finish_reason is None:
+        finish_reason = "tool_calls" if tool_calls else "stop"
+
+    return LLMResponse(
+        content=content,
+        thought=thought_text.strip() or None,
+        tool_calls=tool_calls,
+        input_tokens=input_tokens,
+        cached_tokens=cached_tokens,
+        output_tokens=output_tokens,
+        cost_usd=0.0,  # Covered by ChatGPT subscription OAuth
+        finish_reason=finish_reason,
+        raw_response=last_event_payload,
+    )
+
+
+class OpenAICodexOAuthAdapter(ProviderAdapter):
+    """Adapter for OpenAI ChatGPT Subscription OAuth via the Codex Responses SSE backend."""
+
+    def __init__(
+        self,
+        oauth_manager: Optional[Any] = None,
+        client: Optional[httpx.AsyncClient] = None,
+        endpoint_url: Optional[str] = None,
+    ):
+        from orchestrator.openai_oauth import CODEX_RESPONSES_URL, get_openai_oauth_manager
+        self._oauth = oauth_manager or get_openai_oauth_manager()
+        self._client = client
+        self._endpoint_url = endpoint_url or CODEX_RESPONSES_URL
+
+    @staticmethod
+    def _resolve_reasoning_effort(config: Dict[str, Any]) -> Optional[str]:
+        raw_tl = config.get("thinking_level")
+        raw_re = config.get("reasoning_effort")
+        if raw_re is not None and str(raw_re).strip():
+            level = normalize_thinking_level(raw_re, default="auto")
+        else:
+            level = normalize_thinking_level(raw_tl, default="auto")
+        if level in ("off", "auto"):
+            return None
+        if level in ("low", "medium", "high", "xhigh"):
+            return level
+        return "medium"
+
+    async def generate(
+        self,
+        model_id: str,
+        system_prompt: str,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        config: Dict[str, Any],
+    ) -> LLMResponse:
+        from orchestrator.openai_oauth import CODEX_ORIGINATOR
+
+        cfg = dict(config or {})
+        payload: Dict[str, Any] = {
+            "model": model_id,
+            "instructions": (system_prompt or "You are a helpful AI council member.").strip() or "You are a helpful AI council member.",
+            "input": _convert_messages_to_responses_input(messages),
+            "store": False,
+            "stream": True,
+            "parallel_tool_calls": True,
+        }
+        converted_tools = _convert_tools_to_responses_api(tools)
+        if converted_tools:
+            payload["tools"] = converted_tools
+            payload["tool_choice"] = "auto"
+
+        effort = self._resolve_reasoning_effort(cfg)
+        if effort:
+            payload["reasoning"] = {"effort": effort, "summary": "auto"}
+
+        http_client = self._client or get_shared_async_client()
+        refreshed_after_401 = False
+        active_effort = effort
+
+        async def _send_once() -> LLMResponse:
+            nonlocal refreshed_after_401, active_effort
+            access_token, account_id = await self._oauth.get_valid_access_token(
+                force_refresh=refreshed_after_401,
+                client=http_client,
+            )
+            headers = {
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "originator": CODEX_ORIGINATOR,
+                "OpenAI-Beta": "responses=experimental",
+            }
+            if account_id:
+                headers["ChatGPT-Account-ID"] = account_id
+
+            while True:
+                if active_effort:
+                    payload["reasoning"] = {"effort": active_effort, "summary": "auto"}
+                else:
+                    payload.pop("reasoning", None)
+
+                async with http_client.stream(
+                    "POST",
+                    self._endpoint_url,
+                    json=payload,
+                    headers=headers,
+                    timeout=httpx.Timeout(180.0, connect=15.0),
+                ) as resp:
+                    if resp.status_code == 401 and not refreshed_after_401:
+                        await resp.aread()
+                        refreshed_after_401 = True
+                        logger.info("OpenAI Codex OAuth returned 401; forcing token refresh and retrying once.")
+                        access_token, account_id = await self._oauth.get_valid_access_token(
+                            force_refresh=True,
+                            client=http_client,
+                        )
+                        headers["Authorization"] = f"Bearer {access_token}"
+                        if account_id:
+                            headers["ChatGPT-Account-ID"] = account_id
+                        continue
+
+                    if resp.status_code == 400 and active_effort:
+                        err_bytes = await resp.aread()
+                        err_text = err_bytes.decode("utf-8", errors="replace").lower()
+                        if "reasoning" in err_text or "effort" in err_text or "unsupported" in err_text:
+                            if active_effort == "xhigh":
+                                logger.info("Codex model %s rejected xhigh reasoning; downgrading to high.", model_id)
+                                active_effort = "high"
+                                continue
+                            logger.info("Codex model %s rejected reasoning=%s; retrying without reasoning.", model_id, active_effort)
+                            active_effort = None
+                            continue
+                        resp.raise_for_status()
+
+                    if resp.status_code >= 400:
+                        await resp.aread()
+                        resp.raise_for_status()
+
+                    content_type = (resp.headers.get("content-type") or "").lower()
+                    if "text/event-stream" not in content_type:
+                        raw_body = await resp.aread()
+                        body_text = raw_body.decode("utf-8", errors="replace")
+                        if "data:" in body_text:
+                            return parse_codex_sse_lines(body_text.splitlines())
+                        data = json.loads(body_text)
+                        return parse_codex_sse_lines([f"data: {json.dumps({'type': 'response.completed', 'response': data})}"])
+
+                    sse_lines: List[str] = []
+                    async for line in resp.aiter_lines():
+                        sse_lines.append(line)
+                    return parse_codex_sse_lines(sse_lines)
+
+        return await call_with_retry(_send_once)
+
 
 class MockAdapter(ProviderAdapter):
     """Deterministic mock provider for offline tests, simulations, and dry runs."""
@@ -1178,6 +1757,9 @@ def get_provider_adapter(
 
     if p == "anthropic":
         return AnthropicAdapter(api_key=api_key, client=client)
+
+    elif p in ("openai_oauth", "openai-oauth", "chatgpt_oauth", "chatgpt-oauth", "chatgpt", "codex_oauth", "codex"):
+        return OpenAICodexOAuthAdapter(client=client)
 
     elif p == "openai":
         return OpenAICompatibleAdapter(

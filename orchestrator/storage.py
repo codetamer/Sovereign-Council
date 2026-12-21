@@ -1419,7 +1419,7 @@ class Storage:
                     (sess_id,)
                 )
                 sess_row = sess_cur.fetchone()
-                if sess_row and sess_row["status"] == "RUNNING":
+                if sess_row and sess_row["status"] not in ("COMPLETED", "TERMINATED", "AWAITING_REVIEW", "BUDGET_PAUSED"):
                     lim = float(sess_row["budget_limit_usd"])
                     tot = float(sess_row["total_cost_usd"])
                     if lim > 0.0 and tot >= lim:
@@ -1624,10 +1624,9 @@ class Storage:
         (new_ws / "run").mkdir(parents=True, exist_ok=True)
         (new_ws / "bridge_stubs").mkdir(parents=True, exist_ok=True)
 
-        # 2. Database preparation
+        # 2. Database preparation (Storage.__init__ already runs init_db())
         new_db_file = Path(target_db_path) if target_db_path else (new_ws / "council.db")
         new_storage = Storage(new_db_file, session_id=new_sid)
-        new_storage.init_db()
 
         # 3. Read parent session slice up to target_seq_id
         with self._lock, self.get_connection() as conn:
@@ -1656,12 +1655,16 @@ class Storage:
             )
             copied_ipc = ipc_cursor.fetchall()
 
-            # Coordinator messages
-            coord_cursor = conn.execute(
-                "SELECT * FROM coordinator_messages WHERE active_session_id = ? ORDER BY id ASC",
-                (session_id,)
-            )
-            copied_cmsgs = coord_cursor.fetchall()
+            # Coordinator messages (filtered by fork timestamp for time-travel isolation)
+            if copied_events and copied_events[-1].created_at:
+                cutoff_ts = copied_events[-1].created_at
+                coord_cursor = conn.execute(
+                    "SELECT * FROM coordinator_messages WHERE active_session_id = ? AND created_at <= ? ORDER BY id ASC",
+                    (session_id, cutoff_ts)
+                )
+                copied_cmsgs = coord_cursor.fetchall()
+            else:
+                copied_cmsgs = []
 
         # Calculate exact cumulative costs up to target_seq_id
         total_fork_cost = sum(e.cost_usd for e in copied_events)
@@ -1930,8 +1933,11 @@ class Storage:
                         env=git_env,
                     )
             except Exception as exc:
-                logger.warning("Git clone/checkout failed during fork: %s; falling back to file copy", exc)
-                shutil.copytree(src_shared, new_shared, dirs_exist_ok=True)
+                logger.error("Git clone/checkout failed during fork of %s @ seq %d: %s", session_id, target_seq_id, exc)
+                shutil.rmtree(new_ws, ignore_errors=True)
+                raise RuntimeError(
+                    f"Fork aborted to preserve time-travel isolation: git clone/checkout failed ({exc})"
+                ) from exc
         elif src_shared.is_dir():
             shutil.copytree(src_shared, new_shared, dirs_exist_ok=True)
 

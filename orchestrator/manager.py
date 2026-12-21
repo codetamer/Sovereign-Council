@@ -866,6 +866,15 @@ class CouncilManager:
             "debrief": debrief,
         })
 
+        # 8. Release per-session in-memory locks, subscriber lists, and engine scratch state
+        self._install_locks.pop(session_id, None)
+        self._session_subscribers.pop(session_id, None)
+        if hasattr(runtime.engine, "cleanup_session_state"):
+            try:
+                runtime.engine.cleanup_session_state(session_id, keep_wave_count=True)
+            except Exception as e:
+                logger.debug(f"cleanup_session_state error for {session_id}: {e}")
+
         return {
             "session_id": session_id,
             "status": final_status,
@@ -956,6 +965,8 @@ class CouncilManager:
 
         raw_cfg = dict(config or {})
         raw_cfg.setdefault("onboarding_mode", onboarding_mode)
+        if "thinking_level" in raw_cfg and raw_cfg["thinking_level"] is not None:
+            raw_cfg["thinking_level"] = normalize_thinking_level(raw_cfg["thinking_level"])
 
         async with runtime.roster_lock:
             current_status = await runtime.get_status()
@@ -1273,7 +1284,22 @@ class CouncilManager:
             return {"status": "RUNNING" if success else "ERROR", "session_id": session_id}
 
         elif act == "reopen":
-            # Reopen council from AWAITING_REVIEW, COMPLETED, or PAUSED
+            # Reopen council from AWAITING_REVIEW, COMPLETED, or PAUSED — guard against budget exhaustion
+            cost_summary = await runtime.storage.get_cost_summary(session_id=session_id)
+            spent = float(cost_summary.get("total_cost_usd", 0.0) or 0.0)
+            budget_limit = runtime.metadata.get("budget_limit_usd")
+            if budget_limit is not None and spent >= float(budget_limit):
+                await runtime.storage.update_session(session_id=session_id, status="BUDGET_PAUSED")
+                runtime.metadata["status"] = "BUDGET_PAUSED"
+                return {
+                    "status": "BUDGET_PAUSED",
+                    "session_id": session_id,
+                    "reopen_note": value,
+                    "reason": (
+                        f"Cannot reopen as RUNNING because spend (${spent:.4f}) has reached "
+                        f"budget limit (${float(budget_limit):.2f}). Increase budget first."
+                    ),
+                }
             await runtime.storage.update_session(session_id=session_id, status="RUNNING")
             runtime.metadata["status"] = "RUNNING"
             if value:
@@ -1451,9 +1477,14 @@ class CouncilManager:
                     req_id = first_id
             if call_id is not None and hasattr(runtime.ipc_broker, "update_audit_decision"):
                 try:
-                    await runtime.ipc_broker.update_audit_decision(int(call_id), decision)
-                except Exception:
-                    pass
+                    await asyncio.to_thread(
+                        runtime.ipc_broker.update_audit_decision,
+                        int(call_id),
+                        decision,
+                        0,
+                    )
+                except Exception as exc:
+                    logger.warning(f"Failed updating audit decision for call_id={call_id}: {exc}")
             self._broadcast_event(session_id, {
                 "type": "FIREWALL_RESOLVED",
                 "session_id": session_id,
@@ -1555,8 +1586,8 @@ class CouncilManager:
         elif act == "install_package":
             if isinstance(value, dict):
                 pkgs = value.get("packages") or value.get("package") or value.get("specs")
-                req_fw = bool(value.get("require_firewall", False))
                 allow_src = bool(value.get("allow_source_build", False))
+                req_fw = bool(value.get("require_firewall", allow_src)) or allow_src
                 w_seats = value.get("wake_seats") or ([value["wake_seat"]] if value.get("wake_seat") else None)
             else:
                 pkgs = value
@@ -1632,7 +1663,10 @@ class CouncilManager:
             runtime.engine.max_tool_steps_per_turn = steps_val
 
         if "thinking_level" in updates and updates["thinking_level"] is not None:
-            sess_cfg["thinking_level"] = normalize_thinking_level(updates["thinking_level"])
+            normalized_thinking = normalize_thinking_level(updates["thinking_level"])
+            sess_cfg["thinking_level"] = normalized_thinking
+        else:
+            normalized_thinking = None
 
         if "objective" in updates and updates["objective"] is not None:
             candidate_obj = str(updates["objective"]).strip()
@@ -1681,6 +1715,39 @@ class CouncilManager:
             auto_close_on_handoff=new_auto_close,
         )
         runtime.metadata["config"] = sess_cfg
+        if hasattr(runtime.ipc_broker, "update_session_config"):
+            runtime.ipc_broker.update_session_config(sess_cfg)
+
+        if normalized_thinking is not None:
+            # Keep seat-level thinking overrides in sync, matching update_thinking_level()
+            async with runtime.roster_lock:
+                seats = await runtime.storage.list_seats(session_id=session_id)
+                for s in seats:
+                    if getattr(s, "status", "ACTIVE") != "ACTIVE":
+                        continue
+                    scfg = {}
+                    if getattr(s, "config_json", None):
+                        try:
+                            scfg = json.loads(s.config_json)
+                        except Exception:
+                            scfg = {}
+                    if not isinstance(scfg, dict):
+                        scfg = {}
+                    if "thinking_level" in scfg:
+                        scfg["thinking_level"] = normalized_thinking
+                        await runtime.storage.upsert_seat(SeatRecord(
+                            id=s.id,
+                            session_id=session_id,
+                            display_name=s.display_name,
+                            provider=s.provider,
+                            model_id=s.model_id,
+                            role_brief=s.role_brief,
+                            state=s.state,
+                            status=s.status,
+                            joined_at_seq_id=s.joined_at_seq_id,
+                            config_json=json.dumps(scfg),
+                            onboarding_mode=getattr(s, "onboarding_mode", "full_public"),
+                        ))
 
         if new_objective is not None:
             current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
@@ -1831,18 +1898,9 @@ class CouncilManager:
         if not runtime:
             raise ValueError(f"Council '{session_id}' not found.")
 
-        # Path traversal guard
-        clean_name = filename.strip().lstrip("/")
-        if clean_name.startswith("shared/"):
-            clean_name = clean_name[len("shared/"):]
-        safe_rel = Path(clean_name)
-        dest_path = (runtime.shared_dir / safe_rel).resolve()
-        try:
-            dest_path.relative_to(runtime.shared_dir.resolve())
-        except ValueError:
-            raise ValueError(
-                f"Security violation: path '{filename}' escapes /shared/ directory."
-            )
+        # Path traversal & .git guard (shared single source of truth)
+        dest_path, safe_rel_str = self._resolve_shared_path(runtime, filename)
+        safe_rel = Path(safe_rel_str)
 
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(content, bytes):
@@ -2303,17 +2361,77 @@ class CouncilManager:
         if not clean_specs:
             raise ValueError("At least one valid package specification is required.")
 
+        if allow_source_build:
+            # Source builds can execute arbitrary setup.py code — always gate via firewall
+            require_firewall = True
+
         if require_firewall:
             ipc = getattr(runtime, "ipc_broker", None)
             fw = getattr(ipc, "firewall", None) if ipc else None
             if fw is not None and hasattr(fw, "register_pending"):
-                approved, obs_reason = await fw.register_pending(
-                    seat_id="coordinator",
-                    bridge_module="control_plane",
-                    action="install_package",
-                    request_summary={"session_id": session_id, "packages": clean_specs, "allow_source_build": allow_source_build},
-                    reason=f"Install specialty Python package(s) into session py_packages: {', '.join(clean_specs)}",
+                req_id = f"pkg_{uuid.uuid4().hex[:8]}"
+                pkg_reason = (
+                    f"Install specialty Python package(s) into session py_packages: {', '.join(clean_specs)}"
+                    + (" (source build enabled)" if allow_source_build else "")
                 )
+                req_summary = {
+                    "request_id": req_id,
+                    "session_id": session_id,
+                    "packages": clean_specs,
+                    "allow_source_build": allow_source_build,
+                    "reason": pkg_reason,
+                }
+                audit_id: Optional[int] = None
+                if ipc is not None and hasattr(ipc, "log_audit"):
+                    try:
+                        from orchestrator.ipc_broker import FirewallDecision
+                        audit_id = await asyncio.to_thread(
+                            ipc.log_audit,
+                            "coordinator",
+                            "control_plane",
+                            "install_package",
+                            req_summary,
+                            FirewallDecision.PENDING_OBSERVER,
+                            0,
+                        )
+                    except Exception as exc:
+                        logger.debug(f"install_package audit log error: {exc}")
+                self._broadcast_event(session_id, {
+                    "type": "FIREWALL_PENDING",
+                    "session_id": session_id,
+                    "call_id": audit_id,
+                    "request_id": req_id,
+                    "seat_id": "coordinator",
+                    "bridge_module": "control_plane",
+                    "action": "install_package",
+                    "reason": pkg_reason,
+                    "request_summary": req_summary,
+                })
+                req_data = {
+                    "id": req_id,
+                    "audit_id": audit_id,
+                    "seat_id": "coordinator",
+                    "module": "control_plane",
+                    "action": "install_package",
+                    "args": req_summary,
+                    "reason": pkg_reason,
+                }
+                approved, obs_reason = await fw.register_pending(
+                    request_id=req_id,
+                    request_data=req_data,
+                    seat_id="coordinator",
+                )
+                if audit_id is not None and ipc is not None and hasattr(ipc, "update_audit_decision"):
+                    try:
+                        from orchestrator.ipc_broker import FirewallDecision
+                        await asyncio.to_thread(
+                            ipc.update_audit_decision,
+                            int(audit_id),
+                            FirewallDecision.APPROVED if approved else FirewallDecision.REJECTED,
+                            0,
+                        )
+                    except Exception as exc:
+                        logger.debug(f"install_package audit update error: {exc}")
                 if not approved:
                     return {
                         "status": "rejected",
@@ -2604,42 +2722,48 @@ class CouncilManager:
                 if not sess or getattr(sess, "status", "") not in recoverable_statuses:
                     continue
 
-                runtime = await self._recover_council_from_dir(sid, item)
-                if runtime:
+                async with self._lock:
+                    if sid in self.councils:
+                        continue
+                    runtime = await self._recover_council_from_dir(sid, item)
+                    if not runtime:
+                        continue
                     status = runtime.metadata.get("status", "")
-                    if status in recoverable_statuses:
-                        self.councils[sid] = runtime
-                        recovered_count += 1
-                        interrupted = runtime.metadata.pop("_recovered_interrupted_seats", [])
-                        if status == "RUNNING":
-                            if interrupted:
-                                runtime.engine.queue_seat_wake(sid, interrupted)
-                                await runtime.engine.start_session(sid)
-                            elif runtime.engine._current_wave_ids.get(sid, 0) == 0:
-                                # Fresh Tick-0 council that never ran its initial blind opening yet
-                                await runtime.engine.start_session(sid)
-                            else:
-                                # All seats were idle/PARKED across restart: mark PAUSED so Play/Resume cleanly wakes them
-                                await runtime.storage.update_session_status("PAUSED", session_id=sid)
-                                runtime.metadata["status"] = "PAUSED"
-                                if sid in runtime.engine._pause_events:
-                                    runtime.engine._pause_events[sid].clear()
-                                status = "PAUSED"
-                        elif status == "CLOSING_WINDOW":
-                            if sid not in runtime.engine._pause_events:
-                                runtime.engine._pause_events[sid] = asyncio.Event()
-                            runtime.engine._pause_events[sid].set()
-                            closing_state = runtime.engine._closing_states.get(sid)
-                            if closing_state:
-                                if closing_state.pending_seat_ids:
-                                    runtime.engine.queue_seat_wake(
-                                        sid, list(closing_state.pending_seat_ids)
-                                    )
-                                elif closing_state.agreed_seat_ids:
-                                    await runtime.engine._complete_handoff(sid, closing_state)
-                        logger.info(
-                            f"Recovered council '{sid}' (status={status}) from disk."
-                        )
+                    if status not in recoverable_statuses:
+                        continue
+                    self.councils[sid] = runtime
+                    recovered_count += 1
+
+                interrupted = runtime.metadata.pop("_recovered_interrupted_seats", [])
+                if status == "RUNNING":
+                    if interrupted:
+                        runtime.engine.queue_seat_wake(sid, interrupted)
+                        await runtime.engine.start_session(sid)
+                    elif runtime.engine._current_wave_ids.get(sid, 0) == 0:
+                        # Fresh Tick-0 council that never ran its initial blind opening yet
+                        await runtime.engine.start_session(sid)
+                    else:
+                        # All seats were idle/PARKED across restart: mark PAUSED so Play/Resume cleanly wakes them
+                        await runtime.storage.update_session_status("PAUSED", session_id=sid)
+                        runtime.metadata["status"] = "PAUSED"
+                        if sid in runtime.engine._pause_events:
+                            runtime.engine._pause_events[sid].clear()
+                        status = "PAUSED"
+                elif status == "CLOSING_WINDOW":
+                    if sid not in runtime.engine._pause_events:
+                        runtime.engine._pause_events[sid] = asyncio.Event()
+                    runtime.engine._pause_events[sid].set()
+                    closing_state = runtime.engine._closing_states.get(sid)
+                    if closing_state:
+                        if closing_state.pending_seat_ids:
+                            runtime.engine.queue_seat_wake(
+                                sid, list(closing_state.pending_seat_ids)
+                            )
+                        elif closing_state.agreed_seat_ids:
+                            await runtime.engine._complete_handoff(sid, closing_state)
+                logger.info(
+                    f"Recovered council '{sid}' (status={status}) from disk."
+                )
             except Exception as e:
                 logger.warning(f"Failed to recover council '{sid}' from disk: {e}")
 
@@ -2912,9 +3036,12 @@ class CouncilManager:
                 return None
             target = (resolved_shared / clean).resolve()
             try:
-                target.relative_to(resolved_shared)
+                rel = target.relative_to(resolved_shared)
             except ValueError:
                 logger.warning(f"Skipping initial file '{p_str}': escapes /shared/ directory.")
+                return None
+            if ".git" in rel.parts or rel.as_posix() in ("", "."):
+                logger.warning(f"Skipping initial file '{p_str}': forbidden path inside /shared/.")
                 return None
             return target
 

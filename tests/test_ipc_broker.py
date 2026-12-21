@@ -61,7 +61,7 @@ async def test_firewall_decisions_and_state_machine(temp_workspace):
     assert exc_info.value.firewall_decision == "BLOCKED"
     assert "exceeds max position limit" in str(exc_info.value)
 
-    # 4. PENDING_OBSERVER -> APPROVED
+    # 4a. PENDING_OBSERVER -> APPROVED without live broker adapter is honestly rejected
     async def approve_pending():
         while True:
             pending = broker.firewall.list_pending_actions()
@@ -71,10 +71,48 @@ async def test_firewall_decisions_and_state_machine(temp_workspace):
             await asyncio.sleep(0.02)
 
     asyncio.create_task(approve_pending())
-    live_approved = await asyncio.to_thread(
-        bridge.market.place_order, "BTC/USD", "buy", 0.01, mode="live"
-    )
-    assert live_approved["status"] == "FILLED"
+    with pytest.raises(BridgeError) as exc_info:
+        await asyncio.to_thread(
+            bridge.market.place_order, "BTC/USD", "buy", 0.01, mode="live"
+        )
+    assert "no live broker adapter" in str(exc_info.value).lower()
+
+    # 4b. PENDING_OBSERVER -> APPROVED with stub live broker adapter executes through adapter
+    adapter_calls = []
+
+    class _StubLiveBrokerAdapter:
+        def place_order(self, *, symbol, side, quantity, price, order_type, seat_id):
+            adapter_calls.append({
+                "symbol": symbol,
+                "side": side,
+                "quantity": quantity,
+                "price": price,
+                "order_type": order_type,
+                "seat_id": seat_id,
+            })
+            return {
+                "order_id": "live_stub_1",
+                "symbol": symbol,
+                "side": side,
+                "quantity": quantity,
+                "status": "FILLED",
+                "mode": "live",
+            }
+
+    broker.market_handler._live_broker_adapter = _StubLiveBrokerAdapter()
+    try:
+        asyncio.create_task(approve_pending())
+        live_approved = await asyncio.to_thread(
+            bridge.market.place_order, "BTC/USD", "buy", 0.01, mode="live"
+        )
+        assert live_approved["status"] == "FILLED"
+        assert live_approved["mode"] == "live"
+        assert live_approved["order_id"] == "live_stub_1"
+        assert len(adapter_calls) == 1
+        assert adapter_calls[0]["symbol"] == "BTC/USD"
+        assert adapter_calls[0]["seat_id"] == "seat_1"
+    finally:
+        broker.market_handler._live_broker_adapter = None
 
     # 5. PENDING_OBSERVER -> REJECTED
     async def reject_pending():
@@ -380,6 +418,17 @@ async def test_cross_thread_observer_approval(temp_workspace):
     sock_path = await broker.start_seat_socket("seat_ct")
     bridge = CouncilBridge(socket_path=sock_path, seat_id="seat_ct", session_id="sess_cross_thread")
 
+    class _StubLiveBrokerAdapter:
+        def place_order(self, *, symbol, side, quantity, price, order_type, seat_id):
+            return {
+                "order_id": "live_ct_1",
+                "symbol": symbol,
+                "side": side,
+                "quantity": quantity,
+                "status": "FILLED",
+                "mode": "live",
+            }
+
     def background_observer_approver():
         # Simulate an external thread (e.g. FastAPI / Web UI worker) approving after 50ms
         for _ in range(100):
@@ -389,14 +438,30 @@ async def test_cross_thread_observer_approval(temp_workspace):
                 return
             pytime.sleep(0.01)
 
+    # Without a live broker adapter, approved live order is honestly rejected
+    th_no_adapter = threading.Thread(target=background_observer_approver, daemon=True)
+    th_no_adapter.start()
+    with pytest.raises(BridgeError) as exc_info:
+        await asyncio.to_thread(
+            bridge.market.place_order, "BTC/USD", "buy", 0.01, mode="live"
+        )
+    assert "no live broker adapter" in str(exc_info.value).lower()
+    th_no_adapter.join(timeout=2.0)
+
+    # With a live broker adapter attached, cross-thread approval fills via adapter
+    broker.market_handler._live_broker_adapter = _StubLiveBrokerAdapter()
     th = threading.Thread(target=background_observer_approver, daemon=True)
     th.start()
 
-    res = await asyncio.to_thread(
-        bridge.market.place_order, "BTC/USD", "buy", 0.01, mode="live"
-    )
-    assert res["status"] == "FILLED"
-    th.join(timeout=2.0)
+    try:
+        res = await asyncio.to_thread(
+            bridge.market.place_order, "BTC/USD", "buy", 0.01, mode="live"
+        )
+        assert res["status"] == "FILLED"
+        assert res["order_id"] == "live_ct_1"
+    finally:
+        broker.market_handler._live_broker_adapter = None
+        th.join(timeout=2.0)
 
     await broker.close()
 
@@ -624,8 +689,15 @@ async def test_real_playwright_browser_and_render_js(temp_workspace):
     try:
         url = f"http://127.0.0.1:{port}/spa"
 
-        # 1. Fetch with render_js=True renders dynamic DOM via headless Chrome
-        rendered = await asyncio.to_thread(bridge.fetch.fetch, url, True, 50000, True)
+        # 1a. Fetch default allow_local_preview=False blocks loopback URLs
+        blocked_loopback = await asyncio.to_thread(bridge.fetch.fetch, url, True, 50000, True)
+        assert blocked_loopback["status_code"] == 0
+        assert "error" in blocked_loopback
+
+        # 1b. Fetch with render_js=True and allow_local_preview=True renders dynamic DOM via headless Chrome
+        rendered = await asyncio.to_thread(
+            bridge.fetch.fetch, url, True, 50000, True, allow_local_preview=True
+        )
         assert rendered["status_code"] == 200
         assert rendered["rendered_with"] == "playwright"
         assert "JS Hydrated Heading" in rendered["text"]

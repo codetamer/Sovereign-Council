@@ -415,7 +415,6 @@ function updateTelemetryFromEvent(ev) {
       (state.sessionStats.total_output_tokens || 0) + (ev.output_tokens || 0);
     chrome.updateHeaderTelemetry();
   }
-  deck.renderMentionTargetOptions();
 }
 
 function applySessionStatusUpdate(msg) {
@@ -549,6 +548,10 @@ export function handleSessionWsMessage(msg) {
       chrome.updateCoordinatorIdentityUI();
       break;
 
+    case "ERROR":
+      showToast(msg.message || "WebSocket error", "error");
+      break;
+
     default:
       break;
   }
@@ -618,6 +621,10 @@ export function handleCoordinatorWsMessage(msg) {
         thinking_level: msg.thinking_level || "high",
       };
       chrome.updateCoordinatorIdentityUI();
+      break;
+
+    case "ERROR":
+      showToast(msg.message || "Coordinator WebSocket error", "error");
       break;
 
     default:

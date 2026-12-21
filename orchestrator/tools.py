@@ -123,22 +123,28 @@ def resolve_scope_path(
     # Ensure base directory exists
     base_dir.mkdir(parents=True, exist_ok=True)
 
-    # Normalize virtual container prefixes emitted by LLMs (e.g. /workspace/shared/...)
+    # Normalize virtual container prefixes emitted by LLMs (e.g. /workspace/shared/..., shared/...)
     clean_rel = (rel_path or ".").strip() or "."
+    if clean_rel.startswith("./"):
+        clean_rel = clean_rel[2:] or "."
     if scope == "shared":
-        for prefix in ("/workspace/shared/", "/shared/"):
+        for prefix in ("/workspace/shared/", "/shared/", "shared/"):
             if clean_rel.startswith(prefix):
                 clean_rel = clean_rel[len(prefix):] or "."
                 break
-        if clean_rel in ("/workspace/shared", "/shared"):
+        if clean_rel in ("/workspace/shared", "/shared", "shared"):
             clean_rel = "."
     elif scope == "private":
-        for prefix in (f"/workspace/private/{clean_seat}/", f"/private/{clean_seat}/"):
+        for prefix in (
+            f"/workspace/private/{clean_seat}/",
+            f"/private/{clean_seat}/",
+            f"private/{clean_seat}/",
+        ):
             if clean_rel.startswith(prefix):
                 clean_rel = clean_rel[len(prefix):] or "."
                 break
         else:
-            for generic_prefix in ("/workspace/private/", "/private/"):
+            for generic_prefix in ("/workspace/private/", "/private/", "private/"):
                 if clean_rel.startswith(generic_prefix):
                     remainder = clean_rel[len(generic_prefix):]
                     first_seg = remainder.split("/", 1)[0]
@@ -149,7 +155,14 @@ def resolve_scope_path(
                         )
                     clean_rel = remainder or "."
                     break
-        if clean_rel in (f"/workspace/private/{clean_seat}", f"/private/{clean_seat}", "/workspace/private", "/private"):
+        if clean_rel in (
+            f"/workspace/private/{clean_seat}",
+            f"/private/{clean_seat}",
+            f"private/{clean_seat}",
+            "/workspace/private",
+            "/private",
+            "private",
+        ):
             clean_rel = "."
 
     # Clean and resolve target path
@@ -880,7 +893,7 @@ def execute_list_files(
         return make_error_payload("NOT_A_DIRECTORY", f"Path '{rel_path}' is a file, not a directory.", scope=scope, path=rel_path)
 
     entries = []
-    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache"}
+    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", ".mypy_cache", "dist", "build"}
     walk_items: List[Tuple[str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(target_dir):
         dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
@@ -890,7 +903,10 @@ def execute_list_files(
 
     walk_items.sort(key=lambda pair: pair[0])
     for rel_to_target, item in walk_items:
-        size_bytes = item.stat().st_size
+        try:
+            size_bytes = item.stat().st_size
+        except OSError:
+            continue
         line_count = 0
         is_text = False
         if size_bytes <= 2_000_000:
@@ -991,6 +1007,47 @@ def execute_read_file(
     }
 
 
+def _auto_commit_shared_with_error(
+    git_ledger: Optional[Any],
+    workspace_dir: Path,
+    target_file: Path,
+    seat_id: str,
+    op_name: str,
+    rel_path: str,
+    seq_id: int = 0,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Perform silent Git auto-commit on /shared/ edits, returning (commit_sha, error_str)."""
+    if git_ledger is None:
+        return None, None
+    shared_dir = (workspace_dir / "shared").resolve()
+    try:
+        git_rel = target_file.resolve().relative_to(shared_dir).as_posix()
+    except ValueError:
+        git_rel = rel_path
+
+    try:
+        if hasattr(git_ledger, "auto_commit"):
+            sha = git_ledger.auto_commit(
+                seat_id=seat_id,
+                message=f"{op_name}({git_rel}) by {seat_id}",
+                files=[git_rel],
+            )
+            return sha, None
+        if hasattr(git_ledger, "commit_shared_edit"):
+            sha = git_ledger.commit_shared_edit(
+                seat_id=seat_id,
+                file_path=git_rel,
+                commit_msg=f"{op_name}({git_rel}) by {seat_id}",
+                seq_id=seq_id,
+            )
+            return sha, None
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        logger.warning("Git auto-commit failed for %s (%s): %s", git_rel, op_name, err_msg)
+        return None, err_msg
+    return None, None
+
+
 def _auto_commit_shared(
     git_ledger: Optional[Any],
     workspace_dir: Path,
@@ -1001,31 +1058,10 @@ def _auto_commit_shared(
     seq_id: int = 0,
 ) -> Optional[str]:
     """Perform silent Git auto-commit on /shared/ edits when git_ledger is configured."""
-    if git_ledger is None:
-        return None
-    shared_dir = (workspace_dir / "shared").resolve()
-    try:
-        git_rel = target_file.resolve().relative_to(shared_dir).as_posix()
-    except ValueError:
-        git_rel = rel_path
-
-    try:
-        if hasattr(git_ledger, "auto_commit"):
-            return git_ledger.auto_commit(
-                seat_id=seat_id,
-                message=f"{op_name}({git_rel}) by {seat_id}",
-                files=[git_rel],
-            )
-        if hasattr(git_ledger, "commit_shared_edit"):
-            return git_ledger.commit_shared_edit(
-                seat_id=seat_id,
-                file_path=git_rel,
-                commit_msg=f"{op_name}({git_rel}) by {seat_id}",
-                seq_id=seq_id,
-            )
-    except Exception:
-        pass
-    return None
+    sha, _err = _auto_commit_shared_with_error(
+        git_ledger, workspace_dir, target_file, seat_id, op_name, rel_path, seq_id
+    )
+    return sha
 
 
 def _check_verification_freeze(
@@ -1124,21 +1160,26 @@ def execute_write_file(
         if append:
             target_file.parent.mkdir(parents=True, exist_ok=True)
             prefix_nl = ""
-            if file_exists:
-                existing_txt = target_file.read_text(encoding="utf-8", errors="replace")
-                if existing_txt and not existing_txt.endswith("\n") and not content.startswith("\n"):
-                    prefix_nl = "\n"
+            if file_exists and not content.startswith("\n"):
+                try:
+                    if target_file.stat().st_size > 0:
+                        with open(target_file, "rb") as rf:
+                            rf.seek(-1, os.SEEK_END)
+                            if rf.read(1) != b"\n":
+                                prefix_nl = "\n"
+                except OSError:
+                    pass
             to_append = f"{prefix_nl}{content}"
             with open(target_file, "a", encoding="utf-8") as f:
                 f.write(to_append)
 
             new_sha256 = compute_file_sha256(target_file)
-            git_commit_sha = (
-                _auto_commit_shared(git_ledger, workspace_dir, target_file, seat_id, "write_file(append)", rel_path, seq_id)
+            git_commit_sha, git_commit_err = (
+                _auto_commit_shared_with_error(git_ledger, workspace_dir, target_file, seat_id, "write_file(append)", rel_path, seq_id)
                 if scope == "shared"
-                else None
+                else (None, None)
             )
-            return {
+            res_payload: Dict[str, Any] = {
                 "status": "success",
                 "scope": scope,
                 "path": rel_path,
@@ -1147,6 +1188,9 @@ def execute_write_file(
                 "bytes_written": len(to_append.encode("utf-8")),
                 "git_commit_sha": git_commit_sha,
             }
+            if git_commit_err:
+                res_payload["git_commit_error"] = git_commit_err
+            return res_payload
 
         # Optimistic concurrency control:
         # - If file exists and not forced, base_sha256 MUST match existing_sha (even if omitted/"")
@@ -1187,13 +1231,13 @@ def execute_write_file(
             f.write(content)
 
         new_sha256 = compute_file_sha256(target_file)
-        git_commit_sha = (
-            _auto_commit_shared(git_ledger, workspace_dir, target_file, seat_id, "write_file", rel_path, seq_id)
+        git_commit_sha, git_commit_err = (
+            _auto_commit_shared_with_error(git_ledger, workspace_dir, target_file, seat_id, "write_file", rel_path, seq_id)
             if scope == "shared"
-            else None
+            else (None, None)
         )
 
-    return {
+    res_payload = {
         "status": "success",
         "scope": scope,
         "path": rel_path,
@@ -1201,6 +1245,9 @@ def execute_write_file(
         "bytes_written": len(content.encode("utf-8")),
         "git_commit_sha": git_commit_sha,
     }
+    if git_commit_err:
+        res_payload["git_commit_error"] = git_commit_err
+    return res_payload
 
 
 def execute_patch_file(
@@ -1240,26 +1287,43 @@ def execute_patch_file(
         if target_file.is_dir():
             return make_error_payload("IS_A_DIRECTORY", f"Path '{rel_path}' is a directory, not a file.", scope=scope, path=rel_path)
 
-        current_content = target_file.read_text(encoding="utf-8", errors="replace")
-        current_sha256 = compute_text_sha256(current_content)
+        current_sha256 = compute_file_sha256(target_file)
+        with open(target_file, "r", encoding="utf-8", errors="replace", newline="") as f:
+            current_content = f.read()
 
         # Conflict check
         if expected_sha and not _sha256_matches(expected_sha, current_sha256):
+            preview_diff = "\n".join(difflib.unified_diff(
+                current_content.splitlines(),
+                (current_content.replace(search, replace, 1) if search in current_content else current_content).splitlines(),
+                fromfile=f"current_{rel_path}",
+                tofile=f"attempted_patch_{rel_path}",
+                lineterm="",
+            ))
             return make_error_payload(
                 "CONFLICT",
                 f"File '{rel_path}' hash mismatch. Expected {expected_sha}, found {current_sha256}.",
                 hint="Read the file to observe latest modifications before reapplying patch.",
                 expected_sha256=expected_sha,
                 actual_sha256=current_sha256,
+                diff=preview_diff,
                 path=rel_path,
                 scope=scope,
             )
 
         if search not in current_content:
+            first_line_hint = ""
+            first_nonempty = next((ln.strip() for ln in search.splitlines() if ln.strip()), "")
+            if first_nonempty:
+                for idx, cur_ln in enumerate(current_content.splitlines(), start=1):
+                    if first_nonempty in cur_ln:
+                        first_line_hint = f" Closest match for first line found at line {idx}."
+                        break
             return make_error_payload(
                 "SEARCH_NOT_FOUND",
                 f"Target search block was not found in '{rel_path}'.",
-                hint="Ensure whitespace, indentation, and line breaks match the file content exactly.",
+                hint=f"Ensure whitespace, indentation, and line breaks match the file content exactly.{first_line_hint}",
+                actual_sha256=current_sha256,
                 path=rel_path,
                 scope=scope,
             )
@@ -1276,17 +1340,17 @@ def execute_patch_file(
             lineterm="",
         ))
 
-        with open(target_file, "w", encoding="utf-8") as f:
+        with open(target_file, "w", encoding="utf-8", newline="") as f:
             f.write(new_content)
 
         new_sha256 = compute_file_sha256(target_file)
-        git_commit_sha = (
-            _auto_commit_shared(git_ledger, workspace_dir, target_file, seat_id, "patch_file", rel_path, seq_id)
+        git_commit_sha, git_commit_err = (
+            _auto_commit_shared_with_error(git_ledger, workspace_dir, target_file, seat_id, "patch_file", rel_path, seq_id)
             if scope == "shared"
-            else None
+            else (None, None)
         )
 
-    return {
+    res_payload: Dict[str, Any] = {
         "status": "success",
         "scope": scope,
         "path": rel_path,
@@ -1295,6 +1359,12 @@ def execute_patch_file(
         "diff": diff,
         "git_commit_sha": git_commit_sha,
     }
+    if occurrences > 1:
+        res_payload["ambiguous_match"] = True
+        res_payload["warning"] = f"Search block matched {occurrences} locations; only the first occurrence was replaced."
+    if git_commit_err:
+        res_payload["git_commit_error"] = git_commit_err
+    return res_payload
 
 
 def _parse_git_inspect_args(
@@ -1520,11 +1590,12 @@ def _format_fallback_output(
         private_logs = resolve_scope_path(workspace_dir, seat_id, "private", ".logs")
         log_path = _allocate_log_file(private_logs, seq_id)
         log_path.write_text(combined_output, encoding="utf-8")
-        spill_file = str(log_path)
+        rel_spill = f".logs/{log_path.name}"
+        spill_file = rel_spill
 
         truncated_lines = (
             output_lines[:60]
-            + [f"\n... [Truncated {len(output_lines) - 140} lines. Full output saved to {log_path}] ...\n"]
+            + [f"\n... [Truncated {len(output_lines) - 140} lines. Full output saved to {rel_spill} (read via read_file(scope='private', path='{rel_spill}'))] ...\n"]
             + output_lines[-80:]
         )
         displayed_output = "\n".join(truncated_lines)
@@ -1686,6 +1757,7 @@ async def execute_run_command_async(
     sandbox_runner: Optional[Any] = None,
     seq_id: int = 0,
     session_id: Optional[str] = None,
+    exclusive_perf: bool = False,
 ) -> Dict[str, Any]:
     """Native async command execution propagating asyncio.CancelledError immediately."""
     if not cmd or not str(cmd).strip():
@@ -1700,7 +1772,15 @@ async def execute_run_command_async(
     if sandbox_runner is not None and hasattr(sandbox_runner, "execute") and inspect.iscoroutinefunction(sandbox_runner.execute):
         try:
             exec_kwargs = _build_runner_kwargs(
-                sandbox_runner.execute, workspace_dir, seat_id, cmd, cwd_scope, timeout_sec, seq_id, session_id
+                sandbox_runner.execute,
+                workspace_dir,
+                seat_id,
+                cmd,
+                cwd_scope,
+                timeout_sec,
+                seq_id,
+                session_id,
+                exclusive_perf=exclusive_perf,
             )
             res = await sandbox_runner.execute(**exec_kwargs)
             return _normalize_runner_result(res)
@@ -1720,6 +1800,7 @@ async def execute_run_command_async(
             sandbox_runner,
             seq_id,
             session_id,
+            exclusive_perf,
         )
 
     # Native async fallback runner with process-group kill on timeout or cancellation
@@ -1853,16 +1934,21 @@ def execute_inspect_image(
     mime_type = mime_map[ext]
     data_url = f"data:{mime_type};base64,{b64_data}"
 
+    try:
+        ws_root = Path(workspace_dir).resolve()
+        rel_display = target_file.resolve().relative_to(ws_root).as_posix()
+    except ValueError:
+        rel_display = path
+
     return {
         "status": "success",
-        "path": str(target_file),
+        "path": rel_display,
         "scope": scope,
         "format": ext.lstrip("."),
         "mime_type": mime_type,
         "size_bytes": file_size,
         "detail": detail,
         "inject_vision": True,
-        "image_base64": b64_data,
         "data_url": data_url,
     }
 
@@ -1882,13 +1968,13 @@ def execute_discover_tools(
 
     # 2. Tier 3 Host Bridge capabilities
     bridge_capabilities = [
-        {"name": "bridge.search", "tier": 3, "description": "Zero-key live multi-source search (Google News, Wikipedia, DuckDuckGo IA, Hacker News, GitHub, StackOverflow, OpenAlex) plus optional Brave/Tavily/Exa/SearXNG."},
-        {"name": "bridge.fetch", "tier": 3, "description": "Markdown/JSON page extraction with boilerplate removal and optional render_js=True headless Chrome SPA rendering."},
-        {"name": "bridge.papers", "tier": 3, "description": "Query arXiv, OpenAlex, Crossref, PubMed, and Semantic Scholar; download verified PDFs directly to /shared/papers/."},
-        {"name": "bridge.browser", "tier": 3, "description": "Real headless Chrome via Playwright: navigate, ARIA snapshot + DOM interactive elements, get_text, click, type, evaluate JS, and full/viewport screenshots."},
-        {"name": "bridge.market", "tier": 3, "description": "Market data read plane + risk-gated order execution write plane (paper trading by default)."},
-        {"name": "bridge.preview", "tier": 3, "description": "Managed local preview server for HTML5 games and dynamic web applications."},
-        {"name": "bridge.mcp", "tier": 3, "description": "Lazy gateway to MCP ecosystem via compiled typed Python stubs."},
+        {"name": "bridge.search", "tier": 3, "description": "Zero-key live multi-source search (Google News, Wikipedia, DuckDuckGo IA, Hacker News, GitHub, StackOverflow, OpenAlex) plus optional Brave/Tavily/Exa/SearXNG. Usage: `bridge.search.query(q, max_results=5, source='all')`."},
+        {"name": "bridge.fetch", "tier": 3, "description": "Markdown/JSON page extraction with boilerplate removal and optional render_js=True headless Chrome SPA rendering. Usage: `bridge.fetch.fetch(url, render_js=False, allow_local_preview=False)`."},
+        {"name": "bridge.papers", "tier": 3, "description": "Query arXiv, OpenAlex, Crossref, PubMed, and Semantic Scholar; download verified PDFs directly to /shared/papers/. Usage: `bridge.papers.search(q, source='all')`, `bridge.papers.download(arxiv_id=..., doi=...)`, `bridge.papers.get_metadata(paper_id)`."},
+        {"name": "bridge.browser", "tier": 3, "description": "Real headless Chrome via Playwright: navigate, snapshot (ARIA + interactive elements), get_text, get_console, click, type, evaluate JS, and full/viewport screenshots. Usage: `bridge.browser.navigate(url)`, `bridge.browser.get_console()`, `bridge.browser.screenshot(path)`."},
+        {"name": "bridge.market", "tier": 3, "description": "Market data read plane + risk-gated order execution write plane (paper trading by default). Usage: `bridge.market.get_quote(symbol)`, `bridge.market.place_order(symbol, side, qty)`."},
+        {"name": "bridge.preview", "tier": 3, "description": "Managed local preview server for HTML5 games and dynamic web applications. Usage: `bridge.preview.start(cmd, port=...)`, `bridge.preview.stop()`."},
+        {"name": "bridge.mcp", "tier": 3, "description": "Lazy gateway to MCP ecosystem via compiled typed Python stubs. Usage: `bridge.mcp.list_servers()`, `bridge.mcp.call(server, tool, args)`."},
     ]
 
     # 3. Dynamic MCP stubs in bridge_stubs/
@@ -1930,8 +2016,8 @@ def execute_discover_tools(
                         "tier": "emergent",
                         "description": desc,
                     })
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Corrupt /shared/tools/index.json at %s: %s", index_file, exc)
 
     # Aggregate and filter
     all_tools = tier1 + bridge_capabilities + mcp_stubs + council_tools
@@ -1954,6 +2040,24 @@ def execute_discover_tools(
 # ---------------------------------------------------------------------------
 # Central Tool Dispatcher
 # ---------------------------------------------------------------------------
+
+def _parse_bool(val: Any, default: bool = False) -> bool:
+    """Explicitly parse boolean tool arguments (treating 'false'/'0'/'no'/'off'/'' as False)."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in ("true", "1", "yes", "on"):
+            return True
+        if norm in ("false", "0", "no", "off", ""):
+            return False
+        return default
+    return bool(val)
+
 
 def _normalize_tool_arguments(arguments: Optional[Any]) -> Dict[str, Any]:
     if arguments is None:
@@ -2041,8 +2145,8 @@ def dispatch_tool(
                 base_sha256=args.get("base_sha256") or "",
                 git_ledger=git_ledger,
                 seq_id=seq_id,
-                force=bool(args.get("force", False)),
-                append=bool(args.get("append", False)),
+                force=_parse_bool(args.get("force", False)),
+                append=_parse_bool(args.get("append", False)),
             )
 
         elif tool_name == "patch_file":
@@ -2083,7 +2187,7 @@ def dispatch_tool(
                 sandbox_runner=sandbox_runner,
                 seq_id=seq_id,
                 session_id=session_id,
-                exclusive_perf=bool(args.get("exclusive_perf", False)),
+                exclusive_perf=_parse_bool(args.get("exclusive_perf", False)),
             )
 
         elif tool_name == "inspect_image":
@@ -2109,7 +2213,12 @@ def dispatch_tool(
             }
 
         else:
-            return make_error_payload("UNKNOWN_TOOL", f"Tool '{tool_name}' is not recognized.")
+            valid_names = ", ".join(d["name"] for d in _raw_tool_definitions())
+            return make_error_payload(
+                "UNKNOWN_TOOL",
+                f"Tool '{tool_name}' is not recognized.",
+                hint=f"Valid Tier 1 tools: {valid_names}. Call discover_tools() for bridge/MCP/shared tools.",
+            )
 
     except Exception as e:
         return make_error_payload("UNEXPECTED_ERROR", str(e), tool=tool_name)
@@ -2142,6 +2251,7 @@ async def dispatch_tool_async(
                 sandbox_runner=sandbox_runner,
                 seq_id=seq_id,
                 session_id=session_id,
+                exclusive_perf=_parse_bool(args.get("exclusive_perf", False)),
             )
         except asyncio.CancelledError:
             raise

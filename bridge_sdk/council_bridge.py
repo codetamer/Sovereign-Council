@@ -85,10 +85,10 @@ class FetchClient:
     def __init__(self, bridge: "CouncilBridge"):
         self._bridge = bridge
 
-    def __call__(self, url: str, extract_text: bool = True, max_chars: int = 50000, render_js: bool = False) -> Dict[str, Any]:
-        return self.fetch(url=url, extract_text=extract_text, max_chars=max_chars, render_js=render_js)
+    def __call__(self, url: str, extract_text: bool = True, max_chars: int = 50000, render_js: bool = False, allow_local_preview: bool = False) -> Dict[str, Any]:
+        return self.fetch(url=url, extract_text=extract_text, max_chars=max_chars, render_js=render_js, allow_local_preview=allow_local_preview)
 
-    def fetch(self, url: str, extract_text: bool = True, max_chars: int = 50000, render_js: bool = False) -> Dict[str, Any]:
+    def fetch(self, url: str, extract_text: bool = True, max_chars: int = 50000, render_js: bool = False, allow_local_preview: bool = False) -> Dict[str, Any]:
         """
         Fetch a URL and extract clean readable markdown/text.
         
@@ -96,22 +96,25 @@ class FetchClient:
         :param extract_text: Convert HTML to clean readable text/markdown.
         :param max_chars: Maximum characters to return before disk spillover.
         :param render_js: Use headless Chrome/Playwright to render SPAs before extracting text.
-        :return: Dict containing url, status_code, title, text, word_count, saved_path.
+        :param allow_local_preview: Allow fetching active local preview server URLs on loopback.
+        :return: Dict containing url, status_code, title, text, word_count, saved_path, workspace_path.
         """
         return self._bridge.send_request("fetch", "fetch", {
             "url": url,
             "extract_text": extract_text,
             "max_chars": max_chars,
             "render_js": render_js,
+            "allow_local_preview": bool(allow_local_preview),
         })
 
-    async def async_fetch(self, url: str, extract_text: bool = True, max_chars: int = 50000, render_js: bool = False) -> Dict[str, Any]:
+    async def async_fetch(self, url: str, extract_text: bool = True, max_chars: int = 50000, render_js: bool = False, allow_local_preview: bool = False) -> Dict[str, Any]:
         """Asynchronously fetch a web page."""
         return await self._bridge.async_send_request("fetch", "fetch", {
             "url": url,
             "extract_text": extract_text,
             "max_chars": max_chars,
             "render_js": render_js,
+            "allow_local_preview": bool(allow_local_preview),
         })
 
 
@@ -123,11 +126,11 @@ class PapersClient:
 
     def search(self, query: str, limit: int = 5, source: str = "all") -> List[Dict[str, Any]]:
         """
-        Search arXiv, Semantic Scholar, Crossref, and PubMed.
+        Search arXiv, OpenAlex, Semantic Scholar, Crossref, and PubMed.
         
         :param query: Topic, title, or author query.
         :param limit: Maximum paper records to return.
-        :param source: 'all', 'arxiv', 'semanticscholar', 'crossref', 'pubmed'.
+        :param source: 'all', 'arxiv', 'openalex', 'semanticscholar', 'crossref', 'pubmed'.
         :return: List of paper metadata dicts (id, title, authors, abstract, year, pdf_url).
         """
         res = self._bridge.send_request("papers", "search", {
@@ -706,6 +709,12 @@ class CouncilBridge:
                 except Exception as e:
                     raise BridgeError(f"Invalid JSON response from IPC server on {sock_path}: {e}")
 
+                if "id" in resp and resp.get("id") != req_id:
+                    raise BridgeError(
+                        f"IPC response ID mismatch on {sock_path}: expected {req_id}, got {resp.get('id')}",
+                        response_data=resp,
+                    )
+
                 if resp.get("status") == "error":
                     decision = resp.get("firewall_decision")
                     err_msg = resp.get("error", "Unknown IPC error")
@@ -783,6 +792,12 @@ class CouncilBridge:
                     resp = json.loads(decoded)
                 except Exception as e:
                     raise BridgeError(f"Invalid JSON response from IPC server on {sock_path}: {e}")
+
+                if "id" in resp and resp.get("id") != req_id:
+                    raise BridgeError(
+                        f"IPC response ID mismatch on {sock_path}: expected {req_id}, got {resp.get('id')}",
+                        response_data=resp,
+                    )
 
                 if resp.get("status") == "error":
                     decision = resp.get("firewall_decision")

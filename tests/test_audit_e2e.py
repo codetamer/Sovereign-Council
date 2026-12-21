@@ -294,6 +294,13 @@ async def test_micro_batch_coalescing_window_rapid_concurrent_posts(
     assert len(waves_executed) == 1
     waves_executed.clear()
 
+    # With the quiet-room watchdog fix, Tick-0 parking all seats with 0 pending wakes
+    # cleanly transitions the session to QUIET_PARKED. Resume to RUNNING before testing
+    # raw queue_seat_wake() micro-batch coalescing.
+    sess_after_open = await storage.get_session("sess_coalesce")
+    assert sess_after_open is not None and sess_after_open.status == "QUIET_PARKED"
+    await storage.update_session_status("RUNNING", session_id="sess_coalesce")
+
     # Rapid concurrent wakes over 100ms
     engine.queue_seat_wake("sess_coalesce", ["seat_a"])
     await asyncio.sleep(0.03)

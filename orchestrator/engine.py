@@ -74,6 +74,41 @@ def _extract_body_mentions(text: str) -> List[str]:
     return _MENTION_RE.findall(scrubbed)
 
 
+_TRIVIAL_CHECKPOINT_RE = re.compile(r"^[\s.…*\-_`'\"()\[\]{}:;,!?]*$")
+_OBJECTION_KW_RE = re.compile(
+    r"\b(object(?:ing|ion|ed|s)?|disagree(?:d|s|ing|ment)?|not\s+ready|do\s+not\s+close|don'?t\s+close|cannot\s+close|veto(?:ed|ing|es)?|incomplete|unfinished)\b",
+    re.I,
+)
+_NEGATION_PREFIX_RE = re.compile(
+    r"\b(?:no|not|never|none|nothing|neither|without|zero|free\s+of|no\s+longer|resolved\s+all|cleared\s+all)\b(?:\s+\w+){0,2}\s+$",
+    re.I,
+)
+
+
+def _is_meaningful_checkpoint(text: str) -> bool:
+    """Return True if a checkpoint block contains real content (not '...' placeholders)."""
+    stripped = (text or "").strip()
+    if len(stripped) < 8:
+        return False
+    return not bool(_TRIVIAL_CHECKPOINT_RE.match(stripped))
+
+
+def _reason_objects_to_close(reason: str) -> bool:
+    """Return True if a pass_turn reason contains an un-negated objection to closing."""
+    if not reason:
+        return False
+    for m in _OBJECTION_KW_RE.finditer(reason):
+        kw = m.group(1).lower()
+        # Inherently negative directives always count as objections
+        if kw.startswith(("not ", "do not", "don't", "cannot")):
+            return True
+        prefix = reason[max(0, m.start() - 32):m.start()]
+        if _NEGATION_PREFIX_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
 def _strip_memory_checkpoints(text: str) -> Tuple[str, List[str]]:
     """Strip <memory_checkpoint>...</memory_checkpoint> blocks and return (clean_text, blocks)."""
     if not text:
@@ -82,7 +117,7 @@ def _strip_memory_checkpoints(text: str) -> Tuple[str, List[str]]:
 
     def _collect(match: re.Match[str]) -> str:
         inner = (match.group(1) or "").strip()
-        if inner:
+        if inner and _is_meaningful_checkpoint(inner):
             blocks.append(inner)
         return ""
 
@@ -157,6 +192,7 @@ class CouncilEngine:
         self._active_seat_tasks: Dict[Tuple[str, str], asyncio.Task] = {}
         self._queued_state_tasks: Dict[Tuple[str, str], asyncio.Task] = {}
         self._pending_wave_flushes: Dict[str, int] = {}
+        self._defer_watchdog_sessions: Dict[str, int] = {}
         self._wave_posted_seats: Dict[Tuple[str, int], Set[str]] = {}
         self._wave_ineligible_close_seats: Dict[Tuple[str, int], Set[str]] = {}
         self._handoff_in_progress: Set[str] = set()
@@ -197,6 +233,7 @@ class CouncilEngine:
         self._coalesce_queues.pop(session_id, None)
         self._paused_coalesce_queues.pop(session_id, None)
         self._pending_wave_flushes.pop(session_id, None)
+        self._defer_watchdog_sessions.pop(session_id, None)
         self._pause_events.pop(session_id, None)
         self._closing_states.pop(session_id, None)
         self._handoff_in_progress.discard(session_id)
@@ -223,6 +260,10 @@ class CouncilEngine:
         if not keep_wave_count:
             self._current_wave_ids.pop(session_id, None)
             self._removed_seats.pop(session_id, None)
+
+    def cleanup_session_state(self, session_id: str, keep_wave_count: bool = True) -> None:
+        """Public alias for prune_session_state() to clean runtime tracking dicts."""
+        self.prune_session_state(session_id, keep_wave_count=keep_wave_count)
 
     async def cancel_session_tasks(self, session_id: str) -> None:
         """Cancel and await all active/queued/timer/flush tasks for a session."""
@@ -318,8 +359,11 @@ class CouncilEngine:
                 if s and getattr(s, "status", "ACTIVE") == "REMOVED":
                     self._removed_seats.setdefault(session_id, set()).add(clean_id)
                     return True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "is_seat_removed DB lookup failed for session=%s seat=%s: %s",
+                    session_id, clean_id, exc,
+                )
         return False
 
     async def _is_seat_active_async(self, seat_id: str, session_id: str) -> bool:
@@ -860,6 +904,7 @@ class CouncilEngine:
     async def _flush_coalesced_wave(self, session_id: str) -> None:
         """Flush the queued seats into an active parallel wave."""
         self._pending_wave_flushes[session_id] = self._pending_wave_flushes.get(session_id, 0) + 1
+        need_watchdog = False
         try:
             # Acquire wave lock FIRST so concurrent wakes coalesce cleanly into the next wave
             lock = self._active_wave_locks.setdefault(session_id, asyncio.Lock())
@@ -879,16 +924,28 @@ class CouncilEngine:
                         seats_to_wake.append(sid)
 
                 if not seats_to_wake:
-                    await self._run_watchdog(session_id)
-                    return
-
-                await self._execute_wave(session_id, seats_to_wake)
+                    need_watchdog = True
+                else:
+                    defer_map = self._defer_watchdog_sessions
+                    defer_map[session_id] = defer_map.get(session_id, 0) + 1
+                    try:
+                        await self._execute_wave(session_id, seats_to_wake)
+                    finally:
+                        rem_defer = defer_map.get(session_id, 1) - 1
+                        if rem_defer <= 0:
+                            defer_map.pop(session_id, None)
+                        else:
+                            defer_map[session_id] = rem_defer
+                    need_watchdog = True
         finally:
             remaining = self._pending_wave_flushes.get(session_id, 1) - 1
             if remaining <= 0:
                 self._pending_wave_flushes.pop(session_id, None)
             else:
                 self._pending_wave_flushes[session_id] = remaining
+
+        if need_watchdog:
+            await self._run_watchdog(session_id)
 
     # -----------------------------------------------------------------------
     # Wave & Seat Turn Execution
@@ -997,8 +1054,9 @@ class CouncilEngine:
                     ):
                         await self._complete_handoff(session_id, closing_state)
 
-        # Run watchdog evaluation after wave completion
-        await self._run_watchdog(session_id)
+        # Run watchdog evaluation after wave completion (deferred to caller when inside _flush_coalesced_wave)
+        if not getattr(self, "_defer_watchdog_sessions", {}).get(session_id, 0):
+            await self._run_watchdog(session_id)
 
     async def _execute_seat_turn_guarded(self, session_id: str, seat_id: str, wave_id: int) -> None:
         """Execute a seat turn guarded by concurrency semaphore."""
@@ -1019,8 +1077,24 @@ class CouncilEngine:
             logger.info(f"Turn for seat {seat_id} cancelled (likely removed mid-session).")
         except Exception as e:
             self._mark_wave_seat_ineligible(session_id, wave_id, seat_id)
+            err_summary = f"{type(e).__name__}: {str(e)[:400]}"
             logger.error(f"Error in turn for seat {seat_id} (wave {wave_id}): {e}", exc_info=True)
-            await self._update_seat_state(seat_id, "ERROR", session_id)
+            try:
+                await self._log_event(
+                    session_id=session_id,
+                    wave_id=wave_id,
+                    seat_id=seat_id,
+                    event_type="SYSTEM_NOTE",
+                    visibility="PUBLIC",
+                    payload={
+                        "content": f"Seat '{seat_id}' turn failed with {err_summary}",
+                        "error": err_summary,
+                        "seat_id": seat_id,
+                    },
+                )
+            except Exception as log_err:
+                logger.error(f"Failed to log error SYSTEM_NOTE for seat {seat_id}: {log_err}")
+            await self._update_seat_state(seat_id, "ERROR", session_id, error=err_summary)
         finally:
             if current_task is None or self._active_seat_tasks.get((session_id, seat_id)) is current_task:
                 self._active_seat_tasks.pop((session_id, seat_id), None)
@@ -1062,8 +1136,12 @@ class CouncilEngine:
         has_all = False
         bounce_target: Optional[str] = None
 
+        has_explicit_mentions = any(str(m or "").strip() for m in (raw_mentions or []))
+        invalid_explicit_targets: List[str] = []
+        self_only_explicit = False
+
         def _process_token(raw_tok: Any, from_explicit: bool) -> Optional[str]:
-            nonlocal has_all
+            nonlocal has_all, self_only_explicit
             tok_str = str(raw_tok or "").strip()
             if not tok_str:
                 return None
@@ -1084,11 +1162,16 @@ class CouncilEngine:
             resolved = self._resolve_seat_id(clean, seat_infos)
             if self.is_seat_removed(session_id, resolved):
                 return resolved
-            if resolved in active_id_set and resolved != sender_id and resolved not in peer_targets:
-                peer_targets.append(resolved)
-            elif from_explicit and resolved not in active_id_set and resolved != sender_id and resolved not in peer_targets:
-                # Preserve non-control explicit peer token unless resolved
-                peer_targets.append(resolved)
+            if resolved == sender_id:
+                if from_explicit:
+                    self_only_explicit = True
+                return None
+            if resolved in active_id_set:
+                if resolved not in peer_targets:
+                    peer_targets.append(resolved)
+            elif from_explicit:
+                if resolved not in invalid_explicit_targets:
+                    invalid_explicit_targets.append(resolved)
             return None
 
         for m in raw_mentions or []:
@@ -1099,10 +1182,24 @@ class CouncilEngine:
 
         if not bounce_target:
             for bm in _extract_body_mentions(msg):
-                b = _process_token(bm, from_explicit=False)
-                if b:
-                    bounce_target = b
-                    break
+                if has_explicit_mentions:
+                    # Privacy/routing contract: when explicit mentions are supplied,
+                    # scan body prose ONLY for bounce-guard (removed seats).
+                    clean_bm = str(bm or "").strip().lstrip("@")
+                    if not clean_bm or clean_bm.lower() == "all" or clean_bm.lower() in NON_SEAT_CONTROL_MENTIONS:
+                        continue
+                    resolved_bm = self._resolve_seat_id(clean_bm, seat_infos)
+                    if self.is_seat_removed(session_id, clean_bm):
+                        bounce_target = clean_bm
+                        break
+                    if self.is_seat_removed(session_id, resolved_bm):
+                        bounce_target = resolved_bm
+                        break
+                else:
+                    b = _process_token(bm, from_explicit=False)
+                    if b:
+                        bounce_target = b
+                        break
 
         stored_mentions: List[str] = []
         if has_all:
@@ -1114,12 +1211,22 @@ class CouncilEngine:
             if c not in stored_mentions:
                 stored_mentions.append(c)
 
+        invalid_recipient = (
+            has_explicit_mentions
+            and not has_all
+            and not control_targets
+            and not peer_targets
+            and (bool(invalid_explicit_targets) or self_only_explicit)
+        )
+
         if has_all:
             wake_targets = all_active_peers
         elif peer_targets:
             wake_targets = [p for p in peer_targets if p in active_id_set]
         elif control_targets:
             # Upward report strictly to @observer / @coordinator: wake ZERO peers
+            wake_targets = []
+        elif invalid_recipient:
             wake_targets = []
         else:
             wake_targets = all_active_peers
@@ -1129,9 +1236,12 @@ class CouncilEngine:
             "stored_mentions": stored_mentions,
             "control_targets": control_targets,
             "wake_targets": wake_targets,
+            "invalid_recipient": invalid_recipient,
+            "invalid_targets": invalid_explicit_targets,
+            "active_peer_ids": all_active_peers,
         }
 
-    async def _publish_board_post(
+    async def _publish_board_post_ex(
         self,
         *,
         session_id: str,
@@ -1141,8 +1251,11 @@ class CouncilEngine:
         raw_mentions: Sequence[Any],
         seat_infos: Sequence[SeatInfo],
         cost_kwargs: Dict[str, Any],
-    ) -> Tuple[Optional[str], bool]:
-        """Validate bounce guard, log & broadcast BOARD_POST, emit @coordinator badge if tagged, and queue wakes."""
+    ) -> Tuple[Optional[str], bool, int]:
+        """Validate bounce guard, log & broadcast BOARD_POST, emit @coordinator badge if tagged, and queue wakes.
+
+        Returns (bounce_target, posted_ok, seq_id).
+        """
         routing = self._resolve_post_routing(
             session_id=session_id,
             sender_id=seat_id,
@@ -1151,7 +1264,7 @@ class CouncilEngine:
             seat_infos=seat_infos,
         )
         if routing["bounce_target"]:
-            return routing["bounce_target"], False
+            return routing["bounce_target"], False, 0
 
         stored_mentions = routing["stored_mentions"]
         ev = await self._log_event(
@@ -1164,13 +1277,14 @@ class CouncilEngine:
             payload={"message": message, "mentions": stored_mentions},
             **cost_kwargs,
         )
+        seq_id = getattr(ev, "seq_id", 0)
         await self._broadcast({
             "type": "BOARD_POST",
             "session_id": session_id,
             "seat_id": seat_id,
             "message": message,
             "mentions": stored_mentions,
-            "seq_id": getattr(ev, "seq_id", 0),
+            "seq_id": seq_id,
         })
         if "@coordinator" in routing["control_targets"]:
             await self._broadcast({
@@ -1178,13 +1292,36 @@ class CouncilEngine:
                 "session_id": session_id,
                 "seat_id": seat_id,
                 "message": message[:240],
-                "seq_id": getattr(ev, "seq_id", 0),
+                "seq_id": seq_id,
             })
         if (session_id, wave_id) in self._wave_posted_seats:
             self._wave_posted_seats[(session_id, wave_id)].add(seat_id)
         if routing["wake_targets"]:
             self.queue_seat_wake(session_id, routing["wake_targets"])
-        return None, True
+        return None, True, seq_id
+
+    async def _publish_board_post(
+        self,
+        *,
+        session_id: str,
+        wave_id: int,
+        seat_id: str,
+        message: str,
+        raw_mentions: Sequence[Any],
+        seat_infos: Sequence[SeatInfo],
+        cost_kwargs: Dict[str, Any],
+    ) -> Tuple[Optional[str], bool]:
+        """Backward-compatible 2-tuple wrapper around _publish_board_post_ex()."""
+        bounce_target, posted_ok, _seq_id = await self._publish_board_post_ex(
+            session_id=session_id,
+            wave_id=wave_id,
+            seat_id=seat_id,
+            message=message,
+            raw_mentions=raw_mentions,
+            seat_infos=seat_infos,
+            cost_kwargs=cost_kwargs,
+        )
+        return bounce_target, posted_ok
 
     async def _get_git_head_async(self) -> Optional[str]:
         """Retrieve Git HEAD SHA without blocking the asyncio event loop."""
@@ -1470,9 +1607,10 @@ class CouncilEngine:
                 sess_cfg = {}
 
             step_config = dict(seat_config)
-            seat_thinking = str(step_config.get("thinking_level") or "auto").strip().lower()
+            seat_thinking = str(step_config.get("thinking_level") or "").strip().lower()
+            has_explicit_effort = bool(str(step_config.get("reasoning_effort") or "").strip())
             sess_thinking = str(sess_cfg.get("thinking_level") or "auto").strip().lower()
-            if seat_thinking in ("", "auto") and sess_thinking not in ("", "auto"):
+            if seat_thinking in ("", "auto") and not has_explicit_effort and sess_thinking not in ("", "auto"):
                 step_config["thinking_level"] = sess_thinking
             if step_max_tokens_boost > 0:
                 step_config["max_tokens"] = max(int(step_config.get("max_tokens") or 0), step_max_tokens_boost)
@@ -1522,11 +1660,9 @@ class CouncilEngine:
 
             step_cost_logged = False
 
-            def _consume_step_cost_kwargs() -> Dict[str, Any]:
-                nonlocal step_cost_logged
+            def _peek_step_cost_kwargs() -> Dict[str, Any]:
                 if step_cost_logged:
                     return {}
-                step_cost_logged = True
                 return {
                     "input_tokens": response.input_tokens,
                     "cached_tokens": response.cached_tokens,
@@ -1534,6 +1670,16 @@ class CouncilEngine:
                     "cost_usd": response.cost_usd,
                     "charge_cost": False,
                 }
+
+            def _mark_step_cost_logged() -> None:
+                nonlocal step_cost_logged
+                step_cost_logged = True
+
+            def _consume_step_cost_kwargs() -> Dict[str, Any]:
+                kw = _peek_step_cost_kwargs()
+                if kw:
+                    _mark_step_cost_logged()
+                return kw
 
             # 5. Strip private <memory_checkpoint> blocks from response.content before public handling
             raw_content = response.content or ""
@@ -1548,7 +1694,7 @@ class CouncilEngine:
                         _, t_blocks = _strip_memory_checkpoints(str(tc_args.get("content", "")))
                         think_ckpts.extend(t_blocks)
 
-            all_ckpts = thought_ckpts or content_ckpts or think_ckpts
+            all_ckpts = content_ckpts or think_ckpts or thought_ckpts
             checkpoint_match = "\n".join(all_ckpts).strip() if all_ckpts else None
 
             # 5a. Log model thought trace or scratchpad reasoning if provided
@@ -1586,9 +1732,28 @@ class CouncilEngine:
             if response.tool_calls:
                 empty_or_truncated_streak = 0
                 did_tool_work = True
+                turn_terminating_tool_ran = False
                 for tc in response.tool_calls:
                     tname = tc.name
                     targs = parse_tool_arguments(tc.arguments)
+
+                    if turn_terminating_tool_ran and tname not in ("post_board", "whisper", "signal_coordinator", "pass_turn"):
+                        await self._log_event(
+                            session_id=session_id,
+                            wave_id=wave_id,
+                            seat_id=seat_id,
+                            event_type="TOOL_RESULT",
+                            visibility="PRIVATE",
+                            payload={
+                                "tool_name": tname,
+                                "result": {
+                                    "status": "skipped",
+                                    "code": "TURN_ENDED",
+                                    "message": f"Skipped '{tname}' because an earlier communication tool in this step already ended the turn. Re-issue it on your next turn if still needed.",
+                                },
+                            },
+                        )
+                        continue
 
                     if targs.get("_parse_error"):
                         parse_error_streak += 1
@@ -1688,15 +1853,46 @@ class CouncilEngine:
                             )
                             continue
 
-                        bounce_target, posted_ok = await self._publish_board_post(
+                        pre_routing = self._resolve_post_routing(
                             session_id=session_id,
-                            wave_id=wave_id,
-                            seat_id=seat_id,
-                            message=msg,
+                            sender_id=seat_id,
+                            msg=msg,
                             raw_mentions=raw_mentions,
                             seat_infos=seat_infos,
-                            cost_kwargs=_consume_step_cost_kwargs(),
                         )
+                        if pre_routing["bounce_target"]:
+                            bounce_target = pre_routing["bounce_target"]
+                            posted_ok = False
+                        elif pre_routing["invalid_recipient"]:
+                            bad = ", ".join(pre_routing["invalid_targets"]) or seat_id
+                            peers_hint = ", ".join(pre_routing["active_peer_ids"]) or "none"
+                            await self._log_event(
+                                session_id=session_id,
+                                wave_id=wave_id,
+                                seat_id=seat_id,
+                                event_type="TOOL_RESULT",
+                                visibility="PRIVATE",
+                                payload={
+                                    "tool_name": "post_board",
+                                    "result": {
+                                        "status": "error",
+                                        "code": "INVALID_RECIPIENT",
+                                        "message": f"No valid active peer recipients found for mentions [{bad}]. Active peer seat_ids: [{peers_hint}]. Use '@observer'/'@coordinator' for non-waking reports or omit mentions to wake all peers.",
+                                    },
+                                },
+                                **_consume_step_cost_kwargs(),
+                            )
+                            continue
+                        else:
+                            bounce_target, posted_ok = await self._publish_board_post(
+                                session_id=session_id,
+                                wave_id=wave_id,
+                                seat_id=seat_id,
+                                message=msg,
+                                raw_mentions=raw_mentions,
+                                seat_infos=seat_infos,
+                                cost_kwargs=_consume_step_cost_kwargs(),
+                            )
                         if bounce_target:
                             bounce_hits += 1
                             logger.info(f"Bounce Guard triggered on post_board by {seat_id}: {bounce_target} is REMOVED.")
@@ -1724,7 +1920,7 @@ class CouncilEngine:
 
                         if posted_ok:
                             turn_ended = True
-                            break
+                            turn_terminating_tool_ran = True
 
                     # C. Private Whisper via whisper()
                     elif tname == "whisper":
@@ -1795,10 +1991,33 @@ class CouncilEngine:
                                 break
                             continue
 
+                        active_peer_id_set = {
+                            s.id for s in seat_infos
+                            if s.id != seat_id and not self.is_seat_removed(session_id, s.id)
+                        }
                         active_recipients = [
                             r for r in resolved_recipients
-                            if r != seat_id and not self.is_seat_removed(session_id, r)
+                            if r in active_peer_id_set
                         ]
+                        if not active_recipients:
+                            peers_hint = ", ".join(sorted(active_peer_id_set)) or "none"
+                            await self._log_event(
+                                session_id=session_id,
+                                wave_id=wave_id,
+                                seat_id=seat_id,
+                                event_type="TOOL_RESULT",
+                                visibility="PRIVATE",
+                                payload={
+                                    "tool_name": "whisper",
+                                    "result": {
+                                        "status": "error",
+                                        "code": "INVALID_RECIPIENT",
+                                        "message": f"No valid active peer recipients found in to_seats={raw_to_seats}. Active peer seat_ids: [{peers_hint}].",
+                                    },
+                                },
+                                **_consume_step_cost_kwargs(),
+                            )
+                            continue
                         ev = await self._log_event(
                             session_id=session_id,
                             wave_id=wave_id,
@@ -1822,7 +2041,7 @@ class CouncilEngine:
 
                         self.queue_seat_wake(session_id, active_recipients)
                         turn_ended = True
-                        break
+                        turn_terminating_tool_ran = True
 
                     # D. Voluntary Silence via pass_turn()
                     elif tname == "pass_turn":
@@ -1839,7 +2058,7 @@ class CouncilEngine:
                         )
                         await self._handle_seat_passed(session_id, seat_id, reason=reason, wave_id=wave_id)
                         turn_ended = True
-                        break
+                        turn_terminating_tool_ran = True
 
                     # E. Upward Handoff Primitive via signal_coordinator()
                     elif tname == "signal_coordinator":
@@ -1857,7 +2076,7 @@ class CouncilEngine:
                                 artifact_paths=artifacts,
                                 wave_id=wave_id,
                                 signal_type=sig_type,
-                                step_cost_kwargs=_consume_step_cost_kwargs(),
+                                step_cost_kwargs=_peek_step_cost_kwargs(),
                             )
                             if res.get("status") != "success":
                                 await self._log_event(
@@ -1867,9 +2086,12 @@ class CouncilEngine:
                                     event_type="TOOL_RESULT",
                                     visibility="PRIVATE",
                                     payload={"tool_name": tname, "result": res},
+                                    **_consume_step_cost_kwargs(),
                                 )
+                            else:
+                                _mark_step_cost_logged()
                             turn_ended = True
-                            break
+                            turn_terminating_tool_ran = True
 
                         elif sig_type == "OBJECT_TO_CLOSE":
                             res = await self._handle_object_to_close(
@@ -1877,7 +2099,7 @@ class CouncilEngine:
                                 seat_id=seat_id,
                                 summary=summary,
                                 wave_id=wave_id,
-                                step_cost_kwargs=_consume_step_cost_kwargs(),
+                                step_cost_kwargs=_peek_step_cost_kwargs(),
                             )
                             if res.get("status") != "success":
                                 await self._log_event(
@@ -1887,9 +2109,12 @@ class CouncilEngine:
                                     event_type="TOOL_RESULT",
                                     visibility="PRIVATE",
                                     payload={"tool_name": tname, "result": res},
+                                    **_consume_step_cost_kwargs(),
                                 )
+                            else:
+                                _mark_step_cost_logged()
                             turn_ended = True
-                            break
+                            turn_terminating_tool_ran = True
 
                         elif sig_type == "REQUEST_ASSISTANCE":
                             res = await self._handle_request_assistance(
@@ -1898,16 +2123,28 @@ class CouncilEngine:
                                 summary=summary,
                                 artifact_paths=artifacts,
                                 wave_id=wave_id,
-                                step_cost_kwargs=_consume_step_cost_kwargs(),
+                                step_cost_kwargs=_peek_step_cost_kwargs(),
                             )
-                            await self._log_event(
-                                session_id=session_id,
-                                wave_id=wave_id,
-                                seat_id=seat_id,
-                                event_type="TOOL_RESULT",
-                                visibility="PRIVATE",
-                                payload={"tool_name": tname, "result": res},
-                            )
+                            if res.get("status") == "success":
+                                _mark_step_cost_logged()
+                                await self._log_event(
+                                    session_id=session_id,
+                                    wave_id=wave_id,
+                                    seat_id=seat_id,
+                                    event_type="TOOL_RESULT",
+                                    visibility="PRIVATE",
+                                    payload={"tool_name": tname, "result": res},
+                                )
+                            else:
+                                await self._log_event(
+                                    session_id=session_id,
+                                    wave_id=wave_id,
+                                    seat_id=seat_id,
+                                    event_type="TOOL_RESULT",
+                                    visibility="PRIVATE",
+                                    payload={"tool_name": tname, "result": res},
+                                    **_consume_step_cost_kwargs(),
+                                )
                             # Non-blocking: continues scratchpad burst
 
                         else:
@@ -2007,6 +2244,8 @@ class CouncilEngine:
                 # No tool calls made; model emitted plain text (or empty response)
                 content = clean_content
                 if content:
+                    if getattr(response, "finish_reason", None) == "length":
+                        content = f"{content}\n\n[Note: Response truncated due to max_tokens (finish_reason=length).]"
                     # Check bounce guard for raw post mentions (ignoring emails/decorators/code)
                     bounce_target, posted_ok = await self._publish_board_post(
                         session_id=session_id,
@@ -2135,6 +2374,29 @@ class CouncilEngine:
                     cached_tokens=wrap_resp.cached_tokens,
                     output_tokens=wrap_resp.output_tokens,
                 )
+                wrap_cost_logged = False
+
+                def _peek_wrap_cost() -> Dict[str, Any]:
+                    if wrap_cost_logged:
+                        return {}
+                    return {
+                        "input_tokens": wrap_resp.input_tokens,
+                        "cached_tokens": wrap_resp.cached_tokens,
+                        "output_tokens": wrap_resp.output_tokens,
+                        "cost_usd": wrap_resp.cost_usd,
+                        "charge_cost": False,
+                    }
+
+                def _mark_wrap_cost_logged() -> None:
+                    nonlocal wrap_cost_logged
+                    wrap_cost_logged = True
+
+                def _consume_wrap_cost() -> Dict[str, Any]:
+                    kw = _peek_wrap_cost()
+                    if kw:
+                        _mark_wrap_cost_logged()
+                    return kw
+
                 wrap_posted = False
                 if wrap_resp.tool_calls:
                     for tc in wrap_resp.tool_calls:
@@ -2143,20 +2405,125 @@ class CouncilEngine:
                             msg, _ = _strip_memory_checkpoints(str(targs.get("message") or targs.get("content") or ""))
                             if msg:
                                 mentions = targs.get("mentions", []) or []
-                                _b, wrap_posted = await self._publish_board_post(
+                                if isinstance(mentions, str):
+                                    mentions = [mentions] if mentions.strip() else []
+                                _b, ok = await self._publish_board_post(
                                     session_id=session_id,
                                     wave_id=wave_id,
                                     seat_id=seat_id,
                                     message=msg,
                                     raw_mentions=mentions,
                                     seat_infos=seat_infos,
-                                    cost_kwargs={
-                                        "input_tokens": wrap_resp.input_tokens,
-                                        "cached_tokens": wrap_resp.cached_tokens,
-                                        "output_tokens": wrap_resp.output_tokens,
-                                        "cost_usd": wrap_resp.cost_usd,
-                                        "charge_cost": False,
-                                    },
+                                    cost_kwargs=_peek_wrap_cost(),
+                                )
+                                if ok:
+                                    _mark_wrap_cost_logged()
+                                    wrap_posted = True
+                        elif tc.name == "whisper":
+                            raw_to = targs.get("to_seats", []) or []
+                            if isinstance(raw_to, str):
+                                raw_to = [raw_to] if raw_to.strip() else []
+                            w_msg = str(targs.get("message", "") or "")
+                            if raw_to and w_msg.strip():
+                                w_res = await self.whisper(
+                                    session_id=session_id,
+                                    seat_id=seat_id,
+                                    to_seats=raw_to,
+                                    message=w_msg,
+                                )
+                                if w_res.get("status") == "success":
+                                    if (session_id, wave_id) in self._wave_posted_seats:
+                                        self._wave_posted_seats[(session_id, wave_id)].add(seat_id)
+                                    await self._log_event(
+                                        session_id=session_id,
+                                        wave_id=wave_id,
+                                        seat_id=seat_id,
+                                        event_type="TOOL_RESULT",
+                                        visibility="PRIVATE",
+                                        payload={"tool_name": "whisper", "result": w_res},
+                                        **_consume_wrap_cost(),
+                                    )
+                                    wrap_posted = True
+                                else:
+                                    await self._log_event(
+                                        session_id=session_id,
+                                        wave_id=wave_id,
+                                        seat_id=seat_id,
+                                        event_type="TOOL_RESULT",
+                                        visibility="PRIVATE",
+                                        payload={"tool_name": "whisper", "result": w_res},
+                                        **_consume_wrap_cost(),
+                                    )
+                        elif tc.name == "signal_coordinator":
+                            sig_type = str(targs.get("signal_type", "OBJECTIVE_COMPLETE") or "OBJECTIVE_COMPLETE")
+                            summary = str(targs.get("summary", "") or "")
+                            artifacts = targs.get("artifact_paths", [])
+                            if not isinstance(artifacts, list):
+                                artifacts = []
+                            if sig_type in ("OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE"):
+                                s_res = await self._handle_objective_complete(
+                                    session_id=session_id,
+                                    seat_id=seat_id,
+                                    summary=summary,
+                                    artifact_paths=artifacts,
+                                    wave_id=wave_id,
+                                    signal_type=sig_type,
+                                    step_cost_kwargs=_peek_wrap_cost(),
+                                )
+                                if s_res.get("status") == "success":
+                                    _mark_wrap_cost_logged()
+                                    wrap_posted = True
+                                else:
+                                    await self._log_event(
+                                        session_id=session_id,
+                                        wave_id=wave_id,
+                                        seat_id=seat_id,
+                                        event_type="TOOL_RESULT",
+                                        visibility="PRIVATE",
+                                        payload={"tool_name": "signal_coordinator", "result": s_res},
+                                        **_consume_wrap_cost(),
+                                    )
+                            elif sig_type == "OBJECT_TO_CLOSE":
+                                s_res = await self._handle_object_to_close(
+                                    session_id=session_id,
+                                    seat_id=seat_id,
+                                    summary=summary,
+                                    wave_id=wave_id,
+                                    step_cost_kwargs=_peek_wrap_cost(),
+                                )
+                                if s_res.get("status") == "success":
+                                    _mark_wrap_cost_logged()
+                                    wrap_posted = True
+                                else:
+                                    await self._log_event(
+                                        session_id=session_id,
+                                        wave_id=wave_id,
+                                        seat_id=seat_id,
+                                        event_type="TOOL_RESULT",
+                                        visibility="PRIVATE",
+                                        payload={"tool_name": "signal_coordinator", "result": s_res},
+                                        **_consume_wrap_cost(),
+                                    )
+                            elif sig_type == "REQUEST_ASSISTANCE":
+                                s_res = await self._handle_request_assistance(
+                                    session_id=session_id,
+                                    seat_id=seat_id,
+                                    summary=summary,
+                                    artifact_paths=artifacts,
+                                    wave_id=wave_id,
+                                    step_cost_kwargs=_peek_wrap_cost(),
+                                )
+                                if s_res.get("status") == "success":
+                                    _mark_wrap_cost_logged()
+                                    wrap_posted = True
+                                await self._log_event(
+                                    session_id=session_id,
+                                    wave_id=wave_id,
+                                    seat_id=seat_id,
+                                    event_type="TOOL_RESULT",
+                                    visibility="PRIVATE",
+                                    payload={"tool_name": "signal_coordinator", "result": s_res},
+                                    **_consume_wrap_cost(),
                                 )
                         elif tc.name == "pass_turn":
                             reason, _ = _strip_memory_checkpoints(str(targs.get("reason", "Passing after tool burst.")))
@@ -2167,28 +2534,37 @@ class CouncilEngine:
                                 event_type="PASS",
                                 visibility="PRIVATE",
                                 payload={"reason": reason},
-                                cost_usd=wrap_resp.cost_usd,
-                                charge_cost=False,
+                                **_consume_wrap_cost(),
                             )
+                            await self._handle_seat_passed(session_id, seat_id, reason=reason, wave_id=wave_id)
                             wrap_posted = True
                 elif (wrap_resp.content or "").strip():
                     clean_w, _ = _strip_memory_checkpoints(wrap_resp.content)
                     if clean_w:
-                        _b, wrap_posted = await self._publish_board_post(
+                        if getattr(wrap_resp, "finish_reason", None) == "length":
+                            clean_w = f"{clean_w}\n\n[Note: Response truncated due to max_tokens (finish_reason=length).]"
+                        _b, ok = await self._publish_board_post(
                             session_id=session_id,
                             wave_id=wave_id,
                             seat_id=seat_id,
                             message=clean_w,
                             raw_mentions=[],
                             seat_infos=seat_infos,
-                            cost_kwargs={
-                                "input_tokens": wrap_resp.input_tokens,
-                                "cached_tokens": wrap_resp.cached_tokens,
-                                "output_tokens": wrap_resp.output_tokens,
-                                "cost_usd": wrap_resp.cost_usd,
-                                "charge_cost": False,
-                            },
+                            cost_kwargs=_peek_wrap_cost(),
                         )
+                        if ok:
+                            _mark_wrap_cost_logged()
+                            wrap_posted = True
+                if not wrap_cost_logged:
+                    await self._log_event(
+                        session_id=session_id,
+                        wave_id=wave_id,
+                        seat_id=seat_id,
+                        event_type="PASS",
+                        visibility="PRIVATE",
+                        payload={"reason": "Wrap-up turn completed without emitting a supported communication action."},
+                        **_consume_wrap_cost(),
+                    )
                 if wrap_posted:
                     turn_ended = True
             except Exception as wrap_err:
@@ -2687,8 +3063,8 @@ class CouncilEngine:
             if self.is_seat_removed(session_id, seat_id):
                 return
 
-            # Check if the pass reason explicitly indicates an objection or unreadiness
-            if reason and re.search(r"\b(object|disagree|not ready|do not close|veto|incomplete|unfinished)\b", reason, re.I):
+            # Check if the pass reason explicitly indicates an un-negated objection or unreadiness
+            if _reason_objects_to_close(reason):
                 logger.info(f"Seat {seat_id} objected to closing during pass_turn: {reason}")
                 await self._handle_object_to_close_locked(
                     session_id=session_id,
@@ -2952,83 +3328,56 @@ class CouncilEngine:
         message: str,
         mentions: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Post a public message to council board with normalized bounce checking."""
-        mentions = mentions or []
+        """Post a public message to council board via shared _publish_board_post() routing."""
+        raw_mentions = list(mentions or [])
         all_seats = await self._list_seats(session_id)
         seat_infos = [self._to_seat_info(s) for s in all_seats]
-
-        resolved_mentions: List[str] = []
-        has_all = False
-        for m in mentions:
-            m_str = str(m or "").strip()
-            if not m_str:
-                continue
-            if m_str.lower() in ("@all", "all"):
-                has_all = True
-                resolved_mentions.append("@all")
-                continue
-            clean_m = m_str.lstrip("@")
-            resolved_id = self._resolve_seat_id(clean_m, seat_infos)
-            if self.is_seat_removed(session_id, clean_m) or self.is_seat_removed(session_id, resolved_id):
-                target_err = resolved_id if self.is_seat_removed(session_id, resolved_id) else clean_m
-                return {
-                    "status": "error",
-                    "code": "SEAT_REMOVED",
-                    "error": f"{target_err} is no longer in this council",
-                    "message": f"{target_err} is no longer in this council",
-                }
-            resolved_mentions.append(resolved_id)
-
-        body_mentions = _extract_body_mentions(message)
-        for bm in body_mentions:
-            if bm.lower() == "all":
-                continue
-            resolved_bm = self._resolve_seat_id(bm, seat_infos)
-            if self.is_seat_removed(session_id, bm) or self.is_seat_removed(session_id, resolved_bm):
-                target_err = resolved_bm if self.is_seat_removed(session_id, resolved_bm) else bm
-                return {
-                    "status": "error",
-                    "code": "SEAT_REMOVED",
-                    "error": f"{target_err} is no longer in this council",
-                    "message": f"{target_err} is no longer in this council",
-                }
-
         wave_id = self._current_wave_ids.get(session_id, 0)
-        ev = await self._log_event(
+
+        pre_routing = self._resolve_post_routing(
+            session_id=session_id,
+            sender_id=seat_id,
+            msg=message,
+            raw_mentions=raw_mentions,
+            seat_infos=seat_infos,
+        )
+        if pre_routing["bounce_target"]:
+            target_err = pre_routing["bounce_target"]
+            return {
+                "status": "error",
+                "code": "SEAT_REMOVED",
+                "error": f"{target_err} is no longer in this council",
+                "message": f"{target_err} is no longer in this council",
+            }
+        if pre_routing["invalid_recipient"]:
+            bad = ", ".join(pre_routing["invalid_targets"]) or seat_id
+            peers_hint = ", ".join(pre_routing["active_peer_ids"]) or "none"
+            return {
+                "status": "error",
+                "code": "INVALID_RECIPIENT",
+                "error": f"No valid active peer recipients found for mentions [{bad}].",
+                "message": f"No valid active peer recipients found for mentions [{bad}]. Active peer seat_ids: [{peers_hint}].",
+            }
+
+        bounce_target, posted_ok, seq_id = await self._publish_board_post_ex(
             session_id=session_id,
             wave_id=wave_id,
             seat_id=seat_id,
-            event_type="BOARD_POST",
-            visibility="PUBLIC",
-            target_seats=resolved_mentions,
-            payload={"message": message, "mentions": resolved_mentions},
+            message=message,
+            raw_mentions=raw_mentions,
+            seat_infos=seat_infos,
+            cost_kwargs={},
         )
-        await self._broadcast({
-            "type": "BOARD_POST",
-            "session_id": session_id,
-            "seat_id": seat_id,
-            "message": message,
-            "mentions": resolved_mentions,
-            "seq_id": getattr(ev, "seq_id", 0),
-        })
-
-        if not resolved_mentions or has_all:
-            active_ids = [
-                getattr(s, "id", "")
-                for s in all_seats
-                if getattr(s, "id", "")
-                and getattr(s, "id", "") != seat_id
-                and not self.is_seat_removed(session_id, getattr(s, "id", ""))
-            ]
-            self.queue_seat_wake(session_id, active_ids)
-        else:
-            peer_targets = [
-                m for m in resolved_mentions
-                if m != seat_id and not self.is_seat_removed(session_id, m)
-            ]
-            self.queue_seat_wake(session_id, peer_targets)
-
-        return {"status": "success", "seq_id": getattr(ev, "seq_id", 0)}
+        if bounce_target:
+            return {
+                "status": "error",
+                "code": "SEAT_REMOVED",
+                "error": f"{bounce_target} is no longer in this council",
+                "message": f"{bounce_target} is no longer in this council",
+            }
+        if not posted_ok:
+            return {"status": "error", "message": "Failed to publish board post."}
+        return {"status": "success", "seq_id": seq_id}
 
     async def whisper(
         self,
@@ -3058,10 +3407,22 @@ class CouncilEngine:
             resolved_recipients.append(resolved_id)
 
         wave_id = self._current_wave_ids.get(session_id, 0)
+        active_peer_id_set = {
+            s.id for s in seat_infos
+            if s.id != seat_id and not self.is_seat_removed(session_id, s.id)
+        }
         active_recipients = [
             r for r in resolved_recipients
-            if r != seat_id and not self.is_seat_removed(session_id, r)
+            if r in active_peer_id_set
         ]
+        if not active_recipients:
+            peers_hint = ", ".join(sorted(active_peer_id_set)) or "none"
+            return {
+                "status": "error",
+                "code": "INVALID_RECIPIENT",
+                "error": f"No valid active peer recipients found in to_seats={to_seats}.",
+                "message": f"No valid active peer recipients found in to_seats={to_seats}. Active peer seat_ids: [{peers_hint}].",
+            }
         ev = await self._log_event(
             session_id=session_id,
             wave_id=wave_id,
@@ -3156,7 +3517,13 @@ class CouncilEngine:
             return await res
         return res
 
-    async def _update_seat_state(self, seat_id: str, state: str, session_id: Optional[str] = None) -> None:
+    async def _update_seat_state(
+        self,
+        seat_id: str,
+        state: str,
+        session_id: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> None:
         if state == "QUEUED" and session_id:
             session = await self._get_session(session_id)
             if session and getattr(session, "status", "RUNNING") in ("PAUSED", "QUIET_PARKED", "AWAITING_REVIEW", "COMPLETED", "TERMINATED", "BUDGET_PAUSED"):
@@ -3171,12 +3538,15 @@ class CouncilEngine:
             res = self.storage.update_seat_state(seat_id, state, session_id=session_id)
             if inspect.isawaitable(res):
                 await res
-        await self._broadcast({
+        bcast: Dict[str, Any] = {
             "type": "SEAT_STATE",
             "seat_id": seat_id,
             "state": state,
             "session_id": session_id,
-        })
+        }
+        if error:
+            bcast["error"] = error
+        await self._broadcast(bcast)
 
     async def _get_events(self, session_id: str) -> List[Any]:
         if hasattr(self.storage, "async_get_events"):

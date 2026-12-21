@@ -906,6 +906,34 @@
   word-break: break-word;
 }
 
+.fw-flag-reason {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 159, 10, 0.09);
+  border: 1px solid rgba(255, 159, 10, 0.24);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #ffd38a;
+}
+
+.fw-flag-label {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent-amber);
+}
+
+.fw-note-input {
+  height: 30px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+}
+
 .fw-card-actions {
   display: flex;
   align-items: center;

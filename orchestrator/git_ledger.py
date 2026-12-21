@@ -17,6 +17,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,6 +72,33 @@ class GitLedger:
             raise GitLedgerError(f"Invalid git {label}: '{ref}'.")
         return cleaned
 
+    @staticmethod
+    def _sanitize_author_identity(seat_id: str) -> tuple[str, str]:
+        """Sanitize seat_id into safe git author/committer name and email."""
+        raw = str(seat_id or "").strip()
+        clean_name = re.sub(r"[\x00-\x1f\x7f<>]", "", raw)
+        clean_name = re.sub(r"\s+", " ", clean_name).strip() or "Council"
+        email_local = re.sub(r"[^A-Za-z0-9_.-]", "_", clean_name).strip("._-") or "seat"
+        return clean_name, f"{email_local}@council.local"
+
+    def _validate_branch_name(self, branch_name: str) -> str:
+        """Strictly validate a branch name against traversal and git ref-format rules."""
+        cleaned = self._validate_ref(branch_name, "branch_name")
+        if (
+            ".." in cleaned
+            or cleaned.startswith("/")
+            or cleaned.endswith("/")
+            or cleaned.endswith(".")
+            or cleaned.endswith(".lock")
+            or "@{" in cleaned
+            or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", cleaned)
+        ):
+            raise GitLedgerError(f"Invalid git branch_name: '{branch_name}'.")
+        res = self._run_git(["check-ref-format", "--branch", cleaned], check=False)
+        if res.returncode != 0:
+            raise GitLedgerError(f"Invalid git branch_name: '{branch_name}'.")
+        return cleaned
+
     def _is_commit_or_ref(self, token: str) -> bool:
         """Return True if token looks like a git commit SHA/ref rather than a workspace file path."""
         t = token.strip()
@@ -104,8 +132,9 @@ class GitLedger:
         check: bool = True,
         input_text: Optional[str] = None,
         extra_env: Optional[Dict[str, str]] = None,
+        timeout: float = 30.0,
     ) -> subprocess.CompletedProcess[str]:
-        """Execute a git command safely with clean environment."""
+        """Execute a git command safely with clean environment and timeout."""
         target_cwd = cwd or self.shared_dir
         if not target_cwd.exists():
             target_cwd.mkdir(parents=True, exist_ok=True)
@@ -130,11 +159,14 @@ class GitLedger:
                 check=False,
                 input=input_text,
                 env=env,
+                timeout=timeout,
             )
             if check and res.returncode != 0:
                 err_msg = res.stderr.strip() or res.stdout.strip() or f"Git error code {res.returncode}"
                 raise GitLedgerError(f"Git command failed: git {' '.join(args)} -> {err_msg}")
             return res
+        except subprocess.TimeoutExpired as exc:
+            raise GitLedgerError(f"Git command timed out after {timeout}s: git {' '.join(args)}") from exc
         except FileNotFoundError:
             raise GitLedgerError("git executable not found in system PATH.")
 
@@ -143,8 +175,8 @@ class GitLedger:
     # -----------------------------------------------------------------
 
     def is_initialized(self) -> bool:
-        """Check if shared_dir is an initialized Git repository."""
-        return (self.shared_dir / ".git").is_dir()
+        """Check if shared_dir is an initialized Git repository (supports worktree .git files)."""
+        return (self.shared_dir / ".git").exists()
 
     def auto_init(self) -> bool:
         """Initialize a Git repository in shared_dir if not already initialized.
@@ -243,7 +275,15 @@ class GitLedger:
             if files:
                 for f in files:
                     rel_f = self._normalize_path(f)
-                    self._run_git(["add", "--", rel_f], check=False)
+                    add_res = self._run_git(["add", "--", rel_f], check=False)
+                    if add_res.returncode != 0:
+                        err_msg = (add_res.stderr or add_res.stdout or "").strip()
+                        if not (self.shared_dir / rel_f).exists() and "did not match any files" in err_msg.lower():
+                            logger.debug("Skipping already-deleted untracked path during auto_commit: %s", rel_f)
+                            continue
+                        raise GitLedgerError(
+                            f"Failed to stage '{rel_f}': {err_msg or f'Git error code {add_res.returncode}'}"
+                        )
             else:
                 self._run_git(["add", "-A"])
 
@@ -253,11 +293,10 @@ class GitLedger:
                 # Clean staging area; return current HEAD
                 return self.get_head_commit()
 
-            # 3. Commit with matching seat_id author and committer
-            author_name = seat_id
-            author_email = f"{seat_id}@council.local"
+            # 3. Commit with sanitized matching seat_id author and committer
+            author_name, author_email = self._sanitize_author_identity(seat_id)
             author = f"{author_name} <{author_email}>"
-            commit_msg = message or f"seat[{seat_id}]: auto-commit workspace changes"
+            commit_msg = message or f"seat[{author_name}]: auto-commit workspace changes"
             env_override = {
                 "GIT_AUTHOR_NAME": author_name,
                 "GIT_AUTHOR_EMAIL": author_email,
@@ -270,7 +309,7 @@ class GitLedger:
             )
 
             head_sha = self.get_head_commit()
-            logger.debug("Auto-committed changes by %s: SHA=%s", seat_id, head_sha)
+            logger.debug("Auto-committed changes by %s: SHA=%s", author_name, head_sha)
             return head_sha
 
     def write_shared_and_commit(
@@ -281,15 +320,29 @@ class GitLedger:
         message: Optional[str] = None,
         encoding: str = "utf-8",
     ) -> Optional[str]:
-        """Atomically write a file inside shared_dir and commit it under self._lock."""
+        """Atomically write a file inside shared_dir (temp + os.replace) and commit it under self._lock."""
         with self._lock:
             norm_rel = self._normalize_path(rel_path)
             target = (self.shared_dir / norm_rel).resolve()
             target.parent.mkdir(parents=True, exist_ok=True)
-            if isinstance(content, bytes):
-                target.write_bytes(content)
-            else:
-                target.write_text(content, encoding=encoding)
+            data = content if isinstance(content, bytes) else content.encode(encoding)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(target.parent),
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+            )
+            try:
+                with os.fdopen(fd, "wb") as tmp_fh:
+                    tmp_fh.write(data)
+                    tmp_fh.flush()
+                    os.fsync(tmp_fh.fileno())
+                os.replace(tmp_name, target)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
             return self.auto_commit(seat_id=seat_id, message=message, files=[norm_rel])
 
     # -----------------------------------------------------------------
@@ -470,9 +523,10 @@ class GitLedger:
         commit_sha: str,
         seat_id: str = "OBSERVER_DATA",
     ) -> Dict[str, Any]:
-        """Safely revert a specific commit in /shared/ with Observer attribution.
+        """Safely revert a specific commit in /shared/ with seat_id attribution.
 
-        On conflict, aborts cleanly and preserves the existing working tree.
+        Refuses cleanly on a dirty working tree, handles merge commits via `-m 1`,
+        and aborts cleanly on conflict while preserving the existing working tree.
         """
         with self._lock:
             if not self.is_initialized():
@@ -484,15 +538,38 @@ class GitLedger:
                 raise GitLedgerError(f"Commit '{commit_sha}' not found.")
             resolved_sha = rev_res.stdout.strip()
 
-            author_name = (seat_id or "OBSERVER_DATA").strip()
+            dirty_res = self._run_git(["status", "--porcelain"], check=False)
+            if dirty_res.stdout.strip():
+                dirty_files = [
+                    line[3:].strip() if len(line) >= 4 else line.strip()
+                    for line in dirty_res.stdout.splitlines()
+                    if line.strip()
+                ]
+                return {
+                    "status": "dirty",
+                    "reverted_sha": resolved_sha,
+                    "dirty_files": dirty_files,
+                    "error": "Working tree has uncommitted changes; commit or discard them before reverting.",
+                }
+
+            author_name, author_email = self._sanitize_author_identity(seat_id or "OBSERVER_DATA")
             env_override = {
                 "GIT_AUTHOR_NAME": author_name,
-                "GIT_AUTHOR_EMAIL": f"{author_name}@council.local",
+                "GIT_AUTHOR_EMAIL": author_email,
                 "GIT_COMMITTER_NAME": author_name,
-                "GIT_COMMITTER_EMAIL": f"{author_name}@council.local",
+                "GIT_COMMITTER_EMAIL": author_email,
             }
+
+            revert_args = ["revert", "--no-commit"]
+            parents_res = self._run_git(["rev-list", "--parents", "-n", "1", resolved_sha], check=False)
+            if parents_res.returncode == 0:
+                parts = parents_res.stdout.strip().split()
+                if len(parts) > 2:
+                    revert_args.extend(["-m", "1"])
+            revert_args.append(resolved_sha)
+
             res = self._run_git(
-                ["revert", "--no-commit", resolved_sha],
+                revert_args,
                 check=False,
                 extra_env=env_override,
             )
@@ -510,7 +587,8 @@ class GitLedger:
                     "commit",
                     "--no-edit",
                     "-m",
-                    f"Observer reverted commit {resolved_sha[:8]}",
+                    f"{author_name} reverted commit {resolved_sha[:8]}",
+                    f"--author={author_name} <{author_email}>",
                 ],
                 check=False,
                 extra_env=env_override,
@@ -543,7 +621,8 @@ class GitLedger:
         
         Args:
             branch_name: Name of the new branch.
-            path: Destination worktree path (defaults to `shared_dir/.worktrees/<branch>`).
+            path: Destination worktree path (must be contained inside shared_dir;
+                defaults to `shared_dir/.worktrees/<branch>`).
             
         Returns:
             Metadata dictionary for the created worktree.
@@ -552,8 +631,31 @@ class GitLedger:
             if not self.is_initialized():
                 self.auto_init()
 
-            safe_branch = self._validate_ref(branch_name, "branch_name")
-            wt_path = Path(path) if path else (self.shared_dir / ".worktrees" / safe_branch)
+            safe_branch = self._validate_branch_name(branch_name)
+            shared_root = self.shared_dir.resolve()
+            if path is not None:
+                p = Path(str(path).strip())
+                wt_path = p.resolve() if p.is_absolute() else (shared_root / p).resolve()
+                try:
+                    rel = wt_path.relative_to(shared_root)
+                except ValueError as exc:
+                    raise GitLedgerError(
+                        f"Worktree path '{path}' is outside shared directory '{self.shared_dir}'."
+                    ) from exc
+                if rel.as_posix() in ("", ".") or ".git" in rel.parts:
+                    raise GitLedgerError(f"Invalid worktree destination path: '{path}'.")
+            else:
+                worktrees_root = (shared_root / ".worktrees").resolve()
+                wt_path = (worktrees_root / safe_branch).resolve()
+                try:
+                    wt_path.relative_to(worktrees_root)
+                except ValueError as exc:
+                    raise GitLedgerError(
+                        f"Worktree branch '{branch_name}' escapes '{worktrees_root}'."
+                    ) from exc
+                if wt_path == worktrees_root:
+                    raise GitLedgerError(f"Invalid worktree branch name: '{branch_name}'.")
+
             wt_path.parent.mkdir(parents=True, exist_ok=True)
 
             res = self._run_git(["worktree", "add", "-b", safe_branch, str(wt_path), "HEAD"], check=False)
@@ -625,13 +727,13 @@ class GitLedger:
                 raise GitLedgerError("Repository not initialized.")
 
             safe_branch = self._validate_ref(branch_name, "branch_name")
-            author_seat = seat_id or "Council"
+            author_seat, author_email = self._sanitize_author_identity(seat_id or "Council")
             merge_msg = f"seat[{author_seat}]: merge branch '{safe_branch}'"
             env_override = {
                 "GIT_AUTHOR_NAME": author_seat,
-                "GIT_AUTHOR_EMAIL": f"{author_seat}@council.local",
+                "GIT_AUTHOR_EMAIL": author_email,
                 "GIT_COMMITTER_NAME": author_seat,
-                "GIT_COMMITTER_EMAIL": f"{author_seat}@council.local",
+                "GIT_COMMITTER_EMAIL": author_email,
             }
 
             res = self._run_git(
@@ -774,6 +876,8 @@ class GitLedger:
                         raise GitLedgerError(f"Unsupported git log flag '{tok}'. Allowed: -n <N>, --max-count=<N>, --stat.")
                     if tok.isdigit() and not (self.shared_dir / tok).exists() and "max_count" not in kwargs:
                         max_count = max(1, min(500, int(tok)))
+                    elif revision is None and self._is_commit_or_ref(tok):
+                        revision = tok
                     elif file_path is None:
                         file_path = tok
                     i += 1

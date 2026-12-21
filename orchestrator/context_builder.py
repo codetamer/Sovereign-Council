@@ -3,7 +3,7 @@
 Implements:
 1. Strict visibility projection (public vs private vs whisper vs user_dm)
 2. Prefix-cache deterministic ordering:
-   - Immutable Prefix: Static Environment Physics -> Pinned 11-Tool Kernel -> Seat Role Brief & Objective
+   - Immutable Prefix: Static Environment Physics -> Pinned 13-Tool Kernel -> Seat Role Brief & Objective
    - Append-Only Chronological Event Stream
    - Volatile Tail: Workspace manifest, active roster, git head
 3. Pointer-first workspace & toolbox manifest generation
@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import posixpath
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
@@ -355,7 +356,7 @@ ENVIRONMENT PHYSICS:
 - Keep board posts concise with decisions, file paths, commit SHAs, and exact repro commands; put verbose logs and scratch scripts in `/workspace/private` or `/workspace/shared` files.
 - You may message specific peers privately with `whisper`, or remain silent with `pass_turn`.
 - Every file edit in `/workspace/shared` is automatically tracked in Git by `seat_id` (`git_inspect(action="show")` displays `--stat` + diff); both full 64-char and >=8-char hex prefixes of file `sha256` work for `base_sha256`. Use `write_file(append=True)` when appending sections to shared logs/ledgers so concurrent appends never conflict.
-- You can execute Python, Node, and shell scripts in an isolated sandbox via `run_command` (pre-installed with `numpy`, `scipy`, `sympy`, `pandas`, `matplotlib`, `pypdf`, `python-docx`, `openpyxl`, `z3-solver`, Pillow, Playwright, and optional `exclusive_perf=true` for uncontended timing runs). If your task needs an extra specialty Python package, petition via `signal_coordinator("REQUEST_ASSISTANCE", summary="Install <package_name>")`.
+- You can execute Python, Node, and shell scripts in an isolated sandbox via `run_command` (pre-installed with `numpy`, `scipy`, `sympy`, `pandas`, `matplotlib`, `pypdf`, `python-docx`, `openpyxl`, `z3-solver`, Pillow, and optional `exclusive_perf=true` for uncontended timing runs). Note: headless Chrome runs on the host via `bridge.browser` (not by launching Playwright/Chromium directly inside `run_command`). If your task needs an extra specialty Python package, petition via `signal_coordinator("REQUEST_ASSISTANCE", summary="Install <package_name>")`.
 - You can view any chart, game frame, or image file via `inspect_image`, and discover external capabilities (web search, academic papers, headless browser returning live console/page errors and screenshot `git_head`/`sha256` provenance, market data, MCP servers, and `/workspace/shared/tools/`) via `discover_tools` and `council_bridge`.
 - You can signal the Control-Plane Coordinator when the objective is met or when assistance is needed via `signal_coordinator` (all members must agree on a closing ticket to complete council handoff).
 - Static web apps written to `/workspace/shared/web/index.html` render live for the human Observer — and for your browser bridge at `http://127.0.0.1:8090/stage/<session_id>/` without needing a separate preview server.
@@ -544,6 +545,10 @@ def extract_vision_blocks_from_event(
     if not img_block:
         return []
 
+    detail = str(t_res.get("detail") or "").strip().lower()
+    if detail in ("low", "high", "auto"):
+        img_block = {**img_block, "detail": detail}
+
     t_name = payload.get("tool_name", "inspect_image")
     img_path = t_res.get("path", "image")
     return [
@@ -560,13 +565,15 @@ def _sanitize_tool_result_for_text(t_res: Any) -> Any:
     if not isinstance(t_res, dict):
         return t_res
     cleaned = dict(t_res)
-    for key in ("image_base64", "data_url", "image_data", "base64"):
+    for key in ("image_base64", "data_url", "image_url", "image_data", "base64"):
         val = cleaned.get(key)
         if isinstance(val, str) and len(val) > 128:
             cleaned[key] = f"<omitted {len(val)} chars; attached as vision image>"
+        elif isinstance(val, dict) and isinstance(val.get("url"), str) and len(val["url"]) > 128:
+            cleaned[key] = {**val, "url": f"<omitted {len(val['url'])} chars; attached as vision image>"}
     if isinstance(cleaned.get("image"), dict):
         img_copy = dict(cleaned["image"])
-        for key in ("data", "base64", "data_url", "image_base64"):
+        for key in ("data", "base64", "data_url", "image_url", "image_base64"):
             if isinstance(img_copy.get(key), str) and len(img_copy[key]) > 128:
                 img_copy[key] = f"<omitted {len(img_copy[key])} chars>"
         cleaned["image"] = img_copy
@@ -576,6 +583,36 @@ def _sanitize_tool_result_for_text(t_res: Any) -> Any:
 # ---------------------------------------------------------------------------
 # Chronological Event Formatting
 # ---------------------------------------------------------------------------
+
+def _normalize_context_path(raw_path: str, scope: str, seat_id: str) -> str:
+    """Normalize workspace-prefixed paths so superseded read/write comparisons match."""
+    rel = str(raw_path or "").strip()
+    if not rel:
+        return ""
+    if scope == "shared":
+        for prefix in ("/workspace/shared/", "/shared/", "shared/"):
+            if rel.startswith(prefix):
+                rel = rel[len(prefix):]
+                break
+    elif scope == "private":
+        clean_seat = str(seat_id or "").strip().lstrip("@")
+        for prefix in (
+            f"/workspace/private/{clean_seat}/",
+            f"/private/{clean_seat}/",
+            f"private/{clean_seat}/",
+            "/workspace/private/",
+            "/private/",
+            "private/",
+        ):
+            if rel.startswith(prefix):
+                rel = rel[len(prefix):]
+                break
+    rel = rel.lstrip("/")
+    norm = posixpath.normpath(rel)
+    if norm in (".", ""):
+        return ""
+    return norm.removeprefix("./")
+
 
 def _find_superseded_read_seqs(
     events: Sequence[Event],
@@ -594,9 +631,7 @@ def _find_superseded_read_seqs(
         if not isinstance(t_res, dict) or t_res.get("status") != "success":
             continue
         scope = str(t_res.get("scope") or "shared").strip().lower()
-        rel = str(t_res.get("path") or "").strip().lstrip("/")
-        if scope == "shared" and rel.startswith("shared/"):
-            rel = rel[len("shared/"):]
+        rel = _normalize_context_path(str(t_res.get("path") or ""), scope, seat_id)
         if not rel:
             continue
         if t_name == "read_file":
@@ -656,23 +691,25 @@ def format_event_for_context(
         return f"[Private Off-Board DM from Observer to you ({seat_id}) at {seq_tag}]:\n{content}"
 
     elif etype == "OBSERVER_POST":
+        mentions = payload.get("mentions", []) or []
+        mentions_str = f" (mentions: {', '.join(mentions)})" if mentions else ""
         content = payload.get("message", payload.get("content", ""))
-        return f"[Observer Broadcast to Board at {seq_tag}]:\n{content}"
+        return f"[Observer Broadcast to Board at {seq_tag}]{mentions_str}:\n{content}"
 
     elif etype == "THOUGHT":
         if event.seat_id == seat_id:
             content = str(payload.get("content", "") or "")
-            if (
-                current_wave_id is not None
-                and int(getattr(event, "wave_id", 0) or 0) < (int(current_wave_id) - 1)
-                and len(content) > 1200
-            ):
-                omitted = len(content) - 900
-                content = (
-                    f"{content[:500]}\n"
-                    f"... [compacted {omitted} chars from wave {event.wave_id}; full trace preserved in SQLite] ...\n"
-                    f"{content[-400:]}"
-                )
+            # Quantize compaction horizon to 4-wave epochs so messages[0] stays byte-identical
+            # across waves (preserving KV prefix cache) instead of shifting on every single wave.
+            if current_wave_id is not None and len(content) > 1200:
+                compaction_epoch = (int(current_wave_id) // 4) * 4
+                if compaction_epoch >= 4 and int(getattr(event, "wave_id", 0) or 0) < (compaction_epoch - 1):
+                    omitted = len(content) - 900
+                    content = (
+                        f"{content[:500]}\n"
+                        f"... [compacted {omitted} chars from wave {event.wave_id}; full trace preserved in SQLite] ...\n"
+                        f"{content[-400:]}"
+                    )
             return f"[Internal Thought at {seq_tag}]:\n{content}"
         return None  # Strictly private!
 
@@ -790,7 +827,7 @@ class ContextBuilder:
             {
                 "system": str,               # Immutable Prefix (Physics + Role + Objective)
                 "messages": list[dict],      # Append-Only Event Stream + Volatile Tail Delta
-                "tools": list[dict],         # Pinned 11 Core Kernel Tool Schemas
+                "tools": list[dict],         # Pinned 13 Core Kernel Tool Schemas
                 "needs_distillation": bool,  # Whether seat should trigger memory checkpoint
                 "estimated_tokens": int,
                 "tool_schema_tokens": int,
@@ -822,7 +859,7 @@ You have complete freedom in how you think, organize, collaborate, compete, veri
 
         system_prompt = f"{physics}\n\n{role_and_objective}"
 
-        # 3. Pinned 11-Tool Kernel Schemas
+        # 3. Pinned 13-Tool Kernel Schemas
         tools = get_tool_schemas(format=self.format_toggle)
 
         # 4. Strict Visibility Projection of Events (including minimal onboarding cutoff)
@@ -912,7 +949,12 @@ Current instructions: It is your turn to act. You may think privately, execute t
         total_chars = len(system_prompt) + len(volatile_tail) + sum(len(b) for b in event_blocks)
         if add_tool_overhead:
             total_chars += tool_schema_chars
-        estimated_tokens = total_chars // 4
+        vision_token_est = sum(
+            (256 if str(blk.get("detail") or "").lower() == "low" else 1000)
+            for blk in vision_blocks
+            if isinstance(blk, dict) and blk.get("type") == "image"
+        )
+        estimated_tokens = (total_chars // 4) + vision_token_est
         needs_distill = check_context_ceiling(
             estimated_tokens=estimated_tokens,
             max_context_tokens=effective_max_tokens,

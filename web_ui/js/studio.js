@@ -369,8 +369,8 @@ async function launchCouncilFromStudio() {
   const parsedBudget = Number.parseFloat(budgetInput?.value || "10");
   const budgetVal = Number.isFinite(parsedBudget) && parsedBudget > 0 ? parsedBudget : 10.0;
   const thinkingVal = document.getElementById("studio-thinking-select")?.value || "auto";
-  const hasExplicitBudget = /\$\s*\d|\bbudget\b/i.test(rawPrompt);
-  const hasExplicitThinking = /\bthinking\b|\breasoning\b/i.test(rawPrompt);
+  const hasExplicitBudget = /\$\s*\d|\bbudget\s*(?:cap|limit)?\s*[:=]/i.test(rawPrompt);
+  const hasExplicitThinking = /\b(?:thinking|reasoning)\s*(?:level|depth)?\s*[:=]/i.test(rawPrompt);
   const metaTags = [];
   if (!hasExplicitBudget) metaTags.push(`[Budget Cap: $${budgetVal.toFixed(2)} USD]`);
   if (!hasExplicitThinking && thinkingVal && thinkingVal !== "auto") {

@@ -22,6 +22,10 @@ let isSendingBroadcast = false;
 let currentStageSessionId = null;
 let lastPreviewSessionId = null;
 let hadSeatsInRoster = false;
+let clearedSessionId = null;
+let clearedBeforeSeq = null;
+let clearedUnsequencedEvents = new WeakSet();
+let lastMentionOptionsSignature = null;
 
 // ============================================================================
 // Formatting & Lookup Helpers
@@ -282,22 +286,37 @@ export function renderMentionTargetOptions() {
   const select = document.getElementById("broadcast-mention-target");
   if (!select) return;
 
-  const prevValue = select.value || "ALL";
   const activeSeats = (state.seats || []).filter(
     (s) => String(s?.status || "ACTIVE").toUpperCase() !== "REMOVED"
   );
+  const options = [
+    { value: "ALL", label: "@all (Whole Council)" },
+    ...activeSeats.map((seat) => {
+      const labelName = seat.display_name || seat.id;
+      return {
+        value: seat.id,
+        label: labelName === seat.id ? `@${seat.id}` : `@${labelName} (${seat.id})`,
+      };
+    }),
+  ];
 
-  select.innerHTML = `<option value="ALL">@all (Whole Council)</option>`;
+  const signature = JSON.stringify(options);
+  if (signature === lastMentionOptionsSignature && select.options.length === options.length) {
+    return;
+  }
+  lastMentionOptionsSignature = signature;
 
-  for (const seat of activeSeats) {
+  const prevValue = select.value || "ALL";
+  select.innerHTML = "";
+
+  for (const item of options) {
     const opt = document.createElement("option");
-    opt.value = seat.id;
-    const labelName = seat.display_name || seat.id;
-    opt.textContent = labelName === seat.id ? `@${seat.id}` : `@${labelName} (${seat.id})`;
+    opt.value = item.value;
+    opt.textContent = item.label;
     select.appendChild(opt);
   }
 
-  const hasPrev = Array.from(select.options).some((o) => o.value === prevValue);
+  const hasPrev = options.some((o) => o.value === prevValue);
   select.value = hasPrev ? prevValue : "ALL";
 }
 
@@ -305,8 +324,22 @@ export function renderMentionTargetOptions() {
 // Center Shared Board (#center-board)
 // ============================================================================
 
+function isEventHiddenByClearCutoff(ev) {
+  if (!ev || clearedBeforeSeq === null) return false;
+  if (clearedSessionId !== state.currentSessionId) {
+    clearedSessionId = null;
+    clearedBeforeSeq = null;
+    clearedUnsequencedEvents = new WeakSet();
+    return false;
+  }
+  const seq = Number(ev.seq_id || 0);
+  if (seq > 0) return seq <= clearedBeforeSeq;
+  return clearedUnsequencedEvents.has(ev);
+}
+
 function matchesBoardFilter(ev) {
   if (!ev) return false;
+  if (isEventHiddenByClearCutoff(ev)) return false;
   const type = String(ev.event_type || ev.type || "").toUpperCase();
   if (type === "THOUGHT") return false;
   if ((type === "WHISPER" || type === "USER_DM") && !state.whisperRadar) return false;
@@ -869,14 +902,18 @@ export function renderSharedTree(tree) {
 
     for (const file of files) {
       const li = document.createElement("li");
+      li.className = "file-item-row";
+      const btn = document.createElement("button");
       const isActive = selectedSharedFilePath === file.fullPath;
-      li.className = `file-item${isActive ? " active" : ""}`;
-      li.dataset.sharedFile = file.fullPath;
-      li.title = `/shared/${file.fullPath}`;
-      li.innerHTML = `
+      btn.type = "button";
+      btn.className = `file-item${isActive ? " active" : ""}`;
+      btn.dataset.sharedFile = file.fullPath;
+      btn.title = `/shared/${file.fullPath}`;
+      btn.innerHTML = `
         <span class="file-item-name">${escapeHtml(file.fileName)}</span>
         <span class="file-item-size mono-num">${escapeHtml(formatBytes(file.size_bytes))}</span>
       `;
+      li.appendChild(btn);
       frag.appendChild(li);
     }
   }
@@ -1104,9 +1141,19 @@ export function initDeck() {
     });
   }
 
-  // Clear visible feed
+  // Clear visible feed using a local display cutoff (preserves state.events for Graph/Replay/WS)
   document.getElementById("btn-clear-feed")?.addEventListener("click", () => {
-    state.events = [];
+    const events = Array.isArray(state.events) ? state.events : [];
+    let maxSeq = 0;
+    const unsequenced = new WeakSet();
+    for (const ev of events) {
+      const seq = Number(ev?.seq_id || 0);
+      if (seq > maxSeq) maxSeq = seq;
+      if (ev && seq <= 0) unsequenced.add(ev);
+    }
+    clearedSessionId = state.currentSessionId;
+    clearedBeforeSeq = maxSeq;
+    clearedUnsequencedEvents = unsequenced;
     renderBoardFeed();
   });
 

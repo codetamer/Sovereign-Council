@@ -58,12 +58,64 @@ logger = logging.getLogger("council.ipc_broker")
 
 MAX_HTTP_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MB
 MAX_PDF_RESPONSE_BYTES = 50 * 1024 * 1024  # 50 MB
+MAX_AUDIT_SUMMARY_CHARS = 4096
 _SEAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _SHELL_METACHARS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r")
+_PREVIEW_ALLOWED_STATIC_BINS = frozenset({"http-server", "serve", "vite", "live-server", "caddy"})
+_PREVIEW_ALLOWED_NPX_PKGS = frozenset({"http-server", "serve", "vite", "live-server"})
+_PREVIEW_PYTHON_RE = re.compile(r"^python(\d+(\.\d+)?)?$")
+_PREVIEW_SYSTEM_BIN_PREFIXES = ("/usr/", "/bin/", "/opt/", "/home/linuxbrew/")
 _MUTATING_MCP_TOOL_RE = re.compile(
     r"(create|write|edit|update|upsert|delete|remove|drop|truncate|exec|execute|run|shell|cmd|send|post|put|patch|deploy|publish|transfer|pay|buy|sell|cancel|modify|set_)",
     re.IGNORECASE,
 )
+
+
+def _validate_preview_command_tokens(tokens: List[str]) -> Optional[str]:
+    """Validate that a preview command invokes only an allowlisted static/dev server."""
+    if not tokens:
+        return "Preview server command must contain an executable."
+    exe_raw = tokens[0].strip()
+    if not exe_raw:
+        return "Preview server command must contain an executable."
+    if ".." in exe_raw.replace("\\", "/").split("/"):
+        return f"Preview executable path '{exe_raw}' must not contain '..'."
+    if exe_raw.startswith("/") and not exe_raw.startswith(_PREVIEW_SYSTEM_BIN_PREFIXES):
+        return f"Preview executable path '{exe_raw}' is not in an allowed system directory."
+    exe_name = Path(exe_raw).name.lower()
+
+    if _PREVIEW_PYTHON_RE.fullmatch(exe_name):
+        if len(tokens) < 3 or tokens[1] != "-m" or tokens[2] != "http.server":
+            return "Only 'python3 -m http.server' is permitted for Python preview servers."
+        return None
+
+    if exe_name == "npx":
+        idx = 1
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            idx += 1
+        if idx >= len(tokens):
+            return "npx preview command must specify an allowlisted static server package."
+        pkg = tokens[idx].split("@", 1)[0].lower()
+        if pkg not in _PREVIEW_ALLOWED_NPX_PKGS:
+            return (
+                f"npx package '{tokens[idx]}' is not permitted. "
+                f"Allowed: {', '.join(sorted(_PREVIEW_ALLOWED_NPX_PKGS))}."
+            )
+        return None
+
+    if exe_name == "caddy":
+        if len(tokens) < 2 or tokens[1] != "file-server":
+            return "Only 'caddy file-server' is permitted for caddy preview servers."
+        return None
+
+    if exe_name in _PREVIEW_ALLOWED_STATIC_BINS:
+        return None
+
+    return (
+        f"Executable '{exe_name}' is not permitted for preview servers. "
+        f"Allowed: python3 -m http.server, {', '.join(sorted(_PREVIEW_ALLOWED_STATIC_BINS))}, "
+        "npx <http-server|live-server|serve|vite>."
+    )
 
 FIREWALL_POLICY_PRESETS: Dict[str, Dict[str, Any]] = {
     "observer_gated": {
@@ -108,11 +160,21 @@ def _is_valid_seat_id(seat_id: Optional[str]) -> bool:
     return bool(_SEAT_ID_RE.fullmatch(clean))
 
 
+def _unwrap_ip(
+    ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address],
+) -> Union[ipaddress.IPv4Address, ipaddress.IPv6Address]:
+    """Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1 -> 127.0.0.1)."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
 def _check_ip_ssrf(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address], allow_loopback: bool) -> Optional[str]:
-    if ip.is_loopback:
-        return None if allow_loopback else f"Blocked loopback IP address: {ip}"
-    if ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-        return f"Blocked non-public IP address: {ip}"
+    norm_ip = _unwrap_ip(ip)
+    if norm_ip.is_loopback:
+        return None if allow_loopback else f"Blocked loopback IP address: {norm_ip}"
+    if not norm_ip.is_global:
+        return f"Blocked non-public IP address: {norm_ip}"
     return None
 
 
@@ -169,7 +231,7 @@ async def _validate_public_url(
         return None
 
     try:
-        ip = ipaddress.ip_address(host)
+        ip = _unwrap_ip(ipaddress.ip_address(host))
         err = _check_ip_ssrf(ip, allow_loopback=allow_loopback)
         if err:
             return err
@@ -197,7 +259,7 @@ async def _validate_public_url(
             continue
         ip_str = str(sockaddr[0]).split("%", 1)[0]
         try:
-            ip = ipaddress.ip_address(ip_str)
+            ip = _unwrap_ip(ipaddress.ip_address(ip_str))
         except ValueError:
             continue
         err = _check_ip_ssrf(ip, allow_loopback=allow_loopback)
@@ -274,7 +336,8 @@ class ExecutionRiskFirewall:
         module: str,
         action: str,
         args: Dict[str, Any],
-        session_config: Optional[Dict[str, Any]] = None
+        session_config: Optional[Dict[str, Any]] = None,
+        market_handler: Optional[Any] = None,
     ) -> Tuple[FirewallDecision, str]:
         """
         Evaluate an incoming IPC request against firewall policies.
@@ -313,6 +376,9 @@ class ExecutionRiskFirewall:
                     return FirewallDecision.BLOCKED, f"Invalid preview command syntax: {e}"
                 if not tokens:
                     return FirewallDecision.BLOCKED, "Preview server command must contain an executable."
+                allowlist_err = _validate_preview_command_tokens(tokens)
+                if allowlist_err:
+                    return FirewallDecision.BLOCKED, f"Command rejected by Execution Risk Firewall: {allowlist_err}"
                 try:
                     port = int(args.get("port", 8765))
                 except (ValueError, TypeError):
@@ -332,10 +398,16 @@ class ExecutionRiskFirewall:
 
             # Market write plane (place_order, cancel_order)
             if action == "place_order":
-                symbol = str(args.get("symbol", "")).upper()
-                mode = str(args.get("mode", "paper")).lower()
+                symbol = str(args.get("symbol", "")).strip().upper()
+                side = str(args.get("side", "buy")).strip().lower()
+                order_type = str(args.get("order_type", "market")).strip().lower()
+                mode = str(args.get("mode", "paper")).strip().lower()
                 if mode not in ("paper", "live"):
                     return FirewallDecision.BLOCKED, f"Invalid order mode '{mode}', must be 'paper' or 'live'."
+                if side not in ("buy", "sell"):
+                    return FirewallDecision.BLOCKED, f"Invalid order side '{side}', must be 'buy' or 'sell'."
+                if order_type not in ("market", "limit"):
+                    return FirewallDecision.BLOCKED, f"Invalid order_type '{order_type}', must be 'market' or 'limit'."
                 try:
                     qty = float(args.get("quantity", 0.0))
                 except (ValueError, TypeError):
@@ -349,17 +421,48 @@ class ExecutionRiskFirewall:
                     return FirewallDecision.BLOCKED, "Order price must be a valid number."
                 if not math.isfinite(price) or price < 0.0:
                     return FirewallDecision.BLOCKED, "Order price must be a finite non-negative number."
+                if order_type == "limit" and price <= 0.0:
+                    return FirewallDecision.BLOCKED, "Limit order requires a strictly positive price."
 
-                # Symbol check
+                # Case-insensitive symbol check
                 allowed_symbols = policy.get("allowed_symbols", [])
-                if allowed_symbols and symbol not in allowed_symbols:
+                allowed_norm = {str(s).strip().upper() for s in allowed_symbols} if allowed_symbols else set()
+                if allowed_norm and symbol not in allowed_norm:
                     return FirewallDecision.BLOCKED, f"Symbol '{symbol}' is not in allowed symbols list: {allowed_symbols}."
 
-                # Max position size check using explicit price or asset reference price
-                ref_price = price if price > 0 else policy.get("reference_prices", {}).get(symbol, DEFAULT_REFERENCE_PRICES.get(symbol, 100.0))
+                # Max position size check using explicit price, live/cached quote, or reference price
+                cached_live_price = None
+                if price <= 0 and market_handler is not None and hasattr(market_handler, "get_cached_or_live_price"):
+                    try:
+                        cached_live_price = market_handler.get_cached_or_live_price(symbol)
+                    except Exception:
+                        cached_live_price = None
+                ref_price = (
+                    price
+                    if price > 0
+                    else (
+                        float(cached_live_price)
+                        if cached_live_price and cached_live_price > 0
+                        else policy.get("reference_prices", {}).get(symbol, DEFAULT_REFERENCE_PRICES.get(symbol, 100.0))
+                    )
+                )
                 est_value = qty * float(ref_price)
+                existing_exposure = 0.0
+                if side == "buy" and market_handler is not None and hasattr(market_handler, "get_symbol_exposure_usd"):
+                    try:
+                        existing_exposure = float(
+                            market_handler.get_symbol_exposure_usd(symbol, seat_id=clean_seat, price=float(ref_price))
+                        )
+                    except Exception:
+                        existing_exposure = 0.0
+                checked_value = (existing_exposure + est_value) if side == "buy" else est_value
                 max_pos = float(policy.get("max_position_size_usd", 10000.0))
-                if not math.isfinite(est_value) or est_value > max_pos:
+                if not math.isfinite(checked_value) or checked_value > max_pos:
+                    if existing_exposure > 0.0 and side == "buy":
+                        return (
+                            FirewallDecision.BLOCKED,
+                            f"Cumulative exposure ${checked_value:,.2f} (existing ${existing_exposure:,.2f} + order ${est_value:,.2f}) exceeds max position limit ${max_pos:,.2f}.",
+                        )
                     return FirewallDecision.BLOCKED, f"Estimated order value ${est_value:,.2f} exceeds max position limit ${max_pos:,.2f}."
 
                 # Drawdown check
@@ -713,7 +816,7 @@ class SearchHandler:
             title = item.get("title", "").strip()
             if not title:
                 continue
-            slug = title.replace(" ", "_")
+            slug = url_quote(title.replace(" ", "_"), safe="()_:")
             results.append({
                 "title": title,
                 "url": f"https://en.wikipedia.org/wiki/{slug}",
@@ -1114,7 +1217,11 @@ class FetchHandler:
         rendered_with = "httpx"
 
         if render_js and self.browser_handler is not None:
-            rendered = await self.browser_handler.fetch_rendered_html(url, force_live=force_live)
+            rendered = await self.browser_handler.fetch_rendered_html(
+                url,
+                force_live=force_live,
+                allow_local_preview=allow_local_preview,
+            )
             if rendered.get("error"):
                 return {
                     "url": rendered.get("url", url),
@@ -1123,6 +1230,7 @@ class FetchHandler:
                     "text": f"Error rendering {url}: {rendered['error']}",
                     "word_count": 0,
                     "saved_path": None,
+                    "workspace_path": None,
                     "rendered_with": "playwright",
                     "error": rendered["error"],
                 }
@@ -1214,24 +1322,33 @@ class FetchHandler:
             clean_text = raw_html
 
         saved_path = None
+        workspace_path = None
         # Handle spillover if content exceeds max_chars
         if len(clean_text) > max_chars and workspace_dir:
             ws_res = Path(workspace_dir).resolve()
             clean_seat = seat_id.lstrip("@") if seat_id else None
             if clean_seat and _is_valid_seat_id(clean_seat):
                 logs_dir = (ws_res / "private" / clean_seat / ".logs").resolve()
+                ws_prefix = f"/workspace/private/{clean_seat}/.logs"
             else:
                 logs_dir = (ws_res / "shared" / ".logs").resolve()
+                ws_prefix = "/workspace/shared/.logs"
             try:
                 logs_dir.relative_to(ws_res)
             except ValueError:
                 logs_dir = (ws_res / "shared" / ".logs").resolve()
+                ws_prefix = "/workspace/shared/.logs"
             logs_dir.mkdir(parents=True, exist_ok=True)
             url_hash = hashlib.sha256(url.encode()).hexdigest()[:12]
-            dump_file = logs_dir / f"fetch_{url_hash}.txt"
+            fname = f"fetch_{url_hash}.txt"
+            dump_file = logs_dir / fname
             dump_file.write_text(clean_text, encoding="utf-8")
             saved_path = str(dump_file)
-            clean_text = clean_text[:max_chars] + f"\n\n[TRUNCATED: Full content ({len(clean_text):,} chars) saved to {saved_path}]"
+            workspace_path = f"{ws_prefix}/{fname}"
+            clean_text = (
+                clean_text[:max_chars]
+                + f"\n\n[TRUNCATED: Full content ({len(clean_text):,} chars) saved to {workspace_path} (host: {saved_path})]"
+            )
 
         return {
             "url": url,
@@ -1240,6 +1357,7 @@ class FetchHandler:
             "text": clean_text,
             "word_count": len(clean_text.split()),
             "saved_path": saved_path,
+            "workspace_path": workspace_path,
             "rendered_with": rendered_with,
         }
 
@@ -1404,6 +1522,7 @@ class PapersHandler:
                         return (await self._search_openalex(client, query, limit))[:limit]
                 else:
                     # "all": fan out concurrently across arXiv, OpenAlex, and Crossref
+                    source_names = ("arxiv", "openalex", "crossref")
                     per_src = max(2, min(limit, 8))
                     batches = await asyncio.gather(
                         self._search_arxiv(client, query, per_src),
@@ -1411,9 +1530,16 @@ class PapersHandler:
                         self._search_crossref(client, query, per_src),
                         return_exceptions=True,
                     )
+                    errors: List[str] = []
+                    valid_batches: List[List[Dict[str, Any]]] = []
+                    for s_name, b in zip(source_names, batches):
+                        if isinstance(b, Exception):
+                            logger.debug(f"Papers search source '{s_name}' error: {b}")
+                            errors.append(f"{s_name}: {b}")
+                        elif isinstance(b, list):
+                            valid_batches.append(b)
                     merged: List[Dict[str, Any]] = []
                     seen_titles: Set[str] = set()
-                    valid_batches = [b for b in batches if isinstance(b, list)]
                     max_len = max((len(b) for b in valid_batches), default=0)
                     for idx in range(max_len):
                         for b in valid_batches:
@@ -1428,10 +1554,31 @@ class PapersHandler:
                             merged.append(paper)
                             if len(merged) >= limit:
                                 return merged
+                    if not merged and errors:
+                        err_summary = "; ".join(errors[:3])
+                        return [{
+                            "id": "",
+                            "title": "Papers Search Unavailable",
+                            "authors": [],
+                            "abstract": f"All academic paper sources failed ({err_summary}).",
+                            "year": "",
+                            "pdf_url": "",
+                            "source": "error",
+                            "error": err_summary,
+                        }]
                     return merged
         except Exception as e:
             logger.warning(f"Live papers query ({src}) failed: {e}")
-            return []
+            return [{
+                "id": "",
+                "title": "Papers Search Unavailable",
+                "authors": [],
+                "abstract": f"Academic paper search ({src}) failed: {e}",
+                "year": "",
+                "pdf_url": "",
+                "source": "error",
+                "error": str(e),
+            }]
 
     async def _search_arxiv(self, client: httpx.AsyncClient, query: str, limit: int) -> List[Dict[str, Any]]:
         url = "https://export.arxiv.org/api/query"
@@ -1658,10 +1805,12 @@ class PapersHandler:
 
         # If paper already downloaded
         if dest_path.exists():
+            rel_name = dest_path.relative_to(papers_dir_resolved).as_posix()
             return {
                 "paper_id": paper_id,
                 "status": "already_exists",
                 "path": str(dest_path),
+                "workspace_path": f"/workspace/shared/papers/{rel_name}",
                 "size_bytes": dest_path.stat().st_size
             }
 
@@ -1672,21 +1821,28 @@ class PapersHandler:
             candidate_urls.append(paper_id)
         elif paper_id.lower().startswith("doi:") or paper_id.startswith("10."):
             doi = paper_id[4:].strip() if paper_id.lower().startswith("doi:") else paper_id
+            quoted_doi = url_quote(doi, safe="/")
             try:
                 async with self._new_client(timeout=10.0) as client:
-                    oa_resp = await client.get(f"https://api.openalex.org/works/https://doi.org/{doi}")
-                    if oa_resp.status_code == 200:
-                        oa_data = oa_resp.json()
+                    oa_status, _, oa_body, _ = await _http_get_with_ssrf_guard(
+                        client,
+                        f"https://api.openalex.org/works/https://doi.org/{quoted_doi}",
+                        max_bytes=MAX_HTTP_RESPONSE_BYTES,
+                        allow_loopback=False,
+                        skip_dns_on_failure=self._client_factory is not None,
+                    )
+                    if oa_status == 200:
+                        oa_data = json.loads(oa_body.decode("utf-8", errors="replace"))
                         best_loc = oa_data.get("best_oa_location") or {}
                         oa_url = best_loc.get("pdf_url") or (oa_data.get("open_access") or {}).get("oa_url")
                         if oa_url:
                             candidate_urls.append(oa_url)
             except Exception:
                 pass
-            candidate_urls.append(f"https://doi.org/{doi}")
+            candidate_urls.append(f"https://doi.org/{quoted_doi}")
         else:
             arxiv_clean = re.sub(r"^arxiv:", "", paper_id, flags=re.IGNORECASE).strip()
-            candidate_urls.append(f"https://arxiv.org/pdf/{arxiv_clean}.pdf")
+            candidate_urls.append(f"https://arxiv.org/pdf/{url_quote(arxiv_clean, safe='.-_/')}.pdf")
 
         last_error = "No candidate URL yielded a valid PDF."
         if not (os.environ.get("PYTEST_CURRENT_TEST") and not force_live and self._client_factory is None):
@@ -1705,10 +1861,12 @@ class PapersHandler:
                         is_pdf = content_bytes.lstrip()[:4] == b"%PDF" or "application/pdf" in ctype
                         if status_code == 200 and len(content_bytes) > 512 and is_pdf:
                             dest_path.write_bytes(content_bytes)
+                            rel_name = dest_path.relative_to(papers_dir_resolved).as_posix()
                             return {
                                 "paper_id": paper_id,
                                 "status": "downloaded",
                                 "path": str(dest_path),
+                                "workspace_path": f"/workspace/shared/papers/{rel_name}",
                                 "size_bytes": len(content_bytes),
                                 "pdf_url": final_url,
                             }
@@ -1720,6 +1878,7 @@ class PapersHandler:
                 "paper_id": paper_id,
                 "status": "failed",
                 "path": None,
+                "workspace_path": None,
                 "error": last_error,
             }
 
@@ -1727,23 +1886,200 @@ class PapersHandler:
         fname = raw_fname
         pdf_mock_content = f"%PDF-1.4\n1 0 obj\n<< /Title (Paper {paper_id}) /Author (Council Research) >>\nendobj\n%%EOF\n# Academic Paper Artifact: {paper_id}\n\nDownloaded to /shared/papers/{fname}."
         dest_path.write_text(pdf_mock_content, encoding="utf-8")
+        rel_name = dest_path.relative_to(papers_dir_resolved).as_posix()
         return {
             "paper_id": paper_id,
             "status": "created_artifact",
             "path": str(dest_path),
+            "workspace_path": f"/workspace/shared/papers/{rel_name}",
             "size_bytes": dest_path.stat().st_size
         }
 
-    def get_metadata(self, paper_id: str) -> Dict[str, Any]:
+    async def get_metadata(self, paper_id: str, force_live: bool = False) -> Dict[str, Any]:
+        """Fetch real paper metadata from arXiv, OpenAlex, or Crossref (never fabricates stub data)."""
+        paper_id = (paper_id or "").strip()
         clean_id = re.sub(r"[^a-zA-Z0-9\.\-_]", "_", paper_id)
         local_pdf = self.papers_dir / f"{clean_id}.pdf"
+        downloaded = local_pdf.is_file()
+        ws_pdf_path = f"/workspace/shared/papers/{local_pdf.name}" if downloaded else None
+
+        if not paper_id:
+            return {
+                "id": "",
+                "status": "error",
+                "error": "paper_id must be a non-empty arXiv ID, DOI, or query.",
+                "pdf_path": None,
+                "workspace_path": None,
+                "downloaded": False,
+            }
+
+        if os.environ.get("PYTEST_CURRENT_TEST") and not force_live and self._client_factory is None:
+            return {
+                "id": paper_id,
+                "title": f"[Simulated] Paper Metadata: {clean_id}",
+                "authors": ["Simulated Author"],
+                "year": "",
+                "source": "simulated",
+                "is_simulated": True,
+                "pdf_path": str(local_pdf) if downloaded else None,
+                "workspace_path": ws_pdf_path,
+                "downloaded": downloaded,
+            }
+
+        errors: List[str] = []
+        try:
+            async with self._new_client(timeout=12.0) as client:
+                # 1. DOI lookup via OpenAlex -> Crossref
+                if paper_id.lower().startswith("doi:") or paper_id.startswith("10."):
+                    doi = paper_id[4:].strip() if paper_id.lower().startswith("doi:") else paper_id
+                    quoted_doi = url_quote(doi, safe="/")
+                    try:
+                        status_code, _, body, _ = await _http_get_with_ssrf_guard(
+                            client,
+                            f"https://api.openalex.org/works/https://doi.org/{quoted_doi}",
+                            max_bytes=MAX_HTTP_RESPONSE_BYTES,
+                            allow_loopback=False,
+                            skip_dns_on_failure=self._client_factory is not None,
+                        )
+                        if status_code == 200:
+                            work = json.loads(body.decode("utf-8", errors="replace"))
+                            title = (work.get("title") or "").strip()
+                            if title:
+                                authors = [
+                                    (a.get("author") or {}).get("display_name")
+                                    for a in work.get("authorships", [])[:15]
+                                    if (a.get("author") or {}).get("display_name")
+                                ]
+                                best_loc = work.get("best_oa_location") or work.get("primary_location") or {}
+                                oa = work.get("open_access") or {}
+                                return {
+                                    "id": doi,
+                                    "title": title,
+                                    "authors": authors,
+                                    "abstract": self._reconstruct_openalex_abstract(work.get("abstract_inverted_index")),
+                                    "year": str(work.get("publication_year") or ""),
+                                    "citations": work.get("cited_by_count", 0),
+                                    "pdf_url": best_loc.get("pdf_url") or oa.get("oa_url") or "",
+                                    "source": "openalex",
+                                    "is_simulated": False,
+                                    "pdf_path": str(local_pdf) if downloaded else None,
+                                    "workspace_path": ws_pdf_path,
+                                    "downloaded": downloaded,
+                                }
+                        else:
+                            errors.append(f"openalex: HTTP {status_code}")
+                    except Exception as e:
+                        errors.append(f"openalex: {e}")
+
+                    try:
+                        status_code, _, body, _ = await _http_get_with_ssrf_guard(
+                            client,
+                            f"https://api.crossref.org/works/{quoted_doi}",
+                            max_bytes=MAX_HTTP_RESPONSE_BYTES,
+                            allow_loopback=False,
+                            skip_dns_on_failure=self._client_factory is not None,
+                        )
+                        if status_code == 200:
+                            item = (json.loads(body.decode("utf-8", errors="replace")) or {}).get("message") or {}
+                            titles = item.get("title") or []
+                            title = _strip_html_text(titles[0]) if titles else ""
+                            if title:
+                                authors = [
+                                    f"{a.get('given', '')} {a.get('family', '')}".strip()
+                                    for a in item.get("author", [])[:15]
+                                    if f"{a.get('given', '')} {a.get('family', '')}".strip()
+                                ]
+                                date_parts = (item.get("published") or item.get("issued") or {}).get("date-parts", [[]])
+                                year = str(date_parts[0][0]) if date_parts and date_parts[0] else ""
+                                pdf_url = ""
+                                for link in item.get("link", []):
+                                    if "pdf" in (link.get("content-type") or "").lower():
+                                        pdf_url = link.get("URL", "")
+                                        break
+                                return {
+                                    "id": item.get("DOI") or doi,
+                                    "title": title,
+                                    "authors": authors,
+                                    "abstract": _strip_html_text(item.get("abstract") or ""),
+                                    "year": year,
+                                    "pdf_url": pdf_url or item.get("URL", ""),
+                                    "source": "crossref",
+                                    "is_simulated": False,
+                                    "pdf_path": str(local_pdf) if downloaded else None,
+                                    "workspace_path": ws_pdf_path,
+                                    "downloaded": downloaded,
+                                }
+                        else:
+                            errors.append(f"crossref: HTTP {status_code}")
+                    except Exception as e:
+                        errors.append(f"crossref: {e}")
+                else:
+                    # 2. arXiv ID lookup first when ID matches arXiv pattern
+                    arxiv_clean = re.sub(r"^arxiv:", "", paper_id, flags=re.IGNORECASE).strip()
+                    if re.fullmatch(r"\d{4}\.\d{4,5}(v\d+)?|[a-zA-Z\-]+(\.[a-zA-Z\-]+)?/\d{7}(v\d+)?", arxiv_clean):
+                        try:
+                            resp = await client.get(
+                                "https://export.arxiv.org/api/query",
+                                params={"id_list": arxiv_clean},
+                            )
+                            resp.raise_for_status()
+                            root = ET.fromstring(resp.text)
+                            ns = {"atom": "http://www.w3.org/2005/Atom"}
+                            entry = root.find("atom:entry", ns)
+                            if entry is not None:
+                                title_el = entry.find("atom:title", ns)
+                                title = re.sub(r"\s+", " ", (title_el.text or "")).strip() if title_el is not None and title_el.text else ""
+                                if title and title.lower() != "error":
+                                    sum_el = entry.find("atom:summary", ns)
+                                    summary = re.sub(r"\s+", " ", (sum_el.text or "")).strip() if sum_el is not None and sum_el.text else ""
+                                    authors = [
+                                        a.find("atom:name", ns).text.strip()
+                                        for a in entry.findall("atom:author", ns)
+                                        if a.find("atom:name", ns) is not None and a.find("atom:name", ns).text
+                                    ]
+                                    pub = entry.find("atom:published", ns)
+                                    year = pub.text[:4] if pub is not None and pub.text else ""
+                                    return {
+                                        "id": arxiv_clean,
+                                        "title": title,
+                                        "authors": authors,
+                                        "abstract": summary,
+                                        "year": year,
+                                        "pdf_url": f"https://arxiv.org/pdf/{arxiv_clean}.pdf",
+                                        "source": "arxiv",
+                                        "is_simulated": False,
+                                        "pdf_path": str(local_pdf) if downloaded else None,
+                                        "workspace_path": ws_pdf_path,
+                                        "downloaded": downloaded,
+                                    }
+                        except Exception as e:
+                            errors.append(f"arxiv: {e}")
+
+                    # 3. Fallback search via OpenAlex then Crossref
+                    for src_name, fn in (("openalex", self._search_openalex), ("crossref", self._search_crossref)):
+                        try:
+                            hits = await fn(client, paper_id, 1)
+                            if hits:
+                                meta = dict(hits[0])
+                                meta["is_simulated"] = False
+                                meta["pdf_path"] = str(local_pdf) if downloaded else None
+                                meta["workspace_path"] = ws_pdf_path
+                                meta["downloaded"] = downloaded
+                                return meta
+                        except Exception as e:
+                            errors.append(f"{src_name}: {e}")
+        except Exception as e:
+            errors.append(str(e))
+
         return {
             "id": paper_id,
-            "title": f"Paper Analysis: {clean_id}",
-            "authors": ["Council Research"],
-            "year": "2025",
-            "pdf_path": str(local_pdf),
-            "downloaded": local_pdf.is_file(),
+            "status": "not_found",
+            "error": "; ".join(errors[:3]) if errors else f"No metadata found for paper '{paper_id}'.",
+            "source": "error" if errors else "not_found",
+            "is_simulated": False,
+            "pdf_path": str(local_pdf) if downloaded else None,
+            "workspace_path": ws_pdf_path,
+            "downloaded": downloaded,
         }
 
 
@@ -1794,6 +2130,7 @@ class BrowserHandler:
         self._page = None
         self._initialized = False
         self._lock = asyncio.Lock()
+        self._allow_local_override: Optional[bool] = None
         self._console_errors: List[Dict[str, str]] = []
         self._page_errors: List[str] = []
 
@@ -1844,8 +2181,14 @@ class BrowserHandler:
             pass
         return None
 
-    def _loopback_policy(self) -> Tuple[bool, Optional[Set[int]], Optional[str]]:
+    def _loopback_policy(
+        self,
+        allow_local_override: Optional[bool] = None,
+    ) -> Tuple[bool, Optional[Set[int]], Optional[str]]:
         """Determine whether loopback URLs are permitted and on which ports / self-stage path."""
+        effective_override = self._allow_local_override if allow_local_override is None else allow_local_override
+        if effective_override is False:
+            return False, None, None
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return True, None, self.session_id
         if not self.allow_local_preview:
@@ -1855,11 +2198,15 @@ class BrowserHandler:
             return True, ports, self.session_id
         return False, None, None
 
-    async def _validate_browser_url_async(self, url: str) -> Optional[str]:
+    async def _validate_browser_url_async(
+        self,
+        url: str,
+        allow_local_preview: Optional[bool] = None,
+    ) -> Optional[str]:
         err = self._validate_browser_url(url)
         if err:
             return err
-        allow_loopback, allowed_ports, stage_sid = self._loopback_policy()
+        allow_loopback, allowed_ports, stage_sid = self._loopback_policy(allow_local_override=allow_local_preview)
         return await _validate_public_url(
             url,
             allow_loopback=allow_loopback,
@@ -1947,16 +2294,13 @@ class BrowserHandler:
             if exe_override:
                 launch_kwargs["executable_path"] = exe_override
             self._browser = await self._playwright.chromium.launch(**launch_kwargs)
-            # If the host runs behind an intercepting proxy with a custom CA (SSL_CERT_FILE),
-            # Chromium's bundled NSS store will not auto-trust that PEM file.
-            has_custom_ca = any(
-                os.environ.get(k, "").strip()
-                for k in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "PLAYWRIGHT_IGNORE_HTTPS_ERRORS")
-            )
+            # Gate TLS error bypass strictly on explicit PLAYWRIGHT_IGNORE_HTTPS_ERRORS opt-in
+            # (never auto-disable TLS verification merely because SSL_CERT_FILE/REQUESTS_CA_BUNDLE is set).
+            ignore_https_errors = os.environ.get("PLAYWRIGHT_IGNORE_HTTPS_ERRORS", "").strip().lower() in ("1", "true", "yes")
             self._context = await self._browser.new_context(
                 viewport={"width": 1280, "height": 800},
                 user_agent=DEFAULT_USER_AGENT,
-                ignore_https_errors=has_custom_ca,
+                ignore_https_errors=ignore_https_errors,
             )
             await self._context.route("**/*", self._route_ssrf_guard)
             self._page = await self._context.new_page()
@@ -2012,17 +2356,25 @@ class BrowserHandler:
                 return {"url": url, "status": 200, "title": f"Browser: {url}", "engine": "simulated_fallback"}
             return {"url": url, "status": 0, "title": "", "error": "Playwright browser unavailable."}
 
-    async def fetch_rendered_html(self, url: str, force_live: bool = False) -> Dict[str, Any]:
+    async def fetch_rendered_html(
+        self,
+        url: str,
+        force_live: bool = False,
+        allow_local_preview: bool = True,
+    ) -> Dict[str, Any]:
         """Navigate headless Chrome to URL and return rendered outer HTML cleanly."""
-        err = await self._validate_browser_url_async(url)
+        effective_allow_local = bool(self.allow_local_preview and allow_local_preview)
+        err = await self._validate_browser_url_async(url, allow_local_preview=effective_allow_local)
         if err:
             return {"url": url, "status": 0, "title": "", "html": "", "error": err}
 
         async with self._lock:
-            await self._ensure_browser()
-            if not self._page:
-                return {"url": url, "status": 0, "title": "", "html": "", "error": "Playwright browser unavailable."}
+            prev_override = self._allow_local_override
+            self._allow_local_override = effective_allow_local
             try:
+                await self._ensure_browser()
+                if not self._page:
+                    return {"url": url, "status": 0, "title": "", "html": "", "error": "Playwright browser unavailable."}
                 resp = await self._page.goto(url, wait_until="domcontentloaded", timeout=20000)
                 try:
                     await self._page.wait_for_load_state("networkidle", timeout=4000)
@@ -2039,6 +2391,8 @@ class BrowserHandler:
                 }
             except Exception as e:
                 return {"url": url, "status": 0, "title": "", "html": "", "error": str(e)}
+            finally:
+                self._allow_local_override = prev_override
 
     async def accessibility_tree(self) -> Dict[str, Any]:
         async with self._lock:
@@ -2317,12 +2671,19 @@ class MarketHandler:
         self,
         client_factory: Optional[Callable[[], httpx.Client]] = None,
         enable_live: Optional[bool] = None,
+        live_broker_adapter: Optional[Any] = None,
     ):
-        # Initial paper portfolio
-        self.cash_balance = 100000.0
-        self.positions: Dict[str, Dict[str, Any]] = {}  # symbol -> {qty, avg_price, unrealized_pnl}
-        self.orders: List[Dict[str, Any]] = []
-        self.order_counter = 1
+        # Thread-safe, per-seat namespaced paper portfolios
+        self._lock = threading.RLock()
+        self._live_broker_adapter = live_broker_adapter
+        self._portfolios: Dict[str, Dict[str, Any]] = {
+            "__default__": {
+                "cash_balance": 100000.0,
+                "positions": {},  # symbol -> {quantity, avg_price, current_price, unrealized_pnl}
+                "orders": [],
+                "order_counter": 1,
+            }
+        }
         self._client_factory = client_factory
         self._enable_live = enable_live
         self._cache_lock = threading.Lock()
@@ -2339,6 +2700,76 @@ class MarketHandler:
             "GOOGL": 175.0,
             "TSLA": 250.0,
         }
+
+    def _get_portfolio(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        key = (seat_id or "").strip().lstrip("@") or "__default__"
+        with self._lock:
+            port = self._portfolios.get(key)
+            if port is None:
+                port = {
+                    "cash_balance": 100000.0,
+                    "positions": {},
+                    "orders": [],
+                    "order_counter": 1,
+                }
+                self._portfolios[key] = port
+            return port
+
+    @property
+    def cash_balance(self) -> float:
+        return self._get_portfolio(None)["cash_balance"]
+
+    @cash_balance.setter
+    def cash_balance(self, value: float) -> None:
+        with self._lock:
+            self._get_portfolio(None)["cash_balance"] = float(value)
+
+    @property
+    def positions(self) -> Dict[str, Dict[str, Any]]:
+        return self._get_portfolio(None)["positions"]
+
+    @property
+    def orders(self) -> List[Dict[str, Any]]:
+        return self._get_portfolio(None)["orders"]
+
+    @property
+    def order_counter(self) -> int:
+        return self._get_portfolio(None)["order_counter"]
+
+    @order_counter.setter
+    def order_counter(self, value: int) -> None:
+        with self._lock:
+            self._get_portfolio(None)["order_counter"] = int(value)
+
+    def get_cached_or_live_price(self, symbol: str) -> Optional[float]:
+        """Return cached live quote (non-blocking if live disabled/cached) for firewall sizing."""
+        sym = symbol.upper().strip()
+        cached = self._cache_get(f"quote:{sym}", ttl_sec=30.0)
+        if isinstance(cached, dict) and cached.get("price"):
+            return float(cached["price"])
+        if self._should_fetch_live():
+            live = self._fetch_live_quote_meta(sym)
+            if live and live.get("price"):
+                return float(live["price"])
+        return None
+
+    def get_symbol_exposure_usd(
+        self,
+        symbol: str,
+        seat_id: Optional[str] = None,
+        price: Optional[float] = None,
+    ) -> float:
+        """Return current USD notional exposure for symbol in seat's portfolio."""
+        sym = symbol.upper().strip()
+        with self._lock:
+            port = self._get_portfolio(seat_id)
+            pos = port["positions"].get(sym)
+            if not pos:
+                return 0.0
+            qty = float(pos.get("quantity", 0.0))
+            avg_p = float(pos.get("avg_price", 0.0))
+        mark_price = float(price) if (price is not None and price > 0) else avg_p
+        return max(0.0, qty * mark_price)
 
     def _should_fetch_live(self) -> bool:
         if self._enable_live is not None:
@@ -2717,7 +3148,8 @@ class MarketHandler:
         quantity: float,
         price: Optional[float] = None,
         order_type: str = "market",
-        mode: str = "paper"
+        mode: str = "paper",
+        seat_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         symbol = symbol.upper()
         side = side.lower()
@@ -2726,6 +3158,11 @@ class MarketHandler:
         mode = mode.lower()
         if mode not in ("paper", "live"):
             raise ValueError(f"Invalid order mode '{mode}', must be 'paper' or 'live'")
+        if mode == "live" and self._live_broker_adapter is None:
+            raise ValueError(
+                "Live order rejected: no live broker adapter is configured. "
+                "Refusing to return a simulated fill as mode='live'. Use mode='paper' for paper trading."
+            )
         order_type = order_type.lower()
         if order_type not in ("market", "limit"):
             raise ValueError(f"Invalid order_type '{order_type}', must be 'market' or 'limit'")
@@ -2739,6 +3176,17 @@ class MarketHandler:
         if order_type == "limit" and (price is None or float(price) <= 0.0):
             raise ValueError(f"Limit order requires positive price, got {price}")
 
+        if mode == "live" and self._live_broker_adapter is not None:
+            return self._live_broker_adapter.place_order(
+                symbol=symbol,
+                side=side,
+                quantity=quantity,
+                price=price,
+                order_type=order_type,
+                seat_id=seat_id,
+            )
+
+        # Fetch price outside portfolio lock to avoid blocking concurrent portfolio reads
         if order_type == "limit" and price:
             fill_price = float(price)
             price_source = "limit_order"
@@ -2747,57 +3195,63 @@ class MarketHandler:
             fill_price, price_source, is_sim_price = self._get_price_with_provenance(symbol)
         order_val = fill_price * quantity
 
-        order_id = f"ord_{self.order_counter}"
-        self.order_counter += 1
+        with self._lock:
+            port = self._get_portfolio(seat_id)
+            order_id = f"ord_{port['order_counter']}"
+            port["order_counter"] += 1
 
-        realized_pnl = 0.0
-        if side == "buy":
-            if self.cash_balance < order_val:
-                raise ValueError(f"Insufficient cash: require ${order_val:,.2f}, balance ${self.cash_balance:,.2f}")
-            self.cash_balance -= order_val
-            pos = self.positions.get(symbol, {"quantity": 0.0, "avg_price": 0.0})
-            new_qty = pos["quantity"] + quantity
-            new_avg = ((pos["quantity"] * pos["avg_price"]) + order_val) / new_qty
-            self.positions[symbol] = {
-                "quantity": new_qty,
-                "avg_price": round(new_avg, 2),
-                "current_price": fill_price,
-                "unrealized_pnl": 0.0
+            realized_pnl = 0.0
+            if side == "buy":
+                if port["cash_balance"] < order_val:
+                    raise ValueError(f"Insufficient cash: require ${order_val:,.2f}, balance ${port['cash_balance']:,.2f}")
+                port["cash_balance"] -= order_val
+                pos = port["positions"].get(symbol, {"quantity": 0.0, "avg_price": 0.0})
+                new_qty = pos["quantity"] + quantity
+                new_avg = ((pos["quantity"] * pos["avg_price"]) + order_val) / new_qty
+                port["positions"][symbol] = {
+                    "quantity": new_qty,
+                    "avg_price": round(new_avg, 2),
+                    "current_price": fill_price,
+                    "unrealized_pnl": 0.0
+                }
+            elif side == "sell":
+                pos = port["positions"].get(symbol, {"quantity": 0.0, "avg_price": 0.0})
+                if pos["quantity"] < quantity:
+                    raise ValueError(f"Insufficient position: holding {pos['quantity']} {symbol}, requested sell {quantity}")
+                realized_pnl = (fill_price - float(pos.get("avg_price", fill_price))) * quantity
+                port["cash_balance"] += order_val
+                new_qty = pos["quantity"] - quantity
+                if new_qty <= 0:
+                    port["positions"].pop(symbol, None)
+                else:
+                    port["positions"][symbol]["quantity"] = new_qty
+
+            order_record = {
+                "order_id": order_id,
+                "symbol": symbol,
+                "side": side,
+                "quantity": quantity,
+                "price": fill_price,
+                "price_source": price_source,
+                "is_simulated_price": is_sim_price,
+                "value_usd": round(order_val, 2),
+                "realized_pnl": round(realized_pnl, 2),
+                "status": "FILLED",
+                "mode": "paper",
+                "seat_id": (seat_id or "").strip().lstrip("@") or "__default__",
+                "timestamp": int(time.time())
             }
-        elif side == "sell":
-            pos = self.positions.get(symbol, {"quantity": 0.0, "avg_price": 0.0})
-            if pos["quantity"] < quantity:
-                raise ValueError(f"Insufficient position: holding {pos['quantity']} {symbol}, requested sell {quantity}")
-            realized_pnl = (fill_price - float(pos.get("avg_price", fill_price))) * quantity
-            self.cash_balance += order_val
-            new_qty = pos["quantity"] - quantity
-            if new_qty <= 0:
-                self.positions.pop(symbol, None)
-            else:
-                self.positions[symbol]["quantity"] = new_qty
+            port["orders"].append(order_record)
+            return order_record
 
-        order_record = {
-            "order_id": order_id,
-            "symbol": symbol,
-            "side": side,
-            "quantity": quantity,
-            "price": fill_price,
-            "price_source": price_source,
-            "is_simulated_price": is_sim_price,
-            "value_usd": round(order_val, 2),
-            "realized_pnl": round(realized_pnl, 2),
-            "status": "FILLED",
-            "mode": mode,
-            "timestamp": int(time.time())
-        }
-        self.orders.append(order_record)
-        return order_record
+    def get_positions(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            port = self._get_portfolio(seat_id)
+            snapshot = {sym: dict(pos) for sym, pos in port["positions"].items()}
 
-    def get_positions(self) -> Dict[str, Any]:
-        # Update current prices and unrealized pnl
         total_pos_val = 0.0
         pos_summary = {}
-        for sym, pos in self.positions.items():
+        for sym, pos in snapshot.items():
             curr = self._get_current_price(sym)
             pnl = (curr - pos["avg_price"]) * pos["quantity"]
             pos_summary[sym] = {
@@ -2813,27 +3267,31 @@ class MarketHandler:
             "total_position_value_usd": round(total_pos_val, 2)
         }
 
-    def get_balance(self) -> Dict[str, Any]:
-        positions_res = self.get_positions()
-        equity = self.cash_balance + positions_res["total_position_value_usd"]
+    def get_balance(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        positions_res = self.get_positions(seat_id=seat_id)
+        with self._lock:
+            cash = self._get_portfolio(seat_id)["cash_balance"]
+        equity = cash + positions_res["total_position_value_usd"]
         return {
-            "cash_usd": round(self.cash_balance, 2),
+            "cash_usd": round(cash, 2),
             "position_value_usd": positions_res["total_position_value_usd"],
             "total_equity_usd": round(equity, 2)
         }
 
-    def cancel_order(self, order_id: str) -> Dict[str, Any]:
+    def cancel_order(self, order_id: str, seat_id: Optional[str] = None) -> Dict[str, Any]:
         """Cancel an open order or update order status."""
-        for ord_record in self.orders:
-            if ord_record.get("order_id") == order_id:
-                if ord_record.get("status") == "FILLED":
-                    return {
-                        "order_id": order_id,
-                        "status": "ALREADY_FILLED",
-                        "message": f"Order {order_id} has already been filled."
-                    }
-                ord_record["status"] = "CANCELLED"
-                return {"order_id": order_id, "status": "CANCELLED"}
+        with self._lock:
+            port = self._get_portfolio(seat_id)
+            for ord_record in port["orders"]:
+                if ord_record.get("order_id") == order_id:
+                    if ord_record.get("status") == "FILLED":
+                        return {
+                            "order_id": order_id,
+                            "status": "ALREADY_FILLED",
+                            "message": f"Order {order_id} has already been filled."
+                        }
+                    ord_record["status"] = "CANCELLED"
+                    return {"order_id": order_id, "status": "CANCELLED"}
         return {
             "order_id": order_id,
             "status": "NOT_FOUND",
@@ -2898,6 +3356,9 @@ class PreviewHandler:
             return {"status": "ERROR", "error": f"Invalid preview command syntax: {e}"}
         if not tokens:
             return {"status": "ERROR", "error": "Preview command must contain an executable."}
+        allowlist_err = _validate_preview_command_tokens(tokens)
+        if allowlist_err:
+            return {"status": "ERROR", "error": allowlist_err}
 
         port = int(port)
         # Prevent another seat from colliding on the same port
@@ -2909,17 +3370,28 @@ class PreviewHandler:
         await self.stop(seat_id=clean_seat)
 
         cwd_path: Optional[str] = None
+        shared_dir: Optional[Path] = None
         log_path: Optional[Path] = None
         if self.workspace_dir:
             shared_dir = (self.workspace_dir / "shared").resolve()
             shared_dir.mkdir(parents=True, exist_ok=True)
             cwd_path = str(shared_dir)
 
-            # Translate container /workspace/shared/... or /shared/... path args cleanly to host shared_dir
-            def _map_container_path(raw_val: str) -> Optional[str]:
-                val = raw_val.strip()
-                if val.startswith(("/workspace/private", "/private")):
-                    raise ValueError("Private workspace paths cannot be served via preview server.")
+        # Validate and translate container /workspace/shared/... or /shared/... path args;
+        # reject bare absolute paths outside shared_dir and any '..' path traversal.
+        def _validate_and_map_arg(raw_val: str) -> Optional[str]:
+            val = raw_val.strip()
+            if not val:
+                return None
+            norm_slashes = val.replace("\\", "/")
+            if ".." in norm_slashes.split("/"):
+                raise ValueError(f"Preview path argument '{val}' must not contain '..'.")
+            if val.startswith(("/workspace/private", "/private")):
+                raise ValueError("Private workspace paths cannot be served via preview server.")
+            if val.startswith("~"):
+                raise ValueError(f"Home-relative preview path '{val}' is not permitted.")
+
+            if shared_dir is not None:
                 rel: Optional[str] = None
                 if val in ("/workspace/shared", "/shared"):
                     rel = "."
@@ -2927,41 +3399,56 @@ class PreviewHandler:
                     rel = val[len("/workspace/shared/"):] or "."
                 elif val.startswith("/shared/"):
                     rel = val[len("/shared/"):] or "."
-                if rel is None:
-                    return None
-                candidate = (shared_dir / rel).resolve()
-                try:
-                    candidate.relative_to(shared_dir)
-                except ValueError as err:
-                    raise ValueError(f"Preview path '{val}' escapes /shared/ workspace.") from err
-                return str(candidate)
+                if rel is not None:
+                    candidate = (shared_dir / rel).resolve()
+                    try:
+                        candidate.relative_to(shared_dir)
+                    except ValueError as err:
+                        raise ValueError(f"Preview path '{val}' escapes /shared/ workspace.") from err
+                    return str(candidate)
+                if val.startswith("/"):
+                    candidate = Path(val).resolve()
+                    try:
+                        candidate.relative_to(shared_dir)
+                    except ValueError as err:
+                        raise ValueError(f"Preview path '{val}' is outside /shared/ workspace.") from err
+                    return str(candidate)
+                return None
 
-            translated_tokens: List[str] = []
-            try:
-                for tok in tokens:
-                    if "=" in tok and tok.startswith("-"):
-                        flag, flag_val = tok.split("=", 1)
-                        mapped = _map_container_path(flag_val)
-                        translated_tokens.append(f"{flag}={mapped}" if mapped is not None else tok)
-                    else:
-                        mapped = _map_container_path(tok)
-                        translated_tokens.append(mapped if mapped is not None else tok)
-            except ValueError as ve:
-                return {"status": "ERROR", "error": str(ve)}
-            tokens = translated_tokens
+            # workspace_dir is None: reject all absolute path args
+            if val.startswith("/"):
+                raise ValueError(f"Absolute preview path '{val}' is not permitted without a workspace directory.")
+            return None
 
-            # Safe default loopback bind for stdlib `python -m http.server`
-            if (
-                len(tokens) >= 3
-                and Path(tokens[0]).name.startswith("python")
-                and "-m" in tokens
-                and "http.server" in tokens
-                and "--bind" not in tokens
-                and "-b" not in tokens
-                and not any(t.startswith("--bind=") for t in tokens)
-            ):
-                tokens.extend(["--bind", "127.0.0.1"])
+        translated_tokens: List[str] = [tokens[0]]
+        try:
+            for tok in tokens[1:]:
+                if "=" in tok and tok.startswith("-"):
+                    flag, flag_val = tok.split("=", 1)
+                    mapped = _validate_and_map_arg(flag_val)
+                    translated_tokens.append(f"{flag}={mapped}" if mapped is not None else tok)
+                elif tok.startswith("-"):
+                    translated_tokens.append(tok)
+                else:
+                    mapped = _validate_and_map_arg(tok)
+                    translated_tokens.append(mapped if mapped is not None else tok)
+        except ValueError as ve:
+            return {"status": "ERROR", "error": str(ve)}
+        tokens = translated_tokens
 
+        # Safe default loopback bind for stdlib `python -m http.server` (even when workspace_dir is None)
+        if (
+            len(tokens) >= 3
+            and Path(tokens[0]).name.lower().startswith("python")
+            and "-m" in tokens
+            and "http.server" in tokens
+            and "--bind" not in tokens
+            and "-b" not in tokens
+            and not any(t.startswith("--bind=") for t in tokens)
+        ):
+            tokens.extend(["--bind", "127.0.0.1"])
+
+        if self.workspace_dir and shared_dir is not None:
             if clean_seat != "default":
                 logs_dir = (self.workspace_dir / "private" / clean_seat / ".logs").resolve()
             else:
@@ -2988,6 +3475,24 @@ class PreviewHandler:
                 cwd=cwd_path,
                 env=sterile_env,
             )
+            # Verify process stays alive briefly before reporting RUNNING
+            await asyncio.sleep(0.15)
+            if proc.returncode is not None:
+                err_tail = ""
+                if log_path is not None and log_path.exists():
+                    try:
+                        err_tail = log_path.read_text(encoding="utf-8", errors="replace")[-500:].strip()
+                    except Exception:
+                        err_tail = ""
+                return {
+                    "status": "ERROR",
+                    "seat_id": clean_seat,
+                    "port": port,
+                    "exit_code": proc.returncode,
+                    "error": f"Preview server exited immediately with code {proc.returncode}" + (f": {err_tail}" if err_tail else "."),
+                    "log_path": str(log_path) if log_path else None,
+                }
+
             now = time.time()
             self._seat_processes[clean_seat] = {
                 "process": proc,
@@ -3041,7 +3546,7 @@ class PreviewHandler:
         if seat_id is not None:
             clean_seat = seat_id.strip().lstrip("@")
             info = self._seat_processes.pop(clean_seat, None)
-            port = info.get("port", self.port) if info else self.port
+            port = info.get("port") if info else None
             if info and info.get("process"):
                 await self._terminate_proc(info["process"])
                 if self.process is info["process"]:
@@ -3060,7 +3565,7 @@ class PreviewHandler:
             await self._terminate_proc(self.process)
             self.process = None
 
-        return {"status": "STOPPED", "port": stopped_ports[0] if stopped_ports else self.port}
+        return {"status": "STOPPED", "port": stopped_ports[0] if stopped_ports else None}
 
     def status(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
         info: Optional[Dict[str, Any]] = None
@@ -3070,7 +3575,7 @@ class PreviewHandler:
             clean_seat = seat_id.strip().lstrip("@")
             info = self._seat_processes.get(clean_seat)
             if info is None:
-                out = {"running": False, "seat_id": clean_seat, "port": self.port}
+                out = {"running": False, "seat_id": clean_seat, "port": None}
                 if stage_url:
                     out["stage_url"] = stage_url
                 return out
@@ -3152,10 +3657,12 @@ class IPCBroker:
         self.market_handler = MarketHandler()
 
         self._lock: Optional[asyncio.Lock] = None
+        self._conn_lock = threading.Lock()
         self._db_lock = threading.Lock()
         self._socket_servers: Dict[str, asyncio.Server] = {}
         self._seat_tasks: Dict[str, Set[asyncio.Task]] = {}
         self._seat_writers: Dict[str, Set[asyncio.StreamWriter]] = {}
+        self._closing_seats: Set[str] = set()
         self._audit_subscribers: List[Callable[[Dict[str, Any]], None]] = []
         self._init_db()
 
@@ -3232,7 +3739,15 @@ class IPCBroker:
     ) -> Optional[int]:
         """Insert entry into ipc_audit_log and notify subscribers."""
         from contextlib import closing
-        summary_str = json.dumps(request_summary, default=str)
+        raw_summary = json.dumps(request_summary, default=str)
+        if len(raw_summary) > MAX_AUDIT_SUMMARY_CHARS:
+            summary_str = json.dumps({
+                "_truncated": True,
+                "original_length": len(raw_summary),
+                "preview": raw_summary[: MAX_AUDIT_SUMMARY_CHARS - 128],
+            })
+        else:
+            summary_str = raw_summary
         decision_str = firewall_decision.value if isinstance(firewall_decision, FirewallDecision) else str(firewall_decision)
         entry: Dict[str, Any] = {
             "session_id": self.session_id,
@@ -3330,12 +3845,17 @@ class IPCBroker:
                 except Exception:
                     pass
 
+            # Clear closing gate right before binding a fresh server socket
+            with self._conn_lock:
+                self._closing_seats.discard(target_seat_id)
+
             # Generous 16MB buffer limit to prevent 64KB line length overflow
             server = await asyncio.start_unix_server(
                 lambda r, w: self._handle_client(r, w, target_seat_id),
                 path=str(sock_path),
                 limit=16 * 1024 * 1024
             )
+            os.chmod(sock_path, 0o600)
             self._socket_servers[target_seat_id] = server
             logger.info(f"IPC Broker registered dynamic socket for {target_seat_id} at {sock_path}")
             return str(sock_path)
@@ -3366,6 +3886,9 @@ class IPCBroker:
     async def _unregister_seat_socket_locked(self, seat_id: str) -> bool:
         """Internal lock-guarded unregistration logic."""
         clean_seat_id = seat_id.lstrip("@")
+        # Mark closing under _conn_lock so late _handle_client callbacks exit immediately
+        with self._conn_lock:
+            self._closing_seats.add(clean_seat_id)
         server = self._socket_servers.pop(clean_seat_id, None)
         had_server = server is not None
 
@@ -3373,11 +3896,24 @@ class IPCBroker:
         if server is not None:
             server.close()
 
-        # 2. Cancel pending firewall approval requests for this seat
+        # 2. Cancel pending firewall approval requests for this seat and let writers flush
         cancelled = self.firewall.cancel_pending_for_seat(clean_seat_id)
         if cancelled > 0:
-            # Brief yield to let _handle_client write the rejection response to the client
-            await asyncio.sleep(0.02)
+            current = asyncio.current_task()
+            with self._conn_lock:
+                pending_writers = list(self._seat_writers.get(clean_seat_id, set()))
+                pending_tasks = [t for t in self._seat_tasks.get(clean_seat_id, set()) if t is not current and not t.done()]
+            if pending_tasks:
+                try:
+                    await asyncio.wait(pending_tasks, timeout=0.25)
+                except Exception:
+                    pass
+            for w in pending_writers:
+                try:
+                    if not w.is_closing():
+                        await asyncio.wait_for(w.drain(), timeout=0.1)
+                except Exception:
+                    pass
 
         # 2b. Stop any preview server owned by this seat
         try:
@@ -3385,8 +3921,11 @@ class IPCBroker:
         except Exception as e:
             logger.warning(f"Error stopping preview server for {clean_seat_id}: {e}")
 
-        # 3. Close open client streams
-        writers = list(self._seat_writers.pop(clean_seat_id, set()))
+        # 3. Close open client streams & snapshot active tasks atomically under _conn_lock
+        current = asyncio.current_task()
+        with self._conn_lock:
+            writers = list(self._seat_writers.pop(clean_seat_id, set()))
+            tasks = [t for t in self._seat_tasks.pop(clean_seat_id, set()) if t is not current]
         for w in writers:
             try:
                 w.close()
@@ -3394,8 +3933,6 @@ class IPCBroker:
                 pass
 
         # 4. Cancel active in-flight client tasks (filtering out current task to prevent self-cancellation)
-        current = asyncio.current_task()
-        tasks = [t for t in self._seat_tasks.pop(clean_seat_id, set()) if t is not current]
         for t in tasks:
             if not t.done():
                 t.cancel()
@@ -3444,11 +3981,14 @@ class IPCBroker:
             except Exception:
                 pass
 
+        with self._conn_lock:
+            self._closing_seats.discard("__general__")
         server = await asyncio.start_unix_server(
             lambda r, w: self._handle_client(r, w, None),
             path=str(sock_path),
             limit=16 * 1024 * 1024
         )
+        os.chmod(sock_path, 0o600)
         async with self.lock:
             self._socket_servers[sock_name] = server
         return str(sock_path)
@@ -3457,13 +3997,20 @@ class IPCBroker:
         """Handle incoming line-delimited JSON-RPC requests from the sandbox."""
         current_task = asyncio.current_task()
         seat_key = socket_seat_id.lstrip("@") if socket_seat_id else "__general__"
-        if seat_key not in self._seat_tasks:
-            self._seat_tasks[seat_key] = set()
-        if current_task:
-            self._seat_tasks[seat_key].add(current_task)
-        if seat_key not in self._seat_writers:
-            self._seat_writers[seat_key] = set()
-        self._seat_writers[seat_key].add(writer)
+        with self._conn_lock:
+            if seat_key in self._closing_seats:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+                return
+            if seat_key not in self._seat_tasks:
+                self._seat_tasks[seat_key] = set()
+            if current_task:
+                self._seat_tasks[seat_key].add(current_task)
+            if seat_key not in self._seat_writers:
+                self._seat_writers[seat_key] = set()
+            self._seat_writers[seat_key].add(writer)
 
         try:
             while True:
@@ -3485,18 +4032,24 @@ class IPCBroker:
                     continue
 
                 req_id = req.get("id", str(uuid.uuid4()))
+                req_seq_id = req.get("seq_id") if isinstance(req.get("seq_id"), int) else None
                 module = req.get("module", "")
                 action = req.get("action", "")
                 args = req.get("args")
                 if not isinstance(args, dict):
                     args = {}
-                raw_claimed_seat = req.get("seat_id", "unknown_seat")
-                claimed_seat = raw_claimed_seat.lstrip("@") if isinstance(raw_claimed_seat, str) and raw_claimed_seat else "unknown_seat"
+                has_explicit_seat = "seat_id" in req and req.get("seat_id") is not None and req.get("seat_id") != ""
+                raw_claimed_seat = req.get("seat_id") if has_explicit_seat else ""
+                claimed_seat = (
+                    raw_claimed_seat.lstrip("@")
+                    if isinstance(raw_claimed_seat, str) and raw_claimed_seat
+                    else ("unknown_seat" if has_explicit_seat else "")
+                )
 
                 # Security validation: Enforce seat identity & valid seat_id
                 if socket_seat_id:
                     effective_seat = seat_key
-                    if claimed_seat and claimed_seat != seat_key:
+                    if has_explicit_seat and claimed_seat != seat_key:
                         resp = {
                             "id": req_id,
                             "status": "error",
@@ -3505,10 +4058,10 @@ class IPCBroker:
                         }
                         writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                         await writer.drain()
-                        await asyncio.to_thread(self.log_audit, seat_key, module, action, args, FirewallDecision.BLOCKED, 0)
+                        await asyncio.to_thread(self.log_audit, seat_key, module, action, args, FirewallDecision.BLOCKED, 0, req_seq_id)
                         continue
                 else:
-                    if not _is_valid_seat_id(claimed_seat) or claimed_seat == "unknown_seat":
+                    if not has_explicit_seat or not _is_valid_seat_id(claimed_seat) or claimed_seat == "unknown_seat":
                         resp = {
                             "id": req_id,
                             "status": "error",
@@ -3517,17 +4070,18 @@ class IPCBroker:
                         }
                         writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                         await writer.drain()
-                        await asyncio.to_thread(self.log_audit, "unknown_seat", module, action, args, FirewallDecision.BLOCKED, 0)
+                        await asyncio.to_thread(self.log_audit, "unknown_seat", module, action, args, FirewallDecision.BLOCKED, 0, req_seq_id)
                         continue
                     effective_seat = claimed_seat
 
-                # Evaluate against Execution Risk Firewall (with session_config overrides)
+                # Evaluate against Execution Risk Firewall (with session_config overrides & market exposure)
                 decision, reason = self.firewall.evaluate(
                     effective_seat,
                     module,
                     action,
                     args,
                     session_config=self.session_config,
+                    market_handler=self.market_handler,
                 )
 
                 if decision == FirewallDecision.BLOCKED:
@@ -3538,7 +4092,7 @@ class IPCBroker:
                         "firewall_decision": decision.value
                     }
                     latency = int((time.time() - t_start) * 1000)
-                    await asyncio.to_thread(self.log_audit, effective_seat, module, action, args, decision, latency)
+                    await asyncio.to_thread(self.log_audit, effective_seat, module, action, args, decision, latency, req_seq_id)
                     writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                     await writer.drain()
                     continue
@@ -3554,6 +4108,7 @@ class IPCBroker:
                         pending_summary,
                         FirewallDecision.PENDING_OBSERVER,
                         0,
+                        req_seq_id,
                     )
                     await self._emit_event({
                         "type": "FIREWALL_PENDING",
@@ -3594,6 +4149,7 @@ class IPCBroker:
                                 args,
                                 FirewallDecision.REJECTED,
                                 latency,
+                                req_seq_id,
                             )
                         writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                         await writer.drain()
@@ -3613,7 +4169,7 @@ class IPCBroker:
                     if pending_audit_id is not None:
                         await asyncio.to_thread(self.update_audit_decision, pending_audit_id, decision, latency)
                     else:
-                        await asyncio.to_thread(self.log_audit, effective_seat, module, action, args, decision, latency)
+                        await asyncio.to_thread(self.log_audit, effective_seat, module, action, args, decision, latency, req_seq_id)
                     resp = {
                         "id": req_id,
                         "status": "success",
@@ -3628,7 +4184,7 @@ class IPCBroker:
                         # Preserve Observer APPROVED decision rather than overwriting to BLOCKED on runtime error
                         await asyncio.to_thread(self.update_audit_decision, pending_audit_id, decision, latency)
                     else:
-                        await asyncio.to_thread(self.log_audit, effective_seat, module, action, args, decision, latency)
+                        await asyncio.to_thread(self.log_audit, effective_seat, module, action, args, decision, latency, req_seq_id)
                     resp = {
                         "id": req_id,
                         "status": "error",
@@ -3646,10 +4202,17 @@ class IPCBroker:
         except Exception as e:
             logger.warning(f"Error in IPC client handler for seat {socket_seat_id}: {e}")
         finally:
-            if seat_key in self._seat_tasks and current_task:
-                self._seat_tasks[seat_key].discard(current_task)
-            if seat_key in self._seat_writers:
-                self._seat_writers[seat_key].discard(writer)
+            with self._conn_lock:
+                tasks_set = self._seat_tasks.get(seat_key)
+                if tasks_set is not None and current_task:
+                    tasks_set.discard(current_task)
+                    if not tasks_set:
+                        self._seat_tasks.pop(seat_key, None)
+                writers_set = self._seat_writers.get(seat_key)
+                if writers_set is not None:
+                    writers_set.discard(writer)
+                    if not writers_set:
+                        self._seat_writers.pop(seat_key, None)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -3693,7 +4256,10 @@ class IPCBroker:
                     force_live=bool(args.get("force_live", False)),
                 )
             elif action == "get_metadata":
-                return self.papers_handler.get_metadata(paper_id=args.get("paper_id", ""))
+                return await self.papers_handler.get_metadata(
+                    paper_id=args.get("paper_id", ""),
+                    force_live=bool(args.get("force_live", False)),
+                )
 
         elif module == "browser":
             if action == "navigate":
@@ -3751,13 +4317,18 @@ class IPCBroker:
                     price=args.get("price"),
                     order_type=args.get("order_type", "market"),
                     mode=args.get("mode", "paper"),
+                    seat_id=seat_id,
                 )
             elif action == "get_positions":
-                return await asyncio.to_thread(self.market_handler.get_positions)
+                return await asyncio.to_thread(self.market_handler.get_positions, seat_id=seat_id)
             elif action == "get_balance":
-                return await asyncio.to_thread(self.market_handler.get_balance)
+                return await asyncio.to_thread(self.market_handler.get_balance, seat_id=seat_id)
             elif action == "cancel_order":
-                return await asyncio.to_thread(self.market_handler.cancel_order, order_id=args.get("order_id", ""))
+                return await asyncio.to_thread(
+                    self.market_handler.cancel_order,
+                    order_id=args.get("order_id", ""),
+                    seat_id=seat_id,
+                )
 
         elif module == "preview":
             if action == "start":

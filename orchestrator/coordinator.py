@@ -277,8 +277,7 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                     "thinking_level": {
                         "type": "string",
                         "enum": ["auto", "off", "low", "medium", "high", "xhigh"],
-                        "default": "auto",
-                        "description": "Optional reasoning/thinking depth override for this seat.",
+                        "description": "Optional reasoning/thinking depth override for this seat (defaults to inheriting session setting).",
                     },
                     "onboarding_mode": {"type": "string", "enum": ["full_public", "minimal"], "default": "full_public"},
                 },
@@ -452,8 +451,12 @@ class SovereigntyLinter:
         # Sequential procedural step scripting
         (re.compile(r"(?i)\bstep\s*\d+\b.*?\bstep\s*\d+\b", re.DOTALL),
          "Sequential procedural steps (e.g., 'Step 1... Step 2...')"),
+        (re.compile(r"(?i)\bstep\s+(?:one|two|three|four|five)\b.*?\bstep\s+(?:one|two|three|four|five)\b", re.DOTALL),
+         "Sequential procedural steps (e.g., 'Step one... Step two...')"),
         (re.compile(r"(?i)\bstep\s*1\s*[:\.\-]", re.DOTALL),
          "Procedural step specification (e.g., 'Step 1: ...')"),
+        (re.compile(r"(?i)\bbegin\s+by\b.*?\bafterwards\b.*?\bfinally\b", re.DOTALL),
+         "Sequential procedural script (e.g., 'Begin by ... Afterwards ... Finally ...')"),
         (re.compile(r"(?i)\bphase\s*\d+\b.*?\bphase\s*\d+\b", re.DOTALL),
          "Sequential procedural phases (e.g., 'Phase 1... Phase 2...')"),
         (re.compile(r"(?i)\bphase\s*1\s*[:\.\-]", re.DOTALL),
@@ -462,7 +465,7 @@ class SovereigntyLinter:
          "Sequential procedural stages (e.g., 'Stage 1... Stage 2...')"),
         (re.compile(r"(?i)\bstage\s*1\s*[:\.\-]", re.DOTALL),
          "Procedural stage specification (e.g., 'Stage 1: ...')"),
-        (re.compile(r"(?i)\bfirst\s+(?:discuss|analyze|review|write|propose|post)\b(?:\s*,\s*|\s+)then\b", re.DOTALL),
+        (re.compile(r"(?i)\bfirst\s+(?:discuss|analyze|review|write|propose|post|implement|code|build|verify|test|summarize|decide|conclude|draft|execute|run|check|plan|design)\b(?:\s*,\s*|\s+)then\b", re.DOTALL),
          "Prescribed interaction ordering (e.g., 'first discuss then vote/decide')"),
         (re.compile(r"(?i)\bfirst\s+do\s+.*?\bthen\s+do\b", re.DOTALL),
          "Rigid step sequencing (e.g., 'first do ... then do ...')"),
@@ -476,42 +479,55 @@ class SovereigntyLinter:
          "Numbered step-by-step procedural list"),
 
         # Hierarchical reporting & Seat-to-Seat command chains
-        (re.compile(r"(?i)\breport\s+(?:(?:your|directly|all|findings|progress|work|results)\s+)*to\s+(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)"),
+        (re.compile(r"(?i)\breport\s+(?:(?:your|her|his|their|directly|all|findings|progress|work|results)\s+)*to\s+(?:@\w+|seat(?:\s+[\w\d]+)?\b|(?-i:(?!GitHub\b|Slack\b|Discord\b|Sentry\b|Jira\b|Linear\b|PagerDuty\b|Datadog\b|Stdout\b|Stderr\b|Console\b|Observer\b|User\b|Human\b|JSON\b|CSV\b|HTML\b|API\b|UI\b|CLI\b|DB\b|SQL\b|PDF\b)[A-Z][a-z]{2,}\b))"),
          "Hierarchical reporting requirement (e.g., 'report to Seat X')"),
         (re.compile(r"(?i)\bsubmit\s+(?:(?:your|directly|all|their|findings|progress|work|results)\s+)*(?:to|for\s+approval\s+to)\s+(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)"),
          "Subservient reporting to another seat (e.g., 'submit to Seat X')"),
-        (re.compile(r"(?i)(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)\s+is\s+the\s+(?:boss|leader|manager|director|moderator|orchestrator|controller|master)\b"),
+        (re.compile(r"(?i)(?:@\w+|\bseat(?:\s+[\w\d]+)?\b|\bthe\s+(?:architect|lead|manager|director|moderator|chief|captain))\s+is\s+(?:in\s+charge|the\s+(?:boss|leader|manager|director|moderator|orchestrator|controller|master))\b"),
          "Artificial hierarchy / designated seat master (e.g., 'Seat X is the leader/moderator')"),
+        (re.compile(r"(?i)\bdefer\s+(?:all\s+)?(?:final\s+)?(?:\w+\s+)*decisions?\s+to\s+(?:@\w+|\bthe\s+\w+\s+seat\b|\bseat(?:\s+[\w\d]+)?\b|\bthe\s+(?:lead|architect|manager|director)\b)"),
+         "Deferring decisions to a designated seat authority"),
+        (re.compile(r"(?i)\b(?:you|seats?|members?)\s+must\s+obey\b"),
+         "Subservient obedience requirement (e.g., 'You must obey Seat X')"),
         (re.compile(r"(?i)\bawait\s+(?:orders|approval|instructions|permission)\s+from\s+(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)"),
          "Command-and-control hierarchy (e.g., 'await orders/permission from Seat X')"),
         (re.compile(r"(?i)\bdo\s+not\s+(?:act|proceed|speak|write)\s+without\s+(?:permission|approval)\s+from\s+(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)"),
          "Gated permission dependency on another seat"),
+        (re.compile(r"(?i)\bwait\s+for\s+(?:@\w+|seat(?:\s+[\w\d]+)?\b|(?-i:(?!DOM\b|API\b|DB\b|CI\b|DNS\b|TCP\b|HTTP\b|TLS\b)[A-Z][a-z]{2,}\b))\s+[^\n.!?]*?\bbefore\s+(?:you\s+|they\s+|we\s+)?(?:edit|editing|write|writing|post|posting|speak|speaking|proceed|proceeding|act|acting|start|starting|run|running|commit|committing|implement|implementing)\b"),
+         "Inter-seat blocking dependency (e.g., 'wait for Seat X before editing')"),
 
         # Forced consensus & voting scripts
-        (re.compile(r"(?i)\bmust\s+agree\b"),
+        (re.compile(r"(?i)\bmust\s+agree\b(?!\s+(?:to\s+)?within\b|\s+with\s+(?:the\s+)?(?:reference|baseline|ground[\s-]truth|expected|analytical|exact|solver|benchmark|oracle|spec(?:ification)?|gold(?:en)?)\b|\s+to\s+\d+\s*(?:decimal|sig(?:nificant)?|places?|digits?|%))"),
          "Forced consensus requirement (e.g., 'must agree')"),
+        (re.compile(r"(?i)\b(?:everyone|every\s+seat|all\s+seats|all\s+members)\s+(?:has|have)\s+to\s+(?:concur|agree)\b"),
+         "Forced consensus requirement (e.g., 'everyone has to concur')"),
         (re.compile(r"(?i)\bmust\s+(?:reach|achieve|come\s+to)\s+(?:an?\s+)?(?:consensus|agreement)\b"),
          "Forced consensus requirement (e.g., 'must reach consensus')"),
         (re.compile(r"(?i)\b(?:unanimous|absolute)\s+(?:agreement|consensus)\s+(?:is\s+)?required\b"),
          "Forced unanimous consensus requirement"),
         (re.compile(r"(?i)\bconsensus\s+is\s+required\b"),
          "Forced consensus requirement (e.g., 'consensus is required')"),
+        (re.compile(r"(?i)\bdo\s+not\s+(?:close|finish|complete|handoff|stop)\s+until\s+(?:everyone|every\s+seat|all\s+seats|all\s+members)\s+(?:approves?|agrees?|signs?\s+off)\b"),
+         "Forced unanimous approval gate on closing"),
         (re.compile(r"(?i)\bvote\s+in\s+order\b"),
          "Rigid voting order (e.g., 'vote in order')"),
-        (re.compile(r"(?i)\btake\s+turns\b"),
+        (re.compile(r"(?i)(?<!\bplayers\s)(?<!\bcharacters\s)(?<!\bunits\s)(?<!\busers\s)(?<!\bactors\s)(?<!\bentities\s)(?<!\bparties\s)(?<!\bbots\s)(?<!\bpieces\s)\btake\s+turns\b(?!\s+(?:moving|playing|attacking|drawing|rolling|placing|selecting|editing|pushing|pulling)\b)"),
          "Rigid turn-taking constraint (e.g., 'take turns speaking/voting')"),
-        (re.compile(r"(?i)\bround[-\s]robin\b"),
+        (re.compile(r"(?i)(?<!\bcpu\s)(?<!\bdns\s)(?<!\btcp\s)(?<!\bhttp\s)\bround[-\s]robin\b(?!\s+(?:schedul\w*|load[\s-]?balanc\w*|dns|arbiter|queue\w*|pool\w*|routing|tournament\w*|algorithm\w*|dispatch\w*|packet\w*|hash\w*|allocation|fairness|backoff|retry|lb|proxy)\b)"),
          "Forced round-robin order"),
         (re.compile(r"(?i)\beach\s+seat\s+(?:must|will|shall|should)?\s*(?:speak|vote|post|speaks|votes|posts)\s+in\s+turn\b"),
          "Rigid seat turn-taking script"),
         (re.compile(r"(?i)\bdo\s+not\s+speak\s+until\s+(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)"),
          "Inter-seat speaking lockout (e.g., 'do not speak until Seat X')"),
+        (re.compile(r"(?i)\bonly\s+(?:allowed|permitted)\s+to\s+(?:post|speak|respond|reply|write|edit|act)\s+after\b"),
+         "Rigid turn sequencing (e.g., 'only allowed to post after Seat X')"),
         (re.compile(r"(?i)\bonly\s+respond\s+after\s+(?:@\w+|\bseat(?:\s+[\w\d]+)?\b)"),
          "Rigid turn sequencing (e.g., 'only respond after Seat X')"),
     ]
 
     MINOR_PATTERN_DESCRIPTIONS = {
         "Forced consensus requirement (e.g., 'must agree')",
+        "Forced consensus requirement (e.g., 'everyone has to concur')",
         "Forced consensus requirement (e.g., 'must reach consensus')",
         "Forced unanimous consensus requirement",
         "Forced consensus requirement (e.g., 'consensus is required')",
@@ -1136,10 +1152,30 @@ def list_available_arenas(arenas_dir: Union[str, Path] = "arenas") -> List[Dict[
     return arenas
 
 
-def _build_models_catalog(ollama_entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Build unified model catalog from Ollama entries and pricing table."""
+def _build_models_catalog(
+    ollama_entries: List[Dict[str, Any]],
+    codex_oauth_entries: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Build unified model catalog from Ollama, OpenAI OAuth subscription, and pricing table."""
     configured = get_configured_providers()
     models: List[Dict[str, Any]] = []
+
+    if codex_oauth_entries is not None and configured.get("openai_oauth", False):
+        for entry in codex_oauth_entries:
+            mid = entry.get("model_id", "")
+            if not mid:
+                continue
+            models.append({
+                "model_id": mid,
+                "provider": "openai_oauth",
+                "configured": True,
+                "capabilities": entry.get("capabilities", ["completion", "thinking", "tools", "vision"]),
+                "pricing_per_1m": {
+                    "input_tokens": 0.0,
+                    "cached_input_tokens": 0.0,
+                    "output_tokens": 0.0,
+                },
+            })
 
     for entry in (ollama_entries or OLLAMA_CLOUD_MODELS_FALLBACK):
         mid = entry.get("model_id", "")
@@ -1184,14 +1220,20 @@ def _build_models_catalog(ollama_entries: List[Dict[str, Any]]) -> List[Dict[str
 
 def list_available_models() -> List[Dict[str, Any]]:
     """List supported model providers, pricing, capabilities, and active configuration status."""
+    from orchestrator.openai_oauth import CODEX_OAUTH_MODELS_FALLBACK, is_openai_oauth_configured
+
     ollama_entries = fetch_ollama_models() or OLLAMA_CLOUD_MODELS_FALLBACK
-    return _build_models_catalog(ollama_entries)
+    codex_entries = CODEX_OAUTH_MODELS_FALLBACK if is_openai_oauth_configured() else None
+    return _build_models_catalog(ollama_entries, codex_oauth_entries=codex_entries)
 
 
 async def list_available_models_async() -> List[Dict[str, Any]]:
     """Non-blocking async variant of list_available_models for FastAPI routes and async tools."""
+    from orchestrator.openai_oauth import fetch_codex_models_async, is_openai_oauth_configured
+
     ollama_entries = await fetch_ollama_models_async() or OLLAMA_CLOUD_MODELS_FALLBACK
-    return _build_models_catalog(ollama_entries)
+    codex_entries = await fetch_codex_models_async() if is_openai_oauth_configured() else None
+    return _build_models_catalog(ollama_entries, codex_oauth_entries=codex_entries)
 
 
 # =====================================================================
@@ -1611,29 +1653,47 @@ class ControlPlaneCoordinator:
 
     @classmethod
     def _extract_embedded_tool_calls(cls, response: LLMResponse) -> List[ToolCall]:
-        """Extract tool calls embedded as XML/JSON in response text when native tool_calls is empty."""
+        """Extract tool calls embedded as XML or strict JSON tool-call envelopes when native tool_calls is empty."""
         if response.tool_calls:
             return []
 
-        candidates: List[str] = []
+        # Explicit XML <tool_call> tags are honored from content or thought;
+        # fenced JSON blocks are only honored from response.content and must match an exact tool-call envelope.
+        candidates: List[Tuple[str, bool]] = []
         for source in (response.content or "", response.thought or ""):
             if not source:
                 continue
             for m in re.finditer(r"<tool_call>\s*(.*?)\s*</tool_call>", source, re.DOTALL | re.IGNORECASE):
-                candidates.append(m.group(1))
-            for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", source, re.DOTALL | re.IGNORECASE):
-                candidates.append(m.group(1))
+                candidates.append((m.group(1), True))
+
+        if response.content:
+            for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", response.content, re.DOTALL | re.IGNORECASE):
+                candidates.append((m.group(1), False))
 
         if not candidates and response.content:
             stripped = response.content.strip()
             if stripped.startswith("{") and stripped.endswith("}"):
-                candidates.append(stripped)
+                candidates.append((stripped, False))
 
+        allowed_envelope_keys = {"id", "type", "name", "tool", "arguments", "input", "function"}
         extracted: List[ToolCall] = []
-        for idx, raw_cand in enumerate(candidates):
+        for idx, (raw_cand, is_explicit_xml) in enumerate(candidates):
             obj = cls._extract_json_value(raw_cand)
             if not isinstance(obj, dict):
                 continue
+
+            if not is_explicit_xml:
+                # Reject arbitrary illustrative JSON objects that aren't strict tool-call envelopes
+                if not set(obj.keys()).issubset(allowed_envelope_keys):
+                    continue
+                fn_check = obj.get("function") if isinstance(obj.get("function"), dict) else None
+                has_explicit_args = (
+                    isinstance(obj.get("arguments"), (dict, str))
+                    or isinstance(obj.get("input"), (dict, str))
+                    or (fn_check is not None and isinstance(fn_check.get("arguments"), (dict, str)))
+                )
+                if not has_explicit_args:
+                    continue
 
             fn_block = obj.get("function") if isinstance(obj.get("function"), dict) else None
             name = (
@@ -1998,7 +2058,7 @@ class ControlPlaneCoordinator:
                             file_preview = {"error": f"File not found: {scope}/{rel}"}
                     except ValueError:
                         file_preview = {"error": f"Path traversal blocked for '{rel}'."}
-                else:
+                elif file_preview is None:
                     file_preview = {"error": f"Target directory not found for scope '{scope}'."}
 
             return sorted(found_shared), seat_priv_files, file_preview
@@ -2119,6 +2179,10 @@ class ControlPlaneCoordinator:
                 "cost_usd": getattr(s, "total_cost_usd", s.get("total_cost_usd", 0.0) if isinstance(s, dict) else 0.0),
             })
 
+        active_seat_entries = [s for s in seat_entries if s.get("status", "ACTIVE") == "ACTIVE"]
+        removed_seat_entries = [s for s in seat_entries if s.get("status", "ACTIVE") != "ACTIVE"]
+        vf_state = sess_cfg.get("verification_freeze", {"enabled": False}) if isinstance(sess_cfg, dict) else {"enabled": False}
+
         out: Dict[str, Any] = {
             "session_id": session_id,
             "title": title,
@@ -2126,10 +2190,12 @@ class ControlPlaneCoordinator:
             "thinking_level": sess_cfg.get("thinking_level", "auto") if isinstance(sess_cfg, dict) else "auto",
             "max_tool_steps_per_turn": sess_cfg.get("max_tool_steps_per_turn", 32) if isinstance(sess_cfg, dict) else 32,
             "auto_close_on_handoff": bool(getattr(sess, "auto_close_on_handoff", False)),
+            "verification_freeze": vf_state,
             "objective": objective,
             "budget_limit_usd": budget_usd,
             "total_cost_usd": total_cost,
-            "active_seats": seat_entries,
+            "active_seats": active_seat_entries,
+            "removed_seats": removed_seat_entries,
             "shared_files": files,
             "recent_events": events_summary,
             "pending_firewall": pending_firewall,
@@ -2170,8 +2236,12 @@ class ControlPlaneCoordinator:
             raise RuntimeError("CouncilManager is not configured on Coordinator.")
 
         merged_cfg = dict(config or {})
-        if thinking_level and str(thinking_level).strip():
-            merged_cfg["thinking_level"] = str(thinking_level).strip().lower()
+        if thinking_level is not None and str(thinking_level).strip():
+            norm_lvl = normalize_thinking_level(str(thinking_level))
+            if norm_lvl != "auto" or "thinking_level" in merged_cfg:
+                merged_cfg["thinking_level"] = norm_lvl
+        elif "thinking_level" in merged_cfg and merged_cfg["thinking_level"] is not None:
+            merged_cfg["thinking_level"] = normalize_thinking_level(str(merged_cfg["thinking_level"]))
 
         result = await self.manager.add_seat(
             session_id=session_id,
@@ -2514,9 +2584,11 @@ class ControlPlaneCoordinator:
                         for s in snap.get("active_seats", [])
                         if s.get("status", "ACTIVE") == "ACTIVE"
                     )
+                    vf_snap = snap.get("verification_freeze") or {}
+                    vf_label = "ENABLED" if isinstance(vf_snap, dict) and vf_snap.get("enabled") else "off"
                     system_prompt += (
                         f"\n\n[Active Council Snapshot: {active_session_id}]\n"
-                        f"Title: {snap.get('title')} | Status: {snap.get('status')} | Thinking Level: {snap.get('thinking_level', 'auto')} | Max Tool Steps: {snap.get('max_tool_steps_per_turn', 32)} | Auto-Close: {snap.get('auto_close_on_handoff', False)}\n"
+                        f"Title: {snap.get('title')} | Status: {snap.get('status')} | Thinking Level: {snap.get('thinking_level', 'auto')} | Max Tool Steps: {snap.get('max_tool_steps_per_turn', 32)} | Auto-Close: {snap.get('auto_close_on_handoff', False)} | Verification Freeze: {vf_label}\n"
                         f"Objective: {snap.get('objective')}\n"
                         f"Budget: ${snap.get('total_cost_usd', 0.0):.4f} / ${snap.get('budget_limit_usd', 10.0):.2f}\n"
                         f"Active Seats: {seat_brief_lines or len(snap.get('active_seats', []))}\n"
@@ -2548,18 +2620,25 @@ class ControlPlaneCoordinator:
 
         # On-demand step-burst turn loop (exits into zero-token idle dormancy)
         coord_max_tokens = 24576 if self.thinking_level in ("high", "xhigh") else 16384
+        provider_error: Optional[str] = None
         for _ in range(max_tool_iterations):
-            response: LLMResponse = await self.provider_adapter.generate(
-                model_id=self.model_id,
-                system_prompt=system_prompt,
-                messages=messages_payload,
-                tools=CONTROL_PLANE_TOOLS,
-                config={
-                    "temperature": 0.25,
-                    "max_tokens": coord_max_tokens,
-                    "thinking_level": self.thinking_level,
-                },
-            )
+            try:
+                response: LLMResponse = await self.provider_adapter.generate(
+                    model_id=self.model_id,
+                    system_prompt=system_prompt,
+                    messages=messages_payload,
+                    tools=CONTROL_PLANE_TOOLS,
+                    config={
+                        "temperature": 0.25,
+                        "max_tokens": coord_max_tokens,
+                        "thinking_level": self.thinking_level,
+                    },
+                )
+            except Exception as exc:
+                logger.exception(f"Coordinator provider generate error: {exc}")
+                provider_error = str(exc)
+                final_content = f"Coordinator model error ({self.provider_name}/{self.model_id}): {provider_error}"
+                break
 
             total_cost_usd += float(getattr(response, "cost_usd", 0.0) or 0.0)
 
@@ -2669,8 +2748,8 @@ class ControlPlaneCoordinator:
         created_sid = created_council_result.get("session_id") if created_council_result else None
         effective_session_id = created_sid or active_session_id
 
-        # If a council was created from a pre-launch turn, mirror the prompt into its DB too
-        if created_sid and not active_session_id and self.storage is None:
+        # If a council was created during this turn from another or pre-launch context, mirror the prompt into its DB too
+        if created_sid and created_sid != active_session_id and self.storage is None:
             try:
                 sess_store = await self._get_session_storage(created_sid)
                 if sess_store is not None:
@@ -2678,7 +2757,7 @@ class ControlPlaneCoordinator:
                         sess_store, "user", message, created_sid, "[]", 0.0
                     )
             except Exception as e:
-                logger.debug(f"Failed mirroring pre-launch prompt to session {created_sid}: {e}")
+                logger.debug(f"Failed mirroring launch prompt to session {created_sid}: {e}")
 
         # 3. Record assistant's response (linked to created_sid if launched during this turn)
         await self.record_message(
@@ -2695,6 +2774,8 @@ class ControlPlaneCoordinator:
             "cost_usd": total_cost_usd,
             "active_session_id": effective_session_id,
         }
+        if provider_error:
+            result_payload["error"] = provider_error
         if created_sid:
             result_payload["created_session_id"] = created_sid
         return result_payload

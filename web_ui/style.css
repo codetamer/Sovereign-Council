@@ -10,6 +10,10 @@
   padding: 0;
 }
 
+html {
+  color-scheme: dark;
+}
+
 html,
 body {
   height: 100%;
@@ -357,7 +361,7 @@ button {
   box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.14);
 }
 
-select.form-input option {
+select option {
   background: #1b1d24;
   color: var(--text-primary);
 }

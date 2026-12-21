@@ -468,27 +468,49 @@ function buildGraphModel(replayEvents) {
     if (!removed) activeSeatIds.push(s.id);
   }
 
+  const GRAPH_EXCLUDED_ACTORS = new Set([
+    "ROOM",
+    "ALL",
+    "OBSERVER",
+    "USER",
+    "HUMAN",
+    "COORDINATOR",
+    "OBSERVER_DATA",
+    "SYSTEM",
+  ]);
+  const seatLookupLower = new Map();
+  for (const id of seatMap.keys()) {
+    seatLookupLower.set(String(id).toLowerCase(), id);
+  }
+
+  const normalizeGraphSeatId = (seatId) => {
+    const cleaned = String(seatId || "").trim().replace(/^@+/, "");
+    if (!cleaned) return null;
+    if (GRAPH_EXCLUDED_ACTORS.has(cleaned.toUpperCase())) return null;
+    return seatLookupLower.get(cleaned.toLowerCase()) || cleaned;
+  };
+
   // Ensure seats seen only in historical events (e.g. retired seats) are represented cleanly
   const ensureHistoricalSeat = (seatId, fallbackLabel = null) => {
-    if (!seatId || seatId === "ROOM" || seatId === "ALL" || seatId === "OBSERVER" || seatId === "OBSERVER_DATA") {
-      return null;
-    }
-    if (!seatMap.has(seatId)) {
-      seatMap.set(seatId, {
-        id: seatId,
-        label: fallbackLabel || seatId,
+    const normId = normalizeGraphSeatId(seatId);
+    if (!normId) return null;
+    if (!seatMap.has(normId)) {
+      seatMap.set(normId, {
+        id: normId,
+        label: fallbackLabel || normId,
         model: "",
         state: "REMOVED",
         removed: true,
-        color: getSeatColor(seatId),
+        color: getSeatColor(normId),
         inCount: 0,
         outCount: 0,
         sharedCount: 0,
       });
-    } else if (fallbackLabel && seatMap.get(seatId).label === seatId) {
-      seatMap.get(seatId).label = fallbackLabel;
+      seatLookupLower.set(normId.toLowerCase(), normId);
+    } else if (fallbackLabel && seatMap.get(normId).label === normId) {
+      seatMap.get(normId).label = fallbackLabel;
     }
-    return seatMap.get(seatId);
+    return seatMap.get(normId);
   };
 
   for (const ev of replayEvents) {
@@ -536,15 +558,17 @@ function buildGraphModel(replayEvents) {
 
   replayEvents.forEach((ev, idx) => {
     const etype = ev.event_type;
-    const sender = ev.seat_id;
+    const sender = normalizeGraphSeatId(ev.seat_id);
 
     if (etype === "BOARD_POST") {
       const rawTargets = (ev.target_seats && ev.target_seats.length ? ev.target_seats : ev.payload?.mentions) || [];
-      const explicitTargets = rawTargets.filter((t) => t && t !== "ALL" && seatMap.has(t));
+      const explicitTargets = rawTargets
+        .map((t) => normalizeGraphSeatId(t))
+        .filter((t) => t && seatMap.has(t));
       if (explicitTargets.length > 0) {
         explicitTargets.forEach((t) => addEdge(sender, t, "PUBLIC", idx, false));
         if (idx === latestIdx) {
-          activeEventSummary = { seq: ev.seq_id || idx + 1, from: sender, to: explicitTargets.join(", "), kind: "PUBLIC" };
+          activeEventSummary = { seq: ev.seq_id || idx + 1, from: sender || ev.seat_id, to: explicitTargets.join(", "), kind: "PUBLIC" };
         }
       } else if (sender && seatMap.has(sender)) {
         const peers = activeSeatIds.filter((id) => id !== sender);
@@ -555,17 +579,21 @@ function buildGraphModel(replayEvents) {
       }
     } else if (etype === "WHISPER") {
       const targets = (ev.target_seats && ev.target_seats.length ? ev.target_seats : ev.payload?.to_seats) || [];
-      const validTargets = targets.filter((t) => t && seatMap.has(t));
+      const validTargets = targets
+        .map((t) => normalizeGraphSeatId(t))
+        .filter((t) => t && seatMap.has(t));
       validTargets.forEach((t) => addEdge(sender, t, "WHISPER", idx, false));
       if (idx === latestIdx) {
-        activeEventSummary = { seq: ev.seq_id || idx + 1, from: sender, to: validTargets.join(", ") || "peer", kind: "WHISPER" };
+        activeEventSummary = { seq: ev.seq_id || idx + 1, from: sender || ev.seat_id, to: validTargets.join(", ") || "peer", kind: "WHISPER" };
       }
     } else if (etype === "SHARED_FILE") {
-      const targets = (ev.target_seats || []).filter((t) => t && seatMap.has(t));
+      const targets = (ev.target_seats || [])
+        .map((t) => normalizeGraphSeatId(t))
+        .filter((t) => t && seatMap.has(t));
       targets.forEach((t) => addEdge(sender, t, "SHARED_FILE", idx, false));
       if (sender && seatMap.has(sender)) seatMap.get(sender).sharedCount += 1;
       if (idx === latestIdx) {
-        activeEventSummary = { seq: ev.seq_id || idx + 1, from: sender, to: targets.join(", ") || "/shared/", kind: "SHARED_FILE" };
+        activeEventSummary = { seq: ev.seq_id || idx + 1, from: sender || ev.seat_id, to: targets.join(", ") || "/shared/", kind: "SHARED_FILE" };
       }
     } else if (etype === "TOOL_CALL" || etype === "TOOL_RESULT" || etype === "GIT_COMMIT") {
       const sharedPath = extractSharedPath(ev);
@@ -830,7 +858,10 @@ export function renderInteractionGraph() {
   nodes.forEach((node) => {
     const isHovered = hoveredId === node.id;
     const isLatestSender = latestSenderId === node.id;
-    const isActiveState = node.state === "ACTIVE" || node.state === "THINKING" || node.state === "WRITING";
+    const nodeState = String(node.state || "").toUpperCase();
+    const isActiveState = nodeState === "THINKING" || nodeState === "EXECUTING";
+    const isQueuedState = nodeState === "QUEUED";
+    const isErrorState = nodeState === "ERROR";
 
     ctx.save();
     ctx.globalAlpha = node.removed ? 0.38 : 1;
@@ -882,9 +913,11 @@ export function renderInteractionGraph() {
     ctx.arc(dotX, dotY, 3, 0, Math.PI * 2);
     ctx.fillStyle = node.removed
       ? "#6e6e73"
+      : isErrorState
+      ? "#ff453a"
       : isActiveState
       ? "#30d158"
-      : node.state === "WAITING"
+      : isQueuedState
       ? "#ff9f0a"
       : "#8e8e93";
     ctx.fill();
@@ -1270,12 +1303,16 @@ function setupFirewallControls() {
       btn.textContent = decision === "APPROVED" ? "Approving…" : "Rejecting…";
 
       try {
-        const reason = decision === "APPROVED" ? "Approved by Observer" : "Rejected by Observer";
+        const noteInput = card?.querySelector(".fw-note-input");
+        const observerNote = (noteInput?.value || "").trim();
+        const reason =
+          observerNote || (decision === "APPROVED" ? "Approved by Observer" : "Rejected by Observer");
         await api.decideFirewall(state.currentSessionId, callId, decision, reason);
         showToast(
           `Firewall call #${callId} ${decision === "APPROVED" ? "approved" : "rejected"}.`,
           decision === "APPROVED" ? "success" : "warning"
         );
+        if (noteInput) noteInput.value = "";
         await actions.loadPendingFirewall?.();
         actions.updateHeaderTelemetry?.();
       } catch (err) {
@@ -1361,12 +1398,19 @@ export function renderPendingFirewall() {
     return;
   }
 
+  const draftNotes = new Map();
+  grid.querySelectorAll("input.fw-note-input[data-fw-note]").forEach((input) => {
+    const key = String(input.dataset.fwNote || "");
+    if (key && input.value) draftNotes.set(key, input.value);
+  });
+
   grid.innerHTML = pending
     .map((item) => {
       const seatId = item.seat_id || "unknown";
       const seatLabel = findSeatLabel(seatId);
       const color = getSeatColor(seatId);
       const moduleAction = `${item.bridge_module || "bridge"}.${item.action || "call"}`;
+      const flagReason = String(item.reason || "").trim();
 
       return `
         <article class="fw-pending-card" data-call-id="${escapeHtml(item.id)}">
@@ -1384,7 +1428,21 @@ export function renderPendingFirewall() {
             </div>
           </div>
 
+          ${
+            flagReason
+              ? `<div class="fw-flag-reason" title="Firewall flag reason"><span class="fw-flag-label">Flag</span><span>${escapeHtml(flagReason)}</span></div>`
+              : ""
+          }
+
           ${formatRiskPayloadHtml(item.request_summary)}
+
+          <input
+            type="text"
+            class="form-input fw-note-input"
+            data-fw-note="${escapeHtml(item.id)}"
+            placeholder="Optional Observer note (Approve / Reject reason)…"
+            aria-label="Optional Observer note for firewall call ${escapeHtml(item.id)}"
+          />
 
           <div class="fw-card-actions">
             <button type="button" class="btn btn-sm btn-danger" data-fw-action="REJECTED" data-call-id="${escapeHtml(item.id)}">Reject</button>
@@ -1394,6 +1452,13 @@ export function renderPendingFirewall() {
       `;
     })
     .join("");
+
+  if (draftNotes.size > 0) {
+    grid.querySelectorAll("input.fw-note-input[data-fw-note]").forEach((input) => {
+      const saved = draftNotes.get(String(input.dataset.fwNote || ""));
+      if (saved) input.value = saved;
+    });
+  }
 }
 
 export function renderFirewallAuditTable(logs) {

@@ -1046,6 +1046,19 @@
   color: var(--text-tertiary);
 }
 
+.composer-target-hint {
+  margin-top: 6px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--text-tertiary);
+}
+
+.composer-target-hint code {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
 .btn-send {
   height: 34px;
   padding: 0 15px;
@@ -1184,7 +1197,12 @@
   color: var(--text-muted);
 }
 
+.file-item-row {
+  list-style: none;
+}
+
 .file-item {
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1193,10 +1211,16 @@
   border-radius: var(--radius-xs);
   font-size: 11.5px;
   color: var(--text-secondary);
+  text-align: left;
   cursor: pointer;
   transition:
     background var(--duration-fast) var(--ease-apple),
     color var(--duration-fast) var(--ease-apple);
+}
+
+.file-item:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
 }
 
 .file-item.dim {

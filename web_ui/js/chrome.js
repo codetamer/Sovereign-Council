@@ -22,6 +22,7 @@ const MANAGED_MODALS = [
   "fork-modal",
   "hot-add-seat-modal",
   "reopen-council-modal",
+  "openai-oauth-modal",
 ];
 
 const FALLBACK_MODELS_BY_PROVIDER = {
@@ -32,6 +33,13 @@ const FALLBACK_MODELS_BY_PROVIDER = {
     "gemma4:31b",
     "mistral-large-4",
     "muse-spark-open",
+  ],
+  openai_oauth: [
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6-luna",
+    "gpt-5.3-codex",
   ],
   anthropic: ["claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"],
   openai: ["gpt-4o", "gpt-4o-mini", "o3-mini"],
@@ -111,6 +119,9 @@ function updateUnreadCoordBadge(increment = false) {
   badge.hidden = count <= 0;
   badge.textContent = count > 99 ? "99+" : String(count);
 }
+
+const TERMINAL_SESSION_STATUSES = ["COMPLETED", "ARCHIVED", "TERMINATED", "FAILED"];
+const recentMutationBadgeKeys = new Map();
 
 function scrollCoordStreamToBottom() {
   const stream = document.getElementById("coordinator-chat-stream");
@@ -249,6 +260,7 @@ export function initChrome() {
   document.getElementById("btn-coord-history-refresh")?.addEventListener("click", () => {
     loadCoordinatorHistory();
   });
+  initOpenAIOAuthUI();
 
   document.getElementById("coord-thinking-select")?.addEventListener("change", async (e) => {
     const level = e.target.value || "high";
@@ -454,7 +466,7 @@ export function updateToolbarForView(viewName) {
   const status = String(session?.status || "PAUSED").toUpperCase();
   const isRunning = status === "RUNNING";
   const isTerminated = status === "TERMINATED";
-  const isCompleted = status === "COMPLETED" || status === "ARCHIVED" || isTerminated;
+  const isCompleted = TERMINAL_SESSION_STATUSES.includes(status);
   const isAwaitingReview = status === "AWAITING_REVIEW";
   const transportDisabled = !state.currentSessionId || isCompleted || isAwaitingReview;
 
@@ -665,7 +677,7 @@ export function updateHeaderTelemetry() {
     const lvl = String(session?.config?.thinking_level || "auto").toLowerCase();
     const valid = ["auto", "off", "low", "medium", "high", "xhigh"].includes(lvl) ? lvl : "auto";
     thinkingSelect.value = valid;
-    thinkingSelect.disabled = !session || ["COMPLETED", "ARCHIVED", "TERMINATED"].includes(status);
+    thinkingSelect.disabled = !session || TERMINAL_SESSION_STATUSES.includes(status);
   }
 
   const stepsInput = document.getElementById("telemetry-tool-steps-input");
@@ -673,7 +685,7 @@ export function updateHeaderTelemetry() {
     const rawSteps = Number(session?.config?.max_tool_steps_per_turn || 32);
     const clampedSteps = Number.isFinite(rawSteps) ? Math.max(4, Math.min(64, Math.round(rawSteps))) : 32;
     stepsInput.value = String(clampedSteps);
-    stepsInput.disabled = !session || ["COMPLETED", "ARCHIVED", "TERMINATED"].includes(status);
+    stepsInput.disabled = !session || TERMINAL_SESSION_STATUSES.includes(status);
   }
 
   // Firewall pending badge counters
@@ -700,12 +712,7 @@ async function handlePlayPauseClick() {
   if (!sid) return;
   const btn = document.getElementById("btn-play-pause");
   const currentStatus = String(state.currentSession?.status || "").toUpperCase();
-  if (
-    currentStatus === "AWAITING_REVIEW" ||
-    currentStatus === "COMPLETED" ||
-    currentStatus === "ARCHIVED" ||
-    currentStatus === "TERMINATED"
-  ) {
+  if (currentStatus === "AWAITING_REVIEW" || TERMINAL_SESSION_STATUSES.includes(currentStatus)) {
     showToast(
       currentStatus === "AWAITING_REVIEW"
         ? "Council is awaiting review. Accept or Reopen from the review banner."
@@ -787,9 +794,11 @@ export function setCoordinatorActivity(isWorking, activeLabel = "Architecting Co
     drawerDot.className = `status-dot ${state.coordinatorBusy ? "review" : "completed"}`;
   }
   if (drawerSub) {
-    drawerSub.textContent = state.coordinatorBusy
-      ? activeLabel
-      : `Idle · Dormant · 0 tokens · ${state.coordinatorInfo?.model_id || "glm-5.3"}`;
+    if (state.coordinatorBusy) {
+      drawerSub.textContent = activeLabel;
+    } else {
+      updateCoordinatorIdentityUI();
+    }
   }
   if (drawerBadge) {
     drawerBadge.textContent = state.coordinatorBusy ? activeLabel : "Idle · 0 tokens";
@@ -1056,7 +1065,15 @@ export function renderCoordMessage(role, content, toolCalls = [], timestamp = nu
     const itemsHtml = toolCalls
       .map((tc) => {
         const name = tc?.name || "tool";
-        const ok = tc?.result?.status !== "error";
+        const resObj = tc?.result;
+        const isErr =
+          (resObj &&
+            typeof resObj === "object" &&
+            (String(resObj.status || "").toLowerCase() === "error" ||
+              Boolean(resObj.error) ||
+              (typeof resObj.returncode === "number" && resObj.returncode !== 0))) ||
+          false;
+        const ok = !isErr;
         return `<div class="coord-tool-pill">
           <span>${escapeHtml(name)}</span>
           <span class="badge ${ok ? "badge-green" : "badge-red"}">${ok ? "ok" : "err"}</span>
@@ -1180,29 +1197,38 @@ export function renderMutationBadge(badgeData) {
   if (!stream || !badgeData) return;
 
   const rawType = String(badgeData.type_name || badgeData.type || "control").toLowerCase();
-  const toneClass =
-    rawType === "add" ? "is-add" : rawType === "remove" ? "is-remove" : "is-control";
-  const icon = rawType === "add" ? "+" : rawType === "remove" ? "−" : "◈";
+  let toneClass = "is-control";
+  let icon = "◈";
+  if (rawType === "add") {
+    toneClass = "is-add";
+    icon = "+";
+  } else if (rawType === "remove") {
+    toneClass = "is-remove";
+    icon = "−";
+  } else if (rawType === "mention") {
+    toneClass = "is-mention";
+    icon = "@";
+  } else if (rawType === "dm") {
+    toneClass = "is-dm";
+    icon = "✉";
+  }
   const sid = badgeData.session_id || state.currentSessionId || "";
-  const seatId = badgeData.seat_id || "";
   const text = String(badgeData.text || "Council updated");
 
   const canonicalAction = badgeData.dedupKey
     ? String(badgeData.dedupKey)
-    : seatId
-      ? `${sid}:${toneClass}:${seatId}`
-      : /accepted|ended/i.test(text)
-        ? `${sid}:${toneClass}:council_ended`
-        : `${sid}:${toneClass}:${text.trim()}`;
+    : `${sid}:${rawType}:${badgeData.seq_id || text.trim()}`;
 
-  if (
-    canonicalAction === state.lastMutationBadgeKey &&
-    Date.now() - Number(state.lastMutationBadgeAt || 0) < 4000
-  ) {
+  const now = Date.now();
+  for (const [key, ts] of recentMutationBadgeKeys.entries()) {
+    if (now - ts >= 4000) recentMutationBadgeKeys.delete(key);
+  }
+  if (recentMutationBadgeKeys.has(canonicalAction)) {
     return;
   }
+  recentMutationBadgeKeys.set(canonicalAction, now);
   state.lastMutationBadgeKey = canonicalAction;
-  state.lastMutationBadgeAt = Date.now();
+  state.lastMutationBadgeAt = now;
 
   const timeStr = badgeData.timestamp ? formatTime(badgeData.timestamp) : formatTime(new Date().toISOString());
 
@@ -1214,6 +1240,9 @@ export function renderMutationBadge(badgeData) {
   `;
 
   stream.appendChild(el);
+  if (rawType === "mention") {
+    updateUnreadCoordBadge(true);
+  }
   scrollCoordStreamToBottom();
 }
 
@@ -1295,15 +1324,17 @@ function applyHandoffCardResolvedState(card, sessionStatus) {
   const reopenBtn = card.querySelector(".handoff-reopen-btn");
   if (acceptBtn) {
     acceptBtn.disabled = isResolved;
-    if (normalized === "COMPLETED" || normalized === "ARCHIVED") {
-      acceptBtn.textContent = "Accepted ✓";
-    }
+    acceptBtn.textContent =
+      normalized === "COMPLETED" || normalized === "ARCHIVED"
+        ? "Accepted ✓"
+        : "Accept & Archive";
   }
   if (reopenBtn) {
     reopenBtn.disabled = isResolved;
-    if (normalized === "RUNNING" || normalized === "PAUSED") {
-      reopenBtn.textContent = "Reopened";
-    }
+    reopenBtn.textContent =
+      normalized === "RUNNING" || normalized === "PAUSED"
+        ? "Reopened"
+        : "Reopen…";
   }
   card.classList.toggle("is-resolved", isResolved);
 }
@@ -1499,6 +1530,22 @@ function syncMindDrawerTabs(tabName) {
   });
 }
 
+function syncMindDrawerDmComposer(statusValue) {
+  const isRemoved = String(statusValue || "ACTIVE").toUpperCase() === "REMOVED";
+  const input = document.getElementById("dm-input-text");
+  const sendBtn = document.getElementById("btn-send-dm");
+  if (input) {
+    input.disabled = isRemoved;
+    input.placeholder = isRemoved
+      ? "This seat has been retired — Direct DMs are disabled."
+      : "Message this seat privately (⌘/Ctrl + Enter)…";
+  }
+  if (sendBtn) {
+    sendBtn.disabled = isRemoved;
+    sendBtn.title = isRemoved ? "Cannot DM a retired seat" : "Send Private DM";
+  }
+}
+
 export async function openMindDrawer(seatId, initialTab = "thoughts") {
   if (!seatId) return;
   closeAllPopovers();
@@ -1507,6 +1554,13 @@ export async function openMindDrawer(seatId, initialTab = "thoughts") {
   state.selectedSeatId = seatId;
   state.activeDrawerTab = initialTab || "thoughts";
   selectedPrivateFilePath = null;
+
+  const previewPathEl = document.getElementById("private-preview-path");
+  const previewContentEl = document.getElementById("private-preview-content");
+  if (previewPathEl) previewPathEl.textContent = "Select a file";
+  if (previewContentEl) {
+    previewContentEl.innerHTML = "<code>Select a private scratchpad or log file to inspect.</code>";
+  }
 
   const seat = (state.seats || []).find((s) => s.id === seatId);
   const displayName = seat?.display_name || seatId;
@@ -1522,6 +1576,7 @@ export async function openMindDrawer(seatId, initialTab = "thoughts") {
   if (nameEl) nameEl.textContent = displayName;
   if (detailsEl) detailsEl.textContent = modelText;
 
+  syncMindDrawerDmComposer(seat?.status);
   syncMindDrawerTabs(state.activeDrawerTab);
 
   document.getElementById("mind-drawer-overlay")?.classList.add("open");
@@ -1552,12 +1607,15 @@ export async function refreshMindDrawerContent() {
     if (state.currentSessionId !== sid || state.selectedSeatId !== seatId) return;
 
     // Update header metadata from live endpoint
+    const seat = (state.seats || []).find((s) => s.id === seatId);
+    const provider = mind?.provider || seat?.provider || "";
     const nameEl = document.getElementById("drawer-seat-name");
     const detailsEl = document.getElementById("drawer-seat-details");
     if (nameEl && mind?.display_name) nameEl.textContent = mind.display_name;
     if (detailsEl && mind?.model_id) {
-      detailsEl.textContent = `${seatId} · ${mind.model_id} · ${mind.state || "PARKED"}`;
+      detailsEl.textContent = `${seatId} · ${provider ? `${provider}/` : ""}${mind.model_id} · ${mind.state || "PARKED"}`;
     }
+    syncMindDrawerDmComposer(mind?.status || seat?.status);
 
     // 1. Thoughts
     if (thoughtsEl) {
@@ -1673,6 +1731,13 @@ async function submitSeatDm() {
   const sendBtn = document.getElementById("btn-send-dm");
   if (!sid || !seatId || !input) return;
 
+  const seat = (state.seats || []).find((s) => s.id === seatId);
+  if (String(seat?.status || "").toUpperCase() === "REMOVED") {
+    syncMindDrawerDmComposer("REMOVED");
+    showToast("Cannot send a Direct DM to a retired seat.", "warning");
+    return;
+  }
+
   const content = input.value.trim();
   if (!content) {
     showToast("Enter a private message first.", "warning");
@@ -1688,7 +1753,8 @@ async function submitSeatDm() {
   } catch (err) {
     showToast(`Failed to send DM: ${err.message}`, "error");
   } finally {
-    if (sendBtn) sendBtn.disabled = false;
+    const liveSeat = (state.seats || []).find((s) => s.id === seatId);
+    syncMindDrawerDmComposer(liveSeat?.status);
   }
 }
 
@@ -1874,6 +1940,7 @@ export function openModal(modalId) {
 }
 
 export function closeAllModals() {
+  stopOAuthPolling();
   for (const id of MANAGED_MODALS) {
     document.getElementById(id)?.classList.remove("open");
   }
@@ -1983,4 +2050,250 @@ async function handleReopenCouncil() {
   } finally {
     if (btn) btn.disabled = false;
   }
+}
+
+// ============================================================================
+// OpenAI ChatGPT Subscription OAuth (PKCE) Modal & Status Pill
+// ============================================================================
+
+let oauthPollTimer = null;
+let oauthPendingState = null;
+
+function stopOAuthPolling() {
+  if (oauthPollTimer) {
+    clearInterval(oauthPollTimer);
+    oauthPollTimer = null;
+  }
+}
+
+function setOAuthError(message = "") {
+  const box = document.getElementById("oauth-error-box");
+  if (!box) return;
+  if (message) {
+    box.textContent = message;
+    box.hidden = false;
+  } else {
+    box.textContent = "";
+    box.hidden = true;
+  }
+}
+
+function renderOAuthStatus(status) {
+  const connected = Boolean(status?.connected);
+  const pillDot = document.getElementById("coord-oauth-dot");
+  const pillLabel = document.getElementById("coord-oauth-label");
+  if (pillDot) {
+    pillDot.className = `status-dot ${connected ? "running" : "paused"}`;
+  }
+  if (pillLabel) {
+    pillLabel.textContent = connected
+      ? status.plan_type
+        ? `OpenAI · ${String(status.plan_type).toUpperCase()}`
+        : "OpenAI ✓"
+      : "OpenAI";
+  }
+
+  const dot = document.getElementById("oauth-modal-dot");
+  const headline = document.getElementById("oauth-status-headline");
+  const planBadge = document.getElementById("oauth-plan-badge");
+  const meta = document.getElementById("oauth-status-meta");
+  const btnStart = document.getElementById("btn-oauth-start");
+  const btnImport = document.getElementById("btn-oauth-import-codex");
+  const btnRefresh = document.getElementById("btn-oauth-refresh");
+  const btnDisconnect = document.getElementById("btn-oauth-disconnect");
+  const pendingBox = document.getElementById("oauth-pending-box");
+
+  if (dot) dot.className = `status-dot ${connected ? "running" : "paused"}`;
+  if (headline) headline.textContent = connected ? "Connected to ChatGPT" : "Not connected";
+  if (planBadge) {
+    if (connected && status?.plan_type) {
+      planBadge.textContent = String(status.plan_type).toUpperCase();
+      planBadge.hidden = false;
+    } else {
+      planBadge.hidden = true;
+    }
+  }
+  if (meta) {
+    if (connected) {
+      const parts = [];
+      if (status.email) parts.push(status.email);
+      if (status.account_id) parts.push(`acct ${String(status.account_id).slice(0, 8)}…`);
+      if (typeof status.expires_in_sec === "number") {
+        const mins = Math.round(status.expires_in_sec / 60);
+        parts.push(status.is_expired ? "token expired (auto-refreshes)" : `refreshes in ~${mins}m`);
+      }
+      if (status.source === "codex_import") parts.push("imported from ~/.codex");
+      meta.textContent = parts.length
+        ? parts.join(" · ")
+        : "Subscription OAuth active. Live Codex models are available in Add Seat.";
+    } else {
+      meta.textContent =
+        "Sign in with your ChatGPT Plus, Pro, Team, or Enterprise subscription via PKCE OAuth. Tokens stay strictly local (0600).";
+    }
+  }
+
+  if (btnStart) btnStart.textContent = connected ? "Re-authenticate" : "Sign in with ChatGPT";
+  if (btnImport) btnImport.hidden = !status?.codex_auth_detected;
+  if (btnRefresh) btnRefresh.hidden = !(connected && status?.has_refresh_token);
+  if (btnDisconnect) btnDisconnect.hidden = !connected;
+  if (pendingBox && connected) {
+    pendingBox.hidden = true;
+    stopOAuthPolling();
+    oauthPendingState = null;
+  }
+  if (status?.last_error) {
+    setOAuthError(status.last_error);
+  }
+}
+
+async function reloadModelsCatalogInPlace() {
+  try {
+    const catalog = await api.getModelsCatalog();
+    state.modelsCatalog = catalog.models || [];
+    state.configuredProviders = catalog.configured_providers || {};
+    if (catalog.coordinator) {
+      state.coordinatorInfo = catalog.coordinator;
+      updateCoordinatorIdentityUI();
+    }
+    updateProviderReadinessBanner();
+    const provSel = document.getElementById("hot-add-provider");
+    if (provSel) {
+      syncHotAddModelOptions(provSel.value || "ollama", false);
+    }
+  } catch (err) {
+    console.warn("Could not refresh models catalog after OAuth change:", err);
+  }
+}
+
+export async function refreshOpenAIOAuthStatus() {
+  try {
+    const status = await api.getOpenAIOAuthStatus();
+    renderOAuthStatus(status);
+    return status;
+  } catch (err) {
+    console.warn("Failed to read OpenAI OAuth status:", err);
+    return null;
+  }
+}
+
+function initOpenAIOAuthUI() {
+  const openBtn = document.getElementById("btn-openai-oauth");
+  openBtn?.addEventListener("click", async () => {
+    setOAuthError("");
+    openModal("openai-oauth-modal");
+    await refreshOpenAIOAuthStatus();
+  });
+
+  document.getElementById("openai-oauth-modal")?.querySelectorAll(".modal-close-btn").forEach((b) => {
+    b.addEventListener("click", stopOAuthPolling);
+  });
+
+  document.getElementById("btn-oauth-start")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-oauth-start");
+    setOAuthError("");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api.startOpenAIOAuth();
+      oauthPendingState = res.state || null;
+      const pendingBox = document.getElementById("oauth-pending-box");
+      const linkEl = document.getElementById("oauth-auth-link");
+      if (linkEl && res.auth_url) linkEl.href = res.auth_url;
+      if (pendingBox) pendingBox.hidden = false;
+      if (res.auth_url) {
+        window.open(res.auth_url, "_blank", "noopener,noreferrer");
+      }
+      if (!res.callback_server_active) {
+        showToast("Port 1455 busy — paste the callback URL below to finish sign-in.", "warning", 5000);
+      }
+      stopOAuthPolling();
+      oauthPollTimer = setInterval(async () => {
+        const st = await refreshOpenAIOAuthStatus();
+        if (st?.connected) {
+          stopOAuthPolling();
+          await reloadModelsCatalogInPlace();
+          showToast("Connected to OpenAI ChatGPT subscription", "success");
+        } else if (st?.last_error) {
+          stopOAuthPolling();
+          setOAuthError(st.last_error);
+        }
+      }, 2000);
+    } catch (err) {
+      setOAuthError(err.message || "Failed to start OpenAI OAuth.");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-oauth-complete")?.addEventListener("click", async () => {
+    const input = document.getElementById("oauth-callback-input");
+    const btn = document.getElementById("btn-oauth-complete");
+    const raw = input?.value.trim() || "";
+    if (!raw) {
+      setOAuthError("Paste the callback URL or authorization code first.");
+      return;
+    }
+    setOAuthError("");
+    if (btn) btn.disabled = true;
+    try {
+      const st = await api.completeOpenAIOAuth(raw, oauthPendingState);
+      if (input) input.value = "";
+      renderOAuthStatus(st);
+      await reloadModelsCatalogInPlace();
+      showToast("Connected to OpenAI ChatGPT subscription", "success");
+    } catch (err) {
+      setOAuthError(err.message || "Failed to complete OAuth sign-in.");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-oauth-import-codex")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-oauth-import-codex");
+    setOAuthError("");
+    if (btn) btn.disabled = true;
+    try {
+      const st = await api.importCodexOAuth();
+      renderOAuthStatus(st);
+      await reloadModelsCatalogInPlace();
+      showToast("Imported Codex CLI OAuth credentials", "success");
+    } catch (err) {
+      setOAuthError(err.message || "Failed to import ~/.codex/auth.json.");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-oauth-refresh")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-oauth-refresh");
+    setOAuthError("");
+    if (btn) btn.disabled = true;
+    try {
+      const st = await api.refreshOpenAIOAuth();
+      renderOAuthStatus(st);
+      showToast("OpenAI OAuth token refreshed", "success", 2500);
+    } catch (err) {
+      setOAuthError(err.message || "Token refresh failed.");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-oauth-disconnect")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-oauth-disconnect");
+    setOAuthError("");
+    if (btn) btn.disabled = true;
+    try {
+      const st = await api.disconnectOpenAIOAuth();
+      renderOAuthStatus(st);
+      await reloadModelsCatalogInPlace();
+      showToast("Disconnected OpenAI OAuth", "info");
+    } catch (err) {
+      setOAuthError(err.message || "Failed to disconnect OpenAI OAuth.");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  // Initial lightweight status check for the pill
+  refreshOpenAIOAuthStatus();
 }

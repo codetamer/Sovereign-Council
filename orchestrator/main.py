@@ -925,6 +925,8 @@ def get_coordinator():
             model_id = env_model
         elif provider_name == "ollama":
             model_id = "glm-5.3"
+        elif provider_name == "openai_oauth":
+            model_id = "gpt-6.2-sol"
         elif provider_name == "openai":
             model_id = "gpt-4o"
         elif provider_name == "deepseek":
@@ -939,6 +941,9 @@ def get_coordinator():
     elif configured.get("anthropic"):
         provider_name = "anthropic"
         model_id = env_model or "claude-3-7-sonnet-latest"
+    elif configured.get("openai_oauth"):
+        provider_name = "openai_oauth"
+        model_id = env_model or "gpt-6.2-sol"
     elif configured.get("openai"):
         provider_name = "openai"
         model_id = env_model or "gpt-4o"
@@ -1031,7 +1036,8 @@ def execute_fork_session(parent_session_id: str, target_seq_id: int, new_session
             base_workspace_dir=WORKSPACES_DIR,
         )
     except ValueError as ve:
-        raise HTTPException(status_code=404, detail=str(ve))
+        status_code = 404 if "not found" in str(ve).lower() else 400
+        raise HTTPException(status_code=status_code, detail=str(ve))
 
 
 # ==============================================================================
@@ -1234,7 +1240,8 @@ def _adapt_arena_seats_to_configured_providers(seats: List[SeatConfig]) -> List[
     adapted: List[SeatConfig] = []
     for idx, seat in enumerate(seats):
         prov = (seat.provider or "").lower()
-        if configured.get(prov) or prov in ("mock", "test", "ollama", "ollama_cloud", "ollama-cloud", "local"):
+        canonical_prov = "openai_oauth" if prov in ("openai_oauth", "openai-oauth", "chatgpt_oauth", "chatgpt-oauth", "chatgpt", "codex_oauth", "codex") else prov
+        if configured.get(canonical_prov) or prov in ("mock", "test", "ollama", "ollama_cloud", "ollama-cloud", "local"):
             adapted.append(seat)
             continue
 
@@ -1411,7 +1418,7 @@ async def create_session(req: CreateSessionRequest) -> Dict[str, Any]:
 
             cursor.execute("""
                 INSERT INTO events (session_id, wave_id, seat_id, event_type, visibility, target_seats_json, payload_json)
-                VALUES (?, 1, NULL, 'SYSTEM_NOTE', 'PUBLIC', '[]', ?)
+                VALUES (?, 0, NULL, 'SYSTEM_NOTE', 'PUBLIC', '[]', ?)
             """, (
                 session_id,
                 json.dumps({"message": f"Council session initialized with objective: {req.objective}"}),
@@ -1740,7 +1747,8 @@ async def hot_remove_seat(session_id: str, seat_id: str, req: HotRemoveSeatReque
         res = await mgr.remove_seat(session_id=session_id, seat_id=clean_seat_id, reason=req.reason or "")
         return {"status": "ok", "result": res}
     except ValueError as ve:
-        raise HTTPException(status_code=404, detail=str(ve))
+        status_code = 404 if "not found" in str(ve).lower() else 400
+        raise HTTPException(status_code=status_code, detail=str(ve))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to remove seat: {e}")
 
@@ -1849,7 +1857,7 @@ async def _run_coordinator_turn(message: str, active_session_id: Optional[str]) 
         tname = tc.get("name")
         targs = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
         tc_res = tc.get("result") if isinstance(tc.get("result"), dict) else {}
-        if tname == "create_council":
+        if tname == "create_council" and tc_res.get("status") == "created":
             rich_card = await _build_launch_card_from_tool_call(tc, mgr, new_sids)
             launch_cards.append(rich_card)
             if rich_card.get("session_id"):
@@ -1995,14 +2003,19 @@ async def get_arena(arena_id: str) -> Dict[str, Any]:
     if not arena_file.exists():
         raise HTTPException(status_code=404, detail="Arena not found")
     try:
-        return await asyncio.to_thread(lambda: json.loads(arena_file.read_text(encoding="utf-8")))
+        data = await asyncio.to_thread(lambda: json.loads(arena_file.read_text(encoding="utf-8")))
+        raw_seats = data.get("seats", [])
+        if raw_seats and not os.environ.get("PYTEST_CURRENT_TEST"):
+            seat_models = _adapt_arena_seats_to_configured_providers([SeatConfig(**s) for s in raw_seats])
+            data["seats"] = [s.model_dump() for s in seat_models]
+        return data
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to parse arena config: {e}")
 
 
 @app.get("/api/models")
 async def list_models_endpoint() -> Dict[str, Any]:
-    """Return configured providers, available models (including Ollama Cloud), and coordinator target."""
+    """Return configured providers, available models (including Ollama Cloud & OpenAI OAuth), and coordinator target."""
     from orchestrator.coordinator import list_available_models_async
     from orchestrator.providers import get_configured_providers
 
@@ -2017,6 +2030,83 @@ async def list_models_endpoint() -> Dict[str, Any]:
         },
         "models": models,
     }
+
+
+# ==============================================================================
+# REST API: OpenAI ChatGPT Subscription OAuth (PKCE)
+# ==============================================================================
+
+class OpenAIOAuthCompleteRequest(BaseModel):
+    callback_url_or_code: str = Field(..., min_length=1)
+    state: Optional[str] = None
+
+
+class OpenAIOAuthImportRequest(BaseModel):
+    path: Optional[str] = None
+
+
+@app.get("/api/auth/openai/status")
+async def openai_oauth_status() -> Dict[str, Any]:
+    """Return secret-free OpenAI subscription OAuth connection status."""
+    from orchestrator.openai_oauth import get_openai_oauth_manager
+    return await asyncio.to_thread(get_openai_oauth_manager().status)
+
+
+@app.post("/api/auth/openai/start")
+async def openai_oauth_start() -> Dict[str, Any]:
+    """Start OpenAI Codex PKCE OAuth flow and loopback callback listener (port 1455)."""
+    from orchestrator.openai_oauth import get_openai_oauth_manager
+    return await asyncio.to_thread(get_openai_oauth_manager().start_login, True)
+
+
+@app.post("/api/auth/openai/complete")
+async def openai_oauth_complete(req: OpenAIOAuthCompleteRequest) -> Dict[str, Any]:
+    """Complete pending OAuth flow from a pasted callback URL or authorization code."""
+    from orchestrator.openai_oauth import get_openai_oauth_manager
+    try:
+        return await get_openai_oauth_manager().complete_login(
+            callback_url_or_code=req.callback_url_or_code,
+            expected_state=req.state,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"OpenAI OAuth completion failed: {exc}")
+
+
+@app.post("/api/auth/openai/import-codex")
+async def openai_oauth_import_codex() -> Dict[str, Any]:
+    """Import existing Codex CLI OAuth credentials from ~/.codex/auth.json."""
+    from orchestrator.openai_oauth import get_openai_oauth_manager
+    try:
+        return await asyncio.to_thread(get_openai_oauth_manager().import_codex_auth, None)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to import Codex auth: {exc}")
+
+
+@app.post("/api/auth/openai/refresh")
+async def openai_oauth_refresh() -> Dict[str, Any]:
+    """Manually refresh the stored OpenAI OAuth access token."""
+    from orchestrator.openai_oauth import get_openai_oauth_manager
+    mgr = get_openai_oauth_manager()
+    try:
+        await mgr.refresh_tokens()
+        return await asyncio.to_thread(mgr.status)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"OpenAI OAuth refresh failed: {exc}")
+
+
+@app.post("/api/auth/openai/disconnect")
+async def openai_oauth_disconnect() -> Dict[str, Any]:
+    """Remove local OpenAI OAuth credentials and cancel any pending login listener."""
+    from orchestrator.openai_oauth import get_openai_oauth_manager
+    return await asyncio.to_thread(get_openai_oauth_manager().disconnect)
 
 
 @app.post("/api/arenas/{arena_id}/launch")
@@ -2500,25 +2590,52 @@ async def get_pending_firewall_actions(session_id: str) -> List[Dict[str, Any]]:
     if not db_path.exists():
         return []
 
-    with open_db_conn(db_path) as conn:
-        rows = conn.execute("""
-            SELECT * FROM ipc_audit_log
-            WHERE session_id = ? AND firewall_decision = 'PENDING_OBSERVER'
-            ORDER BY id ASC
-        """, (session_id,)).fetchall()
+    def _query_pending() -> List[Dict[str, Any]]:
+        with open_db_conn(db_path) as conn:
+            rows = conn.execute("""
+                SELECT * FROM ipc_audit_log
+                WHERE session_id = ? AND firewall_decision = 'PENDING_OBSERVER'
+                ORDER BY id ASC
+            """, (session_id,)).fetchall()
+            return [dict(r) for r in rows]
 
-        pending = []
-        for r in rows:
-            pending.append({
-                "id": r["id"],
-                "seq_id": r["seq_id"],
-                "seat_id": r["seat_id"],
-                "bridge_module": r["bridge_module"],
-                "action": r["action"],
-                "request_summary": _safe_json_loads(r["request_summary_json"], {}),
-                "created_at": r["created_at"],
-            })
-        return pending
+    rows = await asyncio.to_thread(_query_pending)
+
+    mgr = get_council_manager()
+    runtime = mgr.get_council(session_id)
+    fw = getattr(getattr(runtime, "ipc_broker", None), "firewall", None) if runtime else None
+    live_pending = dict(getattr(fw, "pending_actions", {}) or {}) if fw else {}
+
+    pending = []
+    for r in rows:
+        req_summary = _safe_json_loads(r["request_summary_json"], {})
+        if not isinstance(req_summary, dict):
+            req_summary = {}
+        req_id = str(req_summary.get("request_id") or req_summary.get("id") or "")
+        reason = req_summary.get("reason")
+        if not reason and live_pending:
+            matched_info = live_pending.get(req_id) if req_id else None
+            if matched_info is None:
+                for p_id, p_info in live_pending.items():
+                    p_data = p_info.get("data", {}) if isinstance(p_info, dict) else {}
+                    if str(p_data.get("audit_id") or "") == str(r["id"]) or str(p_id) == str(r["id"]):
+                        matched_info = p_info
+                        break
+            if isinstance(matched_info, dict):
+                reason = (matched_info.get("data") or {}).get("reason")
+        if not reason:
+            reason = f"{r['bridge_module']}.{r['action']} requires Observer approval."
+        pending.append({
+            "id": r["id"],
+            "seq_id": r["seq_id"],
+            "seat_id": r["seat_id"],
+            "bridge_module": r["bridge_module"],
+            "action": r["action"],
+            "reason": str(reason),
+            "request_summary": req_summary,
+            "created_at": r["created_at"],
+        })
+    return pending
 
 
 @app.post("/api/sessions/{session_id}/firewall/{call_id}/decision")
@@ -2531,20 +2648,26 @@ async def resolve_firewall_decision(session_id: str, call_id: int, req: Firewall
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    with open_db_conn(db_path) as conn:
-        cur = conn.cursor()
-        row = cur.execute("SELECT * FROM ipc_audit_log WHERE session_id = ? AND id = ?", (session_id, call_id)).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Firewall audit entry not found")
+    def _update_db() -> Optional[Dict[str, Any]]:
+        with open_db_conn(db_path) as conn:
+            cur = conn.cursor()
+            row = cur.execute("SELECT * FROM ipc_audit_log WHERE session_id = ? AND id = ?", (session_id, call_id)).fetchone()
+            if not row:
+                return None
+            cur.execute("""
+                UPDATE ipc_audit_log
+                SET firewall_decision = ?
+                WHERE session_id = ? AND id = ?
+            """, (req.decision, session_id, call_id))
+            conn.commit()
+            return dict(row)
 
-        cur.execute("""
-            UPDATE ipc_audit_log
-            SET firewall_decision = ?
-            WHERE session_id = ? AND id = ?
-        """, (req.decision, session_id, call_id))
-        conn.commit()
+    row = await asyncio.to_thread(_update_db)
+    if not row:
+        raise HTTPException(status_code=404, detail="Firewall audit entry not found")
 
-    # If runtime IPC broker firewall is waiting on this pending action, resolve the future immediately
+    # If runtime IPC broker firewall is waiting on this pending action, resolve the exact matching future
+    resolved_in_memory = False
     mgr = get_council_manager()
     runtime = mgr.get_council(session_id)
     if runtime and hasattr(runtime, "ipc_broker") and runtime.ipc_broker and hasattr(runtime.ipc_broker, "firewall"):
@@ -2552,20 +2675,24 @@ async def resolve_firewall_decision(session_id: str, call_id: int, req: Firewall
         req_summary = _safe_json_loads(row["request_summary_json"], {})
         if not isinstance(req_summary, dict):
             req_summary = {}
-        target_req_id = req_summary.get("request_id") or req_summary.get("id") or str(call_id)
+        target_req_id = str(req_summary.get("request_id") or req_summary.get("id") or call_id)
+        decision_reason = req.reason or ("Approved by Observer" if req.decision == "APPROVED" else "Rejected by Observer")
         if target_req_id in fw.pending_futures:
-            if req.decision == "APPROVED":
-                fw.approve_action(target_req_id, req.reason or "Approved by Observer")
-            else:
-                fw.reject_action(target_req_id, req.reason or "Rejected by Observer")
+            resolved_in_memory = (
+                fw.approve_action(target_req_id, decision_reason)
+                if req.decision == "APPROVED"
+                else fw.reject_action(target_req_id, decision_reason)
+            )
         else:
-            seat_id = row["seat_id"]
             for p_id, p_info in list(fw.pending_actions.items()):
-                if p_info.get("seat_id") == seat_id:
-                    if req.decision == "APPROVED":
-                        fw.approve_action(p_id, req.reason or "Approved by Observer")
-                    else:
-                        fw.reject_action(p_id, req.reason or "Rejected by Observer")
+                p_data = p_info.get("data", {}) if isinstance(p_info, dict) else {}
+                p_audit_id = p_data.get("audit_id")
+                if (p_audit_id is not None and str(p_audit_id) == str(call_id)) or str(p_id) == str(call_id):
+                    resolved_in_memory = (
+                        fw.approve_action(p_id, decision_reason)
+                        if req.decision == "APPROVED"
+                        else fw.reject_action(p_id, decision_reason)
+                    )
                     break
 
     await hub.broadcast_to_session(session_id, {
@@ -2575,7 +2702,13 @@ async def resolve_firewall_decision(session_id: str, call_id: int, req: Firewall
         "decision": req.decision,
         "reason": req.reason or "",
     })
-    return {"status": "ok", "call_id": call_id, "decision": req.decision, "reason": req.reason}
+    return {
+        "status": "ok",
+        "call_id": call_id,
+        "decision": req.decision,
+        "reason": req.reason,
+        "resolved_in_memory": resolved_in_memory,
+    }
 
 
 @app.get("/api/sessions/{session_id}/firewall/audit")

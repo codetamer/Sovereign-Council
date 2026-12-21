@@ -119,17 +119,27 @@ function encodePathSegments(filePath) {
 
 // Sessions & Transport
 export const getSessions = () => api("/api/sessions");
-export const getSession = (sid) => api(`/api/sessions/${sid}`);
+export const getSession = (sid) => api(`/api/sessions/${encodeURIComponent(sid)}`);
 export const createSession = (payload) =>
   api("/api/sessions", { method: "POST", body: JSON.stringify(payload) });
-export const pauseSession = (sid) => api(`/api/sessions/${sid}/pause`, { method: "POST" });
-export const resumeSession = (sid) => api(`/api/sessions/${sid}/resume`, { method: "POST" });
-export const stepSession = (sid) => api(`/api/sessions/${sid}/step`, { method: "POST" });
+export const pauseSession = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/pause`, { method: "POST" });
+export const resumeSession = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/resume`, { method: "POST" });
+export const stepSession = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/step`, { method: "POST" });
 export const forkSession = (sid, payload) =>
-  api(`/api/sessions/${sid}/fork`, { method: "POST", body: JSON.stringify(payload) });
+  api(`/api/sessions/${encodeURIComponent(sid)}/fork`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 export const resolveHandoff = (sid, payload) =>
-  api(`/api/sessions/${sid}/handoff/resolve`, { method: "POST", body: JSON.stringify(payload) });
-export const getSessionStats = (sid) => api(`/api/sessions/${sid}/stats`);
+  api(`/api/sessions/${encodeURIComponent(sid)}/handoff/resolve`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+export const getSessionStats = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/stats`);
 
 // Seats, Mind & Private Files
 export const getSeats = (sid, { includeRemoved = true } = {}) =>
@@ -207,24 +217,45 @@ export const getSharedTools = (sid) =>
   api(`/api/sessions/${encodeURIComponent(sid)}/tools`);
 
 // Git Ledger
-export const getGitLog = (sid, limit = 30) => api(`/api/sessions/${sid}/git/log?limit=${limit}`);
+export const getGitLog = (sid, limit = 30) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/git/log?limit=${encodeURIComponent(limit)}`);
 export const getGitDiff = (sid, commitSha) =>
-  api(`/api/sessions/${sid}/git/diff${commitSha ? `?commit_sha=${encodeURIComponent(commitSha)}` : ""}`);
+  api(
+    `/api/sessions/${encodeURIComponent(sid)}/git/diff${commitSha ? `?commit_sha=${encodeURIComponent(commitSha)}` : ""}`
+  );
 
 // IPC Risk Firewall
-export const getPendingFirewall = (sid) => api(`/api/sessions/${sid}/firewall/pending`);
+export const getPendingFirewall = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/firewall/pending`);
 export const getFirewallAudit = (sid, limit = 100) =>
-  api(`/api/sessions/${sid}/firewall/audit?limit=${limit}`);
+  api(`/api/sessions/${encodeURIComponent(sid)}/firewall/audit?limit=${encodeURIComponent(limit)}`);
 export const decideFirewall = (sid, callId, decision, reason = "") =>
-  api(`/api/sessions/${sid}/firewall/${callId}/decision`, {
-    method: "POST",
-    body: JSON.stringify({ decision, reason }),
-  });
+  api(
+    `/api/sessions/${encodeURIComponent(sid)}/firewall/${encodeURIComponent(callId)}/decision`,
+    {
+      method: "POST",
+      body: JSON.stringify({ decision, reason }),
+    }
+  );
 
 // Arenas, Models & Coordinator
 export const getArenas = () => api("/api/arenas");
-export const launchArena = (arenaId) => api(`/api/arenas/${arenaId}/launch`, { method: "POST" });
+export const launchArena = (arenaId) =>
+  api(`/api/arenas/${encodeURIComponent(arenaId)}/launch`, { method: "POST" });
 export const getModelsCatalog = () => api("/api/models");
+export const getOpenAIOAuthStatus = () => api("/api/auth/openai/status");
+export const startOpenAIOAuth = () => api("/api/auth/openai/start", { method: "POST" });
+export const completeOpenAIOAuth = (callbackUrlOrCode, stateToken = null) =>
+  api("/api/auth/openai/complete", {
+    method: "POST",
+    body: JSON.stringify({
+      callback_url_or_code: callbackUrlOrCode,
+      ...(stateToken ? { state: stateToken } : {}),
+    }),
+  });
+export const importCodexOAuth = () => api("/api/auth/openai/import-codex", { method: "POST" });
+export const refreshOpenAIOAuth = () => api("/api/auth/openai/refresh", { method: "POST" });
+export const disconnectOpenAIOAuth = () => api("/api/auth/openai/disconnect", { method: "POST" });
 export const getCoordinatorHistory = () => api("/api/coordinator/history");
 export const sendCoordinatorMessage = (payload) =>
   api("/api/coordinator/message", { method: "POST", body: JSON.stringify(payload) });

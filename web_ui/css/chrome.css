@@ -724,13 +724,17 @@
 
 .coord-thinking-select {
   appearance: none;
-  background: rgba(255, 255, 255, 0.05);
+  -webkit-appearance: none;
+  background-color: rgba(255, 255, 255, 0.05);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6' fill='none'%3E%3Cpath d='M1 1L5 5L9 1' stroke='rgba(235,235,245,0.65)' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 7px center;
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   color: var(--text-primary);
   font-size: 11px;
   font-weight: 500;
-  padding: 3px 8px;
+  padding: 3px 22px 3px 8px;
   cursor: pointer;
   outline: none;
 }
@@ -738,7 +742,7 @@
 .coord-thinking-select:hover,
 .coord-thinking-select:focus {
   border-color: rgba(167, 139, 250, 0.55);
-  background: rgba(255, 255, 255, 0.08);
+  background-color: rgba(255, 255, 255, 0.08);
 }
 
 .coordinator-stream {
@@ -1076,6 +1080,18 @@
   background: var(--accent-blue-tint);
   border-color: rgba(10, 132, 255, 0.25);
   color: #64b5ff;
+}
+
+.coord-mutation-badge.is-mention {
+  background: var(--accent-amber-tint);
+  border-color: rgba(255, 159, 10, 0.28);
+  color: var(--accent-amber);
+}
+
+.coord-mutation-badge.is-dm {
+  background: var(--accent-purple-tint);
+  border-color: rgba(191, 90, 242, 0.28);
+  color: #d78dff;
 }
 
 /* Non-Blocking Assistance Petitions */
@@ -1580,6 +1596,83 @@
   .toolbar-center .segmented-nav {
     margin: 0 auto;
   }
+}
+
+.coord-oauth-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  font-size: 11px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.coord-oauth-btn .status-dot {
+  width: 7px;
+  height: 7px;
+}
+
+.oauth-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.oauth-status-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.oauth-status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.oauth-meta {
+  font-size: 12px;
+  line-height: 1.45;
+  margin: 0;
+}
+
+.oauth-actions-primary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.oauth-pending-box {
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(10, 132, 255, 0.08);
+  border: 1px solid rgba(10, 132, 255, 0.25);
+  font-size: 12px;
+}
+
+.oauth-auth-link {
+  display: inline-block;
+  margin-top: 6px;
+  color: var(--accent, #0a84ff);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.oauth-auth-link:hover {
+  text-decoration: underline;
+}
+
+.oauth-error-box {
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(255, 69, 58, 0.12);
+  border: 1px solid rgba(255, 69, 58, 0.35);
+  color: #ff9f9a;
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 @media (max-width: 640px) {

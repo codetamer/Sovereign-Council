@@ -345,6 +345,9 @@
           ></textarea>
           <button id="btn-send-broadcast" class="btn btn-primary btn-send" type="button">Send</button>
         </div>
+        <div class="composer-target-hint">
+          Non-waking tags: <code>@coordinator</code> routes to the Coordinator control plane; <code>@observer</code> logs an Observer petition without waking council seats.
+        </div>
       </div>
     </section>
 
@@ -574,6 +577,10 @@
         </div>
       </div>
       <div class="coord-header-actions">
+        <button id="btn-openai-oauth" class="btn btn-secondary btn-sm coord-oauth-btn" type="button" title="Connect OpenAI ChatGPT Subscription (OAuth)">
+          <span id="coord-oauth-dot" class="status-dot paused"></span>
+          <span id="coord-oauth-label">OpenAI</span>
+        </button>
         <button id="btn-coord-history-refresh" class="btn btn-icon btn-ghost" type="button" title="Reload History">↻</button>
         <button id="btn-close-coordinator" class="btn btn-icon btn-ghost" type="button" aria-label="Close Coordinator">✕</button>
       </div>
@@ -711,7 +718,8 @@
           <select id="hot-add-provider" class="form-input">
             <option value="ollama">Ollama Cloud / Local</option>
             <option value="anthropic">Anthropic</option>
-            <option value="openai">OpenAI</option>
+            <option value="openai_oauth">OpenAI (ChatGPT OAuth)</option>
+            <option value="openai">OpenAI (API Key)</option>
             <option value="deepseek">DeepSeek</option>
             <option value="gemini">Google Gemini</option>
             <option value="openrouter">OpenRouter</option>
@@ -760,6 +768,47 @@
       <div class="modal-footer">
         <button class="btn btn-secondary modal-close-btn" type="button" data-modal="reopen-council-modal">Cancel</button>
         <button id="btn-confirm-reopen" class="btn btn-warning" type="button">Reopen Council</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="openai-oauth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="openai-oauth-title">
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <h3 id="openai-oauth-title">OpenAI Subscription (OAuth)</h3>
+        <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="openai-oauth-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body oauth-modal-body">
+        <div id="oauth-status-card" class="oauth-status-card">
+          <div class="oauth-status-row">
+            <span id="oauth-modal-dot" class="status-dot paused"></span>
+            <strong id="oauth-status-headline">Not connected</strong>
+            <span id="oauth-plan-badge" class="badge badge-purple" hidden></span>
+          </div>
+          <p id="oauth-status-meta" class="dim oauth-meta">Sign in with your ChatGPT Plus, Pro, Team, or Enterprise subscription via PKCE OAuth. Tokens stay strictly local (<code>0600</code>).</p>
+        </div>
+
+        <div id="oauth-error-box" class="oauth-error-box" hidden></div>
+
+        <div class="oauth-actions-primary">
+          <button id="btn-oauth-start" class="btn btn-primary" type="button">Sign in with ChatGPT</button>
+          <button id="btn-oauth-import-codex" class="btn btn-secondary" type="button" hidden>Import ~/.codex/auth.json</button>
+          <button id="btn-oauth-refresh" class="btn btn-secondary" type="button" hidden>Refresh Token</button>
+          <button id="btn-oauth-disconnect" class="btn btn-danger" type="button" hidden>Disconnect</button>
+        </div>
+
+        <div id="oauth-pending-box" class="oauth-pending-box" hidden>
+          <p class="dim">Browser sign-in opened. Complete login in the new tab—this dialog updates automatically.</p>
+          <a id="oauth-auth-link" class="oauth-auth-link" href="#" target="_blank" rel="noopener noreferrer">Re-open OpenAI sign-in page ↗</a>
+          <div class="form-group" style="margin-top: 10px;">
+            <label for="oauth-callback-input">Headless / manual fallback (paste callback URL or code)</label>
+            <input type="text" id="oauth-callback-input" class="form-input" placeholder="http://localhost:1455/auth/callback?code=…" autocomplete="off" />
+          </div>
+          <button id="btn-oauth-complete" class="btn btn-secondary btn-sm" type="button">Complete Sign-In</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary modal-close-btn" type="button" data-modal="openai-oauth-modal">Done</button>
       </div>
     </div>
   </div>

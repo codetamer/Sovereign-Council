@@ -166,9 +166,12 @@ class HybridSemaphore:
     exclusive drain barrier for uncontended benchmark runs.
     """
     def __init__(self, value: int = 2):
-        self._thread_sem = threading.Semaphore(value)
-        self._exclusive_mutex = threading.Lock()
         self._initial_value = max(1, int(value))
+        self._thread_sem = threading.BoundedSemaphore(self._initial_value)
+        self._cond = threading.Condition()
+        self._permits_avail = self._initial_value
+        self._exclusive_waiting = 0
+        self._exclusive_active = False
 
     async def acquire(self) -> bool:
         loop = asyncio.get_running_loop()
@@ -176,13 +179,27 @@ class HybridSemaphore:
         state = {"cancelled": False, "acquired": False}
 
         def _acquire() -> bool:
-            self._thread_sem.acquire()
-            with state_lock:
-                if state["cancelled"]:
-                    self._thread_sem.release()
-                    return False
-                state["acquired"] = True
-                return True
+            with self._cond:
+                while True:
+                    with state_lock:
+                        if state["cancelled"]:
+                            return False
+                    if (
+                        not self._exclusive_active
+                        and self._exclusive_waiting == 0
+                        and self._permits_avail > 0
+                    ):
+                        self._permits_avail -= 1
+                        self._thread_sem.acquire(blocking=False)
+                        with state_lock:
+                            if state["cancelled"]:
+                                self._thread_sem.release()
+                                self._permits_avail += 1
+                                self._cond.notify_all()
+                                return False
+                            state["acquired"] = True
+                            return True
+                    self._cond.wait(timeout=0.05)
 
         try:
             return await loop.run_in_executor(None, _acquire)
@@ -190,68 +207,79 @@ class HybridSemaphore:
             with state_lock:
                 state["cancelled"] = True
                 if state["acquired"]:
-                    self._thread_sem.release()
+                    with self._cond:
+                        self._thread_sem.release()
+                        self._permits_avail += 1
+                        self._cond.notify_all()
                     state["acquired"] = False
             raise
 
     def release(self) -> None:
-        self._thread_sem.release()
+        with self._cond:
+            self._thread_sem.release()
+            self._permits_avail += 1
+            self._cond.notify_all()
 
     async def acquire_exclusive(self, timeout_sec: float = 90.0) -> bool:
-        """Drain all concurrent slots exclusively for uncontended perf runs."""
+        """Drain all concurrent slots exclusively with writer priority to prevent starvation."""
         loop = asyncio.get_running_loop()
         state_lock = threading.Lock()
-        state = {"cancelled": False, "acquired_mutex": False, "permits": 0}
+        state = {"cancelled": False, "acquired": False}
         deadline = time.monotonic() + max(5.0, float(timeout_sec))
 
         def _acquire_all() -> bool:
-            remaining = max(1.0, deadline - time.monotonic())
-            if not self._exclusive_mutex.acquire(timeout=remaining):
-                raise TimeoutError("Timed out waiting for exclusive perf lock.")
-            with state_lock:
-                if state["cancelled"]:
-                    self._exclusive_mutex.release()
-                    return False
-                state["acquired_mutex"] = True
-
-            try:
-                for _ in range(self._initial_value):
-                    rem = deadline - time.monotonic()
-                    if rem <= 0 or not self._thread_sem.acquire(timeout=rem):
-                        raise TimeoutError("Timed out draining concurrent sandboxes for exclusive_perf.")
-                    with state_lock:
-                        if state["cancelled"]:
-                            self._thread_sem.release()
-                            raise asyncio.CancelledError()
-                        state["permits"] += 1
-                return True
-            except BaseException:
-                with state_lock:
-                    for _ in range(state["permits"]):
-                        self._thread_sem.release()
-                    state["permits"] = 0
-                    if state["acquired_mutex"]:
-                        self._exclusive_mutex.release()
-                        state["acquired_mutex"] = False
-                raise
+            with self._cond:
+                self._exclusive_waiting += 1
+                try:
+                    while True:
+                        with state_lock:
+                            if state["cancelled"]:
+                                return False
+                        if not self._exclusive_active and self._permits_avail == self._initial_value:
+                            for _ in range(self._initial_value):
+                                self._thread_sem.acquire(blocking=False)
+                            self._permits_avail = 0
+                            self._exclusive_active = True
+                            with state_lock:
+                                if state["cancelled"]:
+                                    for _ in range(self._initial_value):
+                                        self._thread_sem.release()
+                                    self._permits_avail = self._initial_value
+                                    self._exclusive_active = False
+                                    self._cond.notify_all()
+                                    return False
+                                state["acquired"] = True
+                                return True
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise TimeoutError("Timed out draining concurrent sandboxes for exclusive_perf.")
+                        self._cond.wait(timeout=min(0.05, rem))
+                finally:
+                    self._exclusive_waiting -= 1
+                    self._cond.notify_all()
 
         try:
             return await loop.run_in_executor(None, _acquire_all)
         except BaseException:
             with state_lock:
                 state["cancelled"] = True
-                for _ in range(state["permits"]):
-                    self._thread_sem.release()
-                state["permits"] = 0
-                if state["acquired_mutex"]:
-                    self._exclusive_mutex.release()
-                    state["acquired_mutex"] = False
+                if state["acquired"]:
+                    with self._cond:
+                        for _ in range(self._initial_value):
+                            self._thread_sem.release()
+                        self._permits_avail = self._initial_value
+                        self._exclusive_active = False
+                        self._cond.notify_all()
+                    state["acquired"] = False
             raise
 
     def release_exclusive(self) -> None:
-        for _ in range(self._initial_value):
-            self._thread_sem.release()
-        self._exclusive_mutex.release()
+        with self._cond:
+            for _ in range(self._initial_value):
+                self._thread_sem.release()
+            self._permits_avail = self._initial_value
+            self._exclusive_active = False
+            self._cond.notify_all()
 
     async def __aenter__(self):
         await self.acquire()
@@ -261,11 +289,8 @@ class HybridSemaphore:
         self.release()
 
     def locked(self) -> bool:
-        acquired = self._thread_sem.acquire(blocking=False)
-        if acquired:
-            self._thread_sem.release()
-            return False
-        return True
+        with self._cond:
+            return self._exclusive_active or self._permits_avail == 0
 
 
 # ==============================================================================
@@ -531,8 +556,8 @@ class SandboxRunner:
             elif os.path.exists(p_str):
                 bwrap_args.extend(["--ro-bind", p_str, p_str])
 
-        # Essential system configs (dynamic linker, alternatives)
-        for p_str in ["/etc/alternatives", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d"]:
+        # Essential system configs (dynamic linker, alternatives, fonts)
+        for p_str in ["/etc/alternatives", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/fonts"]:
             if os.path.exists(p_str):
                 bwrap_args.extend(["--ro-bind", p_str, p_str])
 
@@ -597,9 +622,11 @@ class SandboxRunner:
 
         clean_session = self._validate_identifier(session_id, "session_id")
         clean_seat = self._validate_identifier(seat_id, "seat_id")
-        bwrap_pythonpath = "/opt/pylibs:/opt/bridge_sdk:/workspace/.bridge_stubs:/workspace/shared/tools"
+        py_path_parts = ["/opt/pylibs", "/opt/bridge_sdk", "/workspace/.bridge_stubs"]
         if has_py_packages:
-            bwrap_pythonpath += ":/workspace/py_packages"
+            py_path_parts.append("/workspace/py_packages")
+        py_path_parts.append("/workspace/shared/tools")
+        bwrap_pythonpath = ":".join(py_path_parts)
         sterile_env = {
             "PATH": path_str,
             "PYTHONPATH": bwrap_pythonpath,
@@ -609,6 +636,11 @@ class SandboxRunner:
             "SESSION_ID": clean_session,
             "SEAT_ID": clean_seat,
             "MPLBACKEND": "Agg",
+            "MPLCONFIGDIR": "/tmp/matplotlib",
+            "XDG_CACHE_HOME": "/tmp/.cache",
+            "OPENBLAS_NUM_THREADS": "2",
+            "OMP_NUM_THREADS": "2",
+            "MKL_NUM_THREADS": "2",
             "TERM": "xterm-256color",
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
@@ -709,6 +741,7 @@ class SandboxRunner:
                     timeout_sec=effective_timeout,
                     seq_id=cmd_seq_id,
                     workspace_dir=workspace_dir,
+                    read_only_shared=read_only_shared,
                 )
 
             result.duration_sec = round(time.perf_counter() - start_time, 3)
@@ -882,6 +915,7 @@ class SandboxRunner:
         timeout_sec: float,
         seq_id: int,
         workspace_dir: Optional[Union[str, Path]],
+        read_only_shared: bool = False,
     ) -> ExecutionResult:
         """Graceful fallback runner for environments where bwrap/namespaces are unavailable.
         
@@ -889,10 +923,33 @@ class SandboxRunner:
         - Environmental clearing (--clearenv emulation with only allowed keys)
         - Restricted working directory (shared vs private)
         - Strict timeout enforcement
+        - Fail-closed enforcement when read_only_shared or verification_freeze is active
         """
         session_dir, shared_dir, private_dir, bridge_stubs_dir, sock_path = self.resolve_workspace_dirs(
             session_id=session_id, seat_id=seat_id, workspace_dir=workspace_dir
         )
+
+        # Fail closed when read-only shared or verification freeze is requested:
+        # fallback execution cannot enforce OS-level read-only bind mounts.
+        freeze_shared_ro = self._is_shared_frozen_for_seat(session_dir, seat_id)
+        if read_only_shared or freeze_shared_ro:
+            reason = (
+                "Fallback execution refused (fail-closed): "
+                + ("read_only_shared=True" if read_only_shared else "verification_freeze is enabled")
+                + " requires bubblewrap (bwrap) OS-level read-only isolation."
+            )
+            logger.error(reason)
+            return ExecutionResult(
+                exit_code=1,
+                stdout="",
+                stderr=reason,
+                output=reason,
+                raw_output=reason,
+                total_lines=1,
+                timed_out=False,
+                is_sandboxed=False,
+                command=cmd,
+            )
 
         # Working directory
         cwd = private_dir if cwd_scope == "private" else shared_dir
@@ -910,10 +967,11 @@ class SandboxRunner:
             if resolved_sdk.name == "bridge_sdk":
                 py_parts.append(str(resolved_sdk.parent))
             py_parts.append(str(resolved_sdk))
-        py_parts.extend([str(bridge_stubs_dir), str(shared_dir / "tools")])
+        py_parts.append(str(bridge_stubs_dir))
         py_packages_dir = session_dir / "py_packages"
         if py_packages_dir.is_dir():
             py_parts.append(str(py_packages_dir.resolve()))
+        py_parts.append(str(shared_dir / "tools"))
         python_path = ":".join(py_parts)
 
         clean_session = self._validate_identifier(session_id, "session_id")
@@ -927,6 +985,11 @@ class SandboxRunner:
             "SESSION_ID": clean_session,
             "SEAT_ID": clean_seat,
             "MPLBACKEND": "Agg",
+            "MPLCONFIGDIR": "/tmp/matplotlib",
+            "XDG_CACHE_HOME": "/tmp/.cache",
+            "OPENBLAS_NUM_THREADS": "2",
+            "OMP_NUM_THREADS": "2",
+            "MKL_NUM_THREADS": "2",
             "TERM": "xterm-256color",
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
@@ -1047,6 +1110,10 @@ class SandboxRunner:
                 spillover_path = str(log_file)
             except Exception as e:
                 logger.error(f"Failed to write output spillover log to {log_file}: {e}")
+                try:
+                    log_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
             head_count = min(self.config.truncation_head_lines, total_lines)
             remaining = max(0, total_lines - head_count)
@@ -1055,12 +1122,19 @@ class SandboxRunner:
             head_lines = lines[:head_count]
             tail_lines = lines[-tail_count:] if tail_count > 0 else []
 
-            sandbox_log_path = f"/workspace/private/.logs/{log_filename}"
-            notice = (
-                f"\n... [Output truncated: {total_lines} lines total. "
-                f"Showing first {head_count} and last {tail_count} lines. "
-                f"Full output saved to {sandbox_log_path} (host: {log_file})] ...\n"
-            )
+            if spillover_path is not None:
+                sandbox_log_path = f"/workspace/private/.logs/{log_filename}"
+                notice = (
+                    f"\n... [Output truncated: {total_lines} lines total. "
+                    f"Showing first {head_count} and last {tail_count} lines. "
+                    f"Full output saved to {sandbox_log_path} (host: {log_file})] ...\n"
+                )
+            else:
+                notice = (
+                    f"\n... [Output truncated: {total_lines} lines total. "
+                    f"Showing first {head_count} and last {tail_count} lines. "
+                    f"Spillover save failed.] ...\n"
+                )
 
             displayed_output = "\n".join(head_lines) + "\n" + notice + "\n".join(tail_lines)
 
