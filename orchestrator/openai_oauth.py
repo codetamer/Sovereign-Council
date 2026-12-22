@@ -22,12 +22,14 @@ import hashlib
 import html
 import json
 import logging
+import math
 import os
 import secrets
 import tempfile
 import threading
 import time
 import urllib.parse
+import weakref
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -120,6 +122,32 @@ def decode_jwt_claims(token: str) -> Dict[str, Any]:
         return {}
 
 
+def _is_valid_timestamp(val: Any) -> bool:
+    """Return True only for finite real numeric timestamps (explicitly excluding bool)."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _format_oauth_http_error(prefix: str, resp: httpx.Response) -> str:
+    """Format an OAuth HTTP error using parsed JSON error fields without exposing raw bodies."""
+    detail = ""
+    try:
+        parsed = resp.json()
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            err_desc = parsed.get("error_description")
+            if isinstance(err, dict):
+                err_desc = err_desc or err.get("message")
+                err = err.get("code") or err.get("type")
+            parts = [str(p).strip() for p in (err, err_desc) if p]
+            detail = ": ".join(parts)
+    except Exception:
+        detail = ""
+    if not detail:
+        return f"{prefix} (HTTP {resp.status_code})"
+    clean = " ".join(detail.split())[:200]
+    return f"{prefix} (HTTP {resp.status_code}): {clean}"
+
+
 def extract_account_metadata(
     access_token: str = "",
     id_token: str = "",
@@ -152,7 +180,7 @@ def extract_account_metadata(
     )
     exp_val = acc_claims.get("exp") or id_claims.get("exp")
     expires_at: Optional[float] = None
-    if isinstance(exp_val, (int, float)) and exp_val > 0:
+    if _is_valid_timestamp(exp_val) and float(exp_val) > 0:
         expires_at = float(exp_val)
 
     return {
@@ -292,7 +320,8 @@ class OpenAIOAuthManager:
         self._client_id_override = client_id
         self._http_client_factory = http_client_factory
         self._lock = threading.RLock()
-        self._refresh_locks: Dict[int, asyncio.Lock] = {}
+        self._refresh_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+        self._refresh_thread_lock = threading.Lock()
         self._pending: Optional[PendingOAuthLogin] = None
         self._callback_server: Optional[_ReusableCallbackServer] = None
         self._callback_thread: Optional[threading.Thread] = None
@@ -307,13 +336,18 @@ class OpenAIOAuthManager:
         return self._client_id_override or get_oauth_client_id()
 
     def _get_async_refresh_lock(self) -> asyncio.Lock:
-        loop_id = id(asyncio.get_running_loop())
+        loop = asyncio.get_running_loop()
         with self._lock:
-            lock = self._refresh_locks.get(loop_id)
+            lock = self._refresh_locks.get(loop)
             if lock is None:
                 lock = asyncio.Lock()
-                self._refresh_locks[loop_id] = lock
+                self._refresh_locks[loop] = lock
             return lock
+
+    async def _acquire_refresh_thread_lock(self) -> None:
+        """Acquire cross-loop/cross-thread refresh lock without blocking loop or leaking on cancel."""
+        while not self._refresh_thread_lock.acquire(blocking=False):
+            await asyncio.sleep(0.01)
 
     def _load_credentials(self) -> Optional[Dict[str, Any]]:
         path = self.token_path
@@ -341,6 +375,8 @@ class OpenAIOAuthManager:
         expires_at = creds.get("expires_at")
         if expires_at is None:
             return True
+        if not _is_valid_timestamp(expires_at):
+            return False
         return float(expires_at) > time.time()
 
     def _stop_callback_server(self) -> None:
@@ -381,16 +417,14 @@ class OpenAIOAuthManager:
                 got_state = (params.get("state") or [""])[0].strip()
 
                 if err:
-                    desc = str((params.get("error_description") or [err])[0])
+                    desc = " ".join(str((params.get("error_description") or [err])[0]).split())[:200]
                     manager._record_error(f"OpenAI OAuth declined: {desc}")
                     self._render_html(400, "Sign-In Cancelled", desc, ok=False)
-                    threading.Thread(target=manager._stop_callback_server, daemon=True).start()
                     return
 
                 if not code or not secrets.compare_digest(got_state, expected_state):
                     manager._record_error("OAuth callback state mismatch or missing authorization code.")
                     self._render_html(400, "Verification Failed", "State mismatch or missing code. Please retry sign-in from Sovereign Council.", ok=False)
-                    threading.Thread(target=manager._stop_callback_server, daemon=True).start()
                     return
 
                 try:
@@ -526,23 +560,53 @@ class OpenAIOAuthManager:
             "redirect_uri": pending.redirect_uri,
         }
 
-    def _get_valid_pending(self, state: Optional[str] = None) -> PendingOAuthLogin:
+    def _get_valid_pending(
+        self,
+        state: Optional[str] = None,
+        *,
+        require_state: bool = True,
+        consume: bool = False,
+    ) -> PendingOAuthLogin:
+        expired = False
         with self._lock:
             pending = self._pending
-        if pending is None:
-            raise ValueError("No pending OpenAI OAuth login. Click 'Sign in with ChatGPT' first.")
-        if (time.time() - pending.created_at) > PENDING_LOGIN_TTL_SEC:
-            self._stop_callback_server()
-            with self._lock:
+            if pending is None:
+                raise ValueError("No pending OpenAI OAuth login. Click 'Sign in with ChatGPT' first.")
+            if (time.time() - pending.created_at) > PENDING_LOGIN_TTL_SEC:
                 self._pending = None
-            raise ValueError("Pending OpenAI OAuth login expired. Please start sign-in again.")
-        if state and not secrets.compare_digest(state.strip(), pending.state):
-            raise ValueError("OAuth state mismatch. Please start a fresh sign-in session.")
-        return pending
+                expired = True
+            else:
+                clean_state = (state or "").strip()
+                if require_state:
+                    if not clean_state:
+                        raise ValueError(
+                            "Missing OAuth state parameter. Paste the full callback URL containing `state` "
+                            "(or provide `state` explicitly)."
+                        )
+                    if not secrets.compare_digest(clean_state, pending.state):
+                        raise ValueError("OAuth state mismatch. Please start a fresh sign-in session.")
+                elif clean_state and not secrets.compare_digest(clean_state, pending.state):
+                    raise ValueError("OAuth state mismatch. Please start a fresh sign-in session.")
+                if consume:
+                    self._pending = None
+                return pending
+        if expired:
+            self._stop_callback_server()
+        raise ValueError("Pending OpenAI OAuth login expired. Please start sign-in again.")
 
-    def complete_login_sync(self, code: str, state: Optional[str] = None) -> Dict[str, Any]:
+    def complete_login_sync(
+        self,
+        code: str,
+        state: Optional[str] = None,
+        *,
+        allow_missing_state: bool = False,
+    ) -> Dict[str, Any]:
         """Exchange authorization code synchronously (used by loopback callback thread)."""
-        pending = self._get_valid_pending(state=state)
+        pending = self._get_valid_pending(
+            state=state,
+            require_state=not allow_missing_state,
+            consume=True,
+        )
         payload = self._exchange_code_payload(code, pending)
         with httpx.Client(timeout=20.0) as client:
             resp = client.post(
@@ -551,25 +615,37 @@ class OpenAIOAuthManager:
                 headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
             )
             if resp.status_code != 200:
-                raise RuntimeError(f"OpenAI token exchange failed (HTTP {resp.status_code}): {resp.text[:300]}")
+                raise RuntimeError(_format_oauth_http_error("OpenAI token exchange failed", resp))
             data = resp.json()
 
         creds = self._build_credentials_from_token_response(data, source="oauth_pkce")
         self._save_credentials(creds)
         with self._lock:
-            self._pending = None
             self._last_error = None
         return self.status()
 
-    async def complete_login(self, callback_url_or_code: str, expected_state: Optional[str] = None) -> Dict[str, Any]:
+    async def complete_login(
+        self,
+        callback_url_or_code: str,
+        expected_state: Optional[str] = None,
+        *,
+        allow_missing_state: bool = False,
+    ) -> Dict[str, Any]:
         """Exchange code parsed from a callback URL or raw code asynchronously."""
         code, parsed_state, err_desc = parse_callback_input(callback_url_or_code)
         if err_desc:
-            self._record_error(err_desc)
-            raise ValueError(f"OpenAI OAuth error: {err_desc}")
+            safe_err = " ".join(str(err_desc).split())[:200]
+            self._record_error(safe_err)
+            raise ValueError(f"OpenAI OAuth error: {safe_err}")
 
+        if parsed_state and expected_state and not secrets.compare_digest(parsed_state.strip(), expected_state.strip()):
+            raise ValueError("OAuth state mismatch. Please start a fresh sign-in session.")
         state_to_check = parsed_state or expected_state
-        pending = self._get_valid_pending(state=state_to_check)
+        pending = self._get_valid_pending(
+            state=state_to_check,
+            require_state=not allow_missing_state,
+            consume=True,
+        )
         payload = self._exchange_code_payload(code, pending)
 
         async def _post(client: httpx.AsyncClient) -> Dict[str, Any]:
@@ -579,7 +655,7 @@ class OpenAIOAuthManager:
                 headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
             )
             if resp.status_code != 200:
-                raise RuntimeError(f"OpenAI token exchange failed (HTTP {resp.status_code}): {resp.text[:300]}")
+                raise RuntimeError(_format_oauth_http_error("OpenAI token exchange failed", resp))
             return resp.json()
 
         if self._http_client_factory:
@@ -593,7 +669,6 @@ class OpenAIOAuthManager:
         self._save_credentials(creds)
         self._stop_callback_server()
         with self._lock:
-            self._pending = None
             self._last_error = None
         return self.status()
 
@@ -635,59 +710,78 @@ class OpenAIOAuthManager:
             self._last_error = None
         return self.status()
 
-    async def refresh_tokens(self, client: Optional[httpx.AsyncClient] = None) -> Dict[str, Any]:
+    async def refresh_tokens(
+        self,
+        client: Optional[httpx.AsyncClient] = None,
+        *,
+        force: bool = True,
+        expected_access_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Refresh the stored OAuth access token using `refresh_token`."""
         async with self._get_async_refresh_lock():
-            creds = self._load_credentials()
-            if not creds:
-                raise RuntimeError("OpenAI OAuth is not connected. Sign in with ChatGPT first.")
-            refresh_token = str(creds.get("refresh_token") or "").strip()
-            if not refresh_token:
-                raise RuntimeError("Stored OpenAI OAuth credentials have no refresh_token; please sign in again.")
+            await self._acquire_refresh_thread_lock()
+            try:
+                creds = self._load_credentials()
+                if not creds:
+                    raise RuntimeError("OpenAI OAuth is not connected. Sign in with ChatGPT first.")
 
-            payload = {
-                "grant_type": "refresh_token",
-                "client_id": self.client_id,
-                "refresh_token": refresh_token,
-            }
+                # Double-check inside both locks so concurrent parallel calls share one rotation
+                if expected_access_token is not None and str(creds.get("access_token") or "") != expected_access_token:
+                    return creds
+                if not force:
+                    expires_at = creds.get("expires_at")
+                    if _is_valid_timestamp(expires_at) and (float(expires_at) - time.time()) > TOKEN_REFRESH_MARGIN_SEC:
+                        return creds
 
-            async def _do_post(http_client: httpx.AsyncClient) -> Dict[str, Any]:
-                resp = await http_client.post(
-                    OPENAI_OAUTH_TOKEN_URL,
-                    data=payload,
-                    headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                refresh_token = str(creds.get("refresh_token") or "").strip()
+                if not refresh_token:
+                    raise RuntimeError("Stored OpenAI OAuth credentials have no refresh_token; please sign in again.")
+
+                payload = {
+                    "grant_type": "refresh_token",
+                    "client_id": self.client_id,
+                    "refresh_token": refresh_token,
+                }
+
+                async def _do_post(http_client: httpx.AsyncClient) -> Dict[str, Any]:
+                    resp = await http_client.post(
+                        OPENAI_OAUTH_TOKEN_URL,
+                        data=payload,
+                        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                    )
+                    if resp.status_code != 200:
+                        raise RuntimeError(_format_oauth_http_error("OpenAI OAuth token refresh failed", resp))
+                    return resp.json()
+
+                if client is not None:
+                    data = await _do_post(client)
+                elif self._http_client_factory:
+                    async with self._http_client_factory() as temp_client:
+                        data = await _do_post(temp_client)
+                else:
+                    async with httpx.AsyncClient(timeout=20.0) as temp_client:
+                        data = await _do_post(temp_client)
+
+                new_creds = self._build_credentials_from_token_response(
+                    data,
+                    existing_refresh_token=refresh_token,
+                    source=str(creds.get("source") or "oauth_pkce"),
                 )
-                if resp.status_code != 200:
-                    raise RuntimeError(f"OpenAI OAuth token refresh failed (HTTP {resp.status_code}): {resp.text[:300]}")
-                return resp.json()
+                if not new_creds.get("account_id") and creds.get("account_id"):
+                    new_creds["account_id"] = creds["account_id"]
+                if not new_creds.get("plan_type") and creds.get("plan_type"):
+                    new_creds["plan_type"] = creds["plan_type"]
+                if not new_creds.get("email") and creds.get("email"):
+                    new_creds["email"] = creds["email"]
+                if not new_creds.get("id_token") and creds.get("id_token"):
+                    new_creds["id_token"] = creds["id_token"]
 
-            if client is not None:
-                data = await _do_post(client)
-            elif self._http_client_factory:
-                async with self._http_client_factory() as temp_client:
-                    data = await _do_post(temp_client)
-            else:
-                async with httpx.AsyncClient(timeout=20.0) as temp_client:
-                    data = await _do_post(temp_client)
-
-            new_creds = self._build_credentials_from_token_response(
-                data,
-                existing_refresh_token=refresh_token,
-                source=str(creds.get("source") or "oauth_pkce"),
-            )
-            if not new_creds.get("account_id") and creds.get("account_id"):
-                new_creds["account_id"] = creds["account_id"]
-            if not new_creds.get("plan_type") and creds.get("plan_type"):
-                new_creds["plan_type"] = creds["plan_type"]
-            if not new_creds.get("email") and creds.get("email"):
-                new_creds["email"] = creds["email"]
-            if not new_creds.get("id_token") and creds.get("id_token"):
-                new_creds["id_token"] = creds["id_token"]
-
-            self._save_credentials(new_creds)
-            with self._lock:
-                self._last_error = None
-            return new_creds
+                self._save_credentials(new_creds)
+                with self._lock:
+                    self._last_error = None
+                return new_creds
+            finally:
+                self._refresh_thread_lock.release()
 
     async def get_valid_access_token(
         self,
@@ -704,13 +798,17 @@ class OpenAIOAuthManager:
 
         expires_at = creds.get("expires_at")
         needs_refresh = force_refresh or (
-            isinstance(expires_at, (int, float))
+            _is_valid_timestamp(expires_at)
             and (float(expires_at) - time.time()) <= TOKEN_REFRESH_MARGIN_SEC
         )
         if needs_refresh and creds.get("refresh_token"):
-            creds = await self.refresh_tokens(client=client)
+            creds = await self.refresh_tokens(
+                client=client,
+                force=force_refresh,
+                expected_access_token=str(creds.get("access_token") or "") if force_refresh else None,
+            )
         elif needs_refresh and not creds.get("refresh_token"):
-            if isinstance(expires_at, (int, float)) and float(expires_at) <= time.time():
+            if _is_valid_timestamp(expires_at) and float(expires_at) <= time.time():
                 raise RuntimeError("OpenAI OAuth access token expired and no refresh_token is available. Please sign in again.")
 
         return str(creds["access_token"]), str(creds["account_id"]) if creds.get("account_id") else None
@@ -773,10 +871,12 @@ class OpenAIOAuthManager:
         expires_at = creds.get("expires_at")
         expires_in_sec: Optional[int] = None
         is_expired = False
-        if isinstance(expires_at, (int, float)):
+        if _is_valid_timestamp(expires_at):
             diff = int(float(expires_at) - now)
             expires_in_sec = max(0, diff)
             is_expired = diff <= 0
+        elif expires_at is not None:
+            is_expired = True
 
         connected = bool(creds.get("refresh_token")) or not is_expired
         return {

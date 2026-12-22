@@ -135,15 +135,33 @@ function renderCastingShimmer() {
   stage.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
+function formatLifecycleBadge(record) {
+  const mode = String(record?.lifecycle_mode || "").toLowerCase();
+  if (!mode) return "";
+  const parts = [mode];
+  if (mode === "bounded") {
+    if (record.max_waves) parts.push(`${Number(record.max_waves)}w`);
+    if (record.cycle_budget_usd) parts.push(`${formatCurrency(record.cycle_budget_usd, 2)}/c`);
+  } else if (mode === "continuous") {
+    if (record.max_waves_per_cycle) parts.push(`${Number(record.max_waves_per_cycle)}w/c`);
+    if (record.cycle_budget_usd) parts.push(`${formatCurrency(record.cycle_budget_usd, 2)}/c`);
+  }
+  const badgeClass =
+    mode === "bounded" ? "badge-amber" : mode === "continuous" ? "badge-blue" : "badge-purple";
+  return `<span class="badge ${badgeClass} mono-num">${escapeHtml(parts.join(" · "))}</span>`;
+}
+
 function getStatusPresentation(rawStatus) {
   const status = String(rawStatus || "PAUSED").toUpperCase();
   switch (status) {
     case "RUNNING":
       return { label: "Running", badgeClass: "badge-active", dotClass: "running" };
+    case "QUIET_PARKED":
+      return { label: "Idle & Synced · $0", badgeClass: "badge-quiet", dotClass: "quiet" };
     case "AWAITING_REVIEW":
       return { label: "Review", badgeClass: "badge-review", dotClass: "review" };
     case "CLOSING_WINDOW":
-      return { label: "Closing", badgeClass: "badge-review", dotClass: "review" };
+      return { label: "Review (Legacy)", badgeClass: "badge-review", dotClass: "review" };
     case "COMPLETED":
       return { label: "Completed", badgeClass: "badge-completed", dotClass: "completed" };
     case "TERMINATED":
@@ -213,6 +231,7 @@ function renderBlueprintCard(cardData) {
             <span class="status-dot ${statusMeta.dotClass}"></span>
             <span>${escapeHtml(statusMeta.label)}</span>
           </span>
+          ${formatLifecycleBadge(cardData)}
           <span class="badge badge-dim mono-num">${escapeHtml(formatCurrency(budget, 2))} cap</span>
           ${sessionId ? `<span class="badge badge-dim mono-num">${escapeHtml(sessionId)}</span>` : ""}
         </div>
@@ -370,9 +389,15 @@ async function launchCouncilFromStudio() {
   const budgetVal = Number.isFinite(parsedBudget) && parsedBudget > 0 ? parsedBudget : 10.0;
   const thinkingVal = document.getElementById("studio-thinking-select")?.value || "auto";
   const lifecycleVal = document.getElementById("studio-lifecycle-select")?.value || "";
+  const maxWavesInput = document.getElementById("studio-max-waves-input");
+  const cycleBudgetInput = document.getElementById("studio-cycle-budget-input");
+  const rawMaxWaves = Number.parseInt(maxWavesInput?.value || "", 10);
+  const rawCycleBudget = Number.parseFloat(cycleBudgetInput?.value || "");
   const hasExplicitBudget = /\$\s*\d|\bbudget\s*(?:cap|limit)?\s*[:=]/i.test(rawPrompt);
   const hasExplicitThinking = /\b(?:thinking|reasoning)\s*(?:level|depth)?\s*[:=]/i.test(rawPrompt);
   const hasExplicitLifecycle = /\blifecycle\s*(?:mode)?\s*[:=]/i.test(rawPrompt);
+  const hasExplicitWaves = /\bmax[_\s]*waves\b/i.test(rawPrompt);
+  const hasExplicitCycleBudget = /\bcycle[_\s]*budget\b/i.test(rawPrompt);
   const metaTags = [];
   if (!hasExplicitBudget) metaTags.push(`[Budget Cap: $${budgetVal.toFixed(2)} USD]`);
   if (!hasExplicitThinking && thinkingVal && thinkingVal !== "auto") {
@@ -380,6 +405,16 @@ async function launchCouncilFromStudio() {
   }
   if (!hasExplicitLifecycle && lifecycleVal) {
     metaTags.push(`[Lifecycle Mode: ${lifecycleVal}]`);
+  }
+  if ((lifecycleVal === "bounded" || lifecycleVal === "continuous") && Number.isFinite(rawMaxWaves) && rawMaxWaves >= 1 && !hasExplicitWaves) {
+    metaTags.push(
+      lifecycleVal === "continuous"
+        ? `[Max Waves Per Cycle: ${rawMaxWaves}]`
+        : `[Max Waves: ${rawMaxWaves}]`
+    );
+  }
+  if ((lifecycleVal === "bounded" || lifecycleVal === "continuous") && Number.isFinite(rawCycleBudget) && rawCycleBudget > 0 && !hasExplicitCycleBudget) {
+    metaTags.push(`[Cycle Budget: $${rawCycleBudget.toFixed(2)} USD]`);
   }
   const outboundMessage = metaTags.length
     ? `${rawPrompt}\n\n${metaTags.join(" ")}`
@@ -446,6 +481,8 @@ async function launchCouncilFromStudio() {
         promptInput.value = "";
         autoResizeStudioPrompt(promptInput);
       }
+      if (maxWavesInput) maxWavesInput.value = "";
+      if (cycleBudgetInput) cycleBudgetInput.value = "";
       document.querySelectorAll(".studio-example-chip.is-selected").forEach((chip) => {
         chip.classList.remove("is-selected");
       });
@@ -521,10 +558,12 @@ export function renderStudioSessions() {
       const statusMeta = getStatusPresentation(s.status);
       const seatCount = Number(s.seat_count ?? s.seats?.length ?? 0);
       const spend = formatCurrency(s.total_cost_usd || 0, 2);
+      const eventCount = Number(s.event_count || 0);
       const waveOrEvents =
         s.current_wave || s.wave_id
           ? `Wave #${Number(s.current_wave || s.wave_id)}`
-          : `${Number(s.event_count || 0)} events`;
+          : `${eventCount} ${eventCount === 1 ? "event" : "events"}`;
+      const lifecycleBadge = formatLifecycleBadge(s);
       const isCurrent = state.currentSessionId === s.id;
 
       return `
@@ -542,6 +581,7 @@ export function renderStudioSessions() {
               <span>${escapeHtml(statusMeta.label)}</span>
             </span>
           </div>
+          ${lifecycleBadge ? `<div class="studio-session-meta-row">${lifecycleBadge}</div>` : ""}
           <p class="studio-session-objective">${escapeHtml(s.objective || "No objective specified.")}</p>
           <div class="studio-session-footer">
             <span class="studio-session-stats mono-num">
@@ -615,6 +655,19 @@ export function initStudio() {
   }
 
   architectBtn?.addEventListener("click", launchCouncilFromStudio);
+
+  document.getElementById("studio-lifecycle-select")?.addEventListener("change", (e) => {
+    const mode = e.target.value;
+    const capsRow = document.getElementById("studio-caps-row");
+    const label = document.getElementById("studio-max-waves-label");
+    if (capsRow) {
+      capsRow.hidden = !(mode === "bounded" || mode === "continuous");
+    }
+    if (label) {
+      label.textContent =
+        mode === "continuous" ? "Waves / Cycle (optional)" : "Max Waves (optional)";
+    }
+  });
 
   arenasBtn?.addEventListener("click", () => {
     clearStudioAutoEnterTimer();

@@ -27,6 +27,7 @@ import mimetypes
 import os
 import random
 import re
+import stat
 import threading
 import time
 import urllib.parse
@@ -46,8 +47,20 @@ _OLLAMA_KEY_LOCK = threading.Lock()
 _OLLAMA_MODELS_CACHE: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
 _OLLAMA_MODELS_CACHE_LOCK = threading.Lock()
 _OLLAMA_REFRESH_TASK: Optional[asyncio.Task] = None
-_REVOKED_KEYS: set[Tuple[str, str]] = set()
+_REVOKED_KEY_TTL_SEC = 300.0
+_REVOKED_KEYS: Dict[Tuple[str, str], float] = {}
 _REVOKED_KEYS_LOCK = threading.Lock()
+_CODEX_SSE_MAX_LINES = 50_000
+_CODEX_SSE_MAX_BYTES = 16 * 1024 * 1024
+_MAX_VISION_IMAGE_BYTES = 5 * 1024 * 1024
+_ALLOWED_VISION_MIMES: Dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+DEFAULT_VISION_WORKSPACE_ROOT = BASE_DIR / "workspaces"
 _SHARED_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
 _CLIENT_POOL_LOCK = threading.Lock()
 
@@ -495,6 +508,7 @@ PRICING_TABLE_PER_MILLION: Dict[str, Tuple[float, float, float]] = {
     "claude-3-5-haiku": (0.80, 0.08, 4.00),
     "claude-3-opus": (15.00, 1.50, 75.00),
     "gpt-5": (1.25, 0.125, 10.00),
+    "gpt-5.1-codex-mini": (0.25, 0.025, 2.00),
     "gpt-5-mini": (0.25, 0.025, 2.00),
     "gpt-5-nano": (0.05, 0.005, 0.40),
     "gpt-4.1": (2.00, 0.50, 8.00),
@@ -507,6 +521,9 @@ PRICING_TABLE_PER_MILLION: Dict[str, Tuple[float, float, float]] = {
     "o3": (2.00, 0.50, 8.00),
     "o3-mini": (1.10, 0.55, 4.40),
     "o4-mini": (1.10, 0.275, 4.40),
+    "deepseek-v4-pro": (0.55, 0.14, 2.19),
+    "deepseek-v4.1-flash": (0.27, 0.07, 1.10),
+    "deepseek-v4": (0.27, 0.07, 1.10),
     "deepseek-v3": (0.27, 0.07, 1.10),
     "deepseek-chat": (0.27, 0.07, 1.10),
     "deepseek-reasoner": (0.55, 0.14, 2.19),
@@ -577,20 +594,102 @@ def calculate_cost_usd(
 # Vision Helpers
 # ---------------------------------------------------------------------------
 
-def encode_image_file_to_base64(path: Union[str, Path]) -> Tuple[str, str]:
-    """Read local image file and return (mime_type, base64_str)."""
-    p = Path(path)
-    if not p.is_file():
-        raise FileNotFoundError(f"Image not found at {path}")
+def _resolve_effective_thinking_level(config: Dict[str, Any]) -> str:
+    """Resolve thinking level with `thinking_level` overriding legacy `reasoning_effort`.
 
-    mime, _ = mimetypes.guess_type(str(p))
-    if not mime:
-        mime = "image/png"
+    Ignores None and blank string values so unset keys never shadow the fallback field.
+    """
+    cfg = config or {}
+    raw_tl = cfg.get("thinking_level")
+    if raw_tl is not None and str(raw_tl).strip():
+        return normalize_thinking_level(raw_tl, default="auto")
+    raw_re = cfg.get("reasoning_effort")
+    if raw_re is not None and str(raw_re).strip():
+        return normalize_thinking_level(raw_re, default="auto")
+    return "auto"
 
-    with open(p, "rb") as f:
-        b64_data = base64.b64encode(f.read()).decode("utf-8")
 
-    return mime, b64_data
+def _get_model_max_output_tokens(model_id: str) -> Optional[int]:
+    """Return known hard output token ceiling for models with lower limits."""
+    bare = (model_id or "").strip().lower().split("/")[-1].split(":")[0]
+    if not bare:
+        return None
+    if re.match(r"^claude-3-5-sonnet-20240620(?:$|-)", bare):
+        return 4096
+    if re.match(r"^claude-3-5-(?:sonnet|haiku)(?:$|-)", bare):
+        return 8192
+    if re.match(r"^claude-3-(?:opus|sonnet|haiku)(?:$|-)", bare):
+        return 4096
+    if re.match(r"^deepseek-chat(?:$|-)", bare) or re.match(r"^deepseek-v3(?:$|-|\.)", bare):
+        return 8192
+    if re.match(r"^gpt-4o(?:-mini)?(?:$|-)", bare):
+        return 16384
+    if re.match(r"^gpt-4-(?:turbo|0125|1106)(?:$|-)", bare) or bare == "gpt-4":
+        return 4096
+    return None
+
+
+def _resolve_allowed_image_path(
+    path: Union[str, Path],
+    allowed_root: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """Resolve a local image path strictly inside `allowed_root` with MIME/extension allowlist."""
+    raw = str(path)
+    if not raw or "\x00" in raw or len(raw) >= 4096:
+        return None
+    root_base = Path(allowed_root) if allowed_root is not None else DEFAULT_VISION_WORKSPACE_ROOT
+    try:
+        root_resolved = root_base.resolve(strict=False)
+        p = Path(raw)
+        resolved = p.resolve(strict=False) if p.is_absolute() else (root_resolved / p).resolve(strict=False)
+        rel = resolved.relative_to(root_resolved)
+    except (OSError, ValueError):
+        return None
+
+    if any(part == ".auth" for part in rel.parts):
+        return None
+    if resolved.suffix.lower() not in _ALLOWED_VISION_MIMES:
+        return None
+    return resolved
+
+
+def encode_image_file_to_base64(
+    path: Union[str, Path],
+    *,
+    allowed_root: Optional[Union[str, Path]] = None,
+    max_bytes: int = _MAX_VISION_IMAGE_BYTES,
+) -> Tuple[str, str]:
+    """Read a workspace-confined local image file and return (mime_type, base64_str)."""
+    resolved = _resolve_allowed_image_path(path, allowed_root=allowed_root)
+    if resolved is None:
+        raise ValueError(f"Image path is outside the allowed workspace root or has an unsupported type: {path}")
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(resolved), open_flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Image not found at {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Refusing to open image path {path}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Image path is not a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"Image exceeds maximum allowed size ({max_bytes} bytes): {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(raw) > max_bytes:
+        raise ValueError(f"Image exceeds maximum allowed size ({max_bytes} bytes): {path}")
+
+    mime = _ALLOWED_VISION_MIMES[resolved.suffix.lower()]
+    return mime, base64.b64encode(raw).decode("ascii")
 
 
 # ---------------------------------------------------------------------------
@@ -622,9 +721,15 @@ class ProviderAdapter:
 class AnthropicAdapter(ProviderAdapter):
     """Adapter for Anthropic Messages API with prompt caching and thinking support."""
 
-    def __init__(self, api_key: Optional[str] = None, client: Optional[httpx.AsyncClient] = None):
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        client: Optional[httpx.AsyncClient] = None,
+        allowed_image_root: Optional[Union[str, Path]] = None,
+    ):
         self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
         self._client = client
+        self._allowed_image_root = allowed_image_root
 
     async def generate(
         self,
@@ -691,7 +796,10 @@ class AnthropicAdapter(ProviderAdapter):
                             if "source" in b:
                                 anth_blocks.append(b)
                             elif "path" in b:
-                                mime, b64 = encode_image_file_to_base64(b["path"])
+                                mime, b64 = encode_image_file_to_base64(
+                                    b["path"],
+                                    allowed_root=self._allowed_image_root,
+                                )
                                 anth_blocks.append({
                                     "type": "image",
                                     "source": {
@@ -736,27 +844,40 @@ class AnthropicAdapter(ProviderAdapter):
                                             "text": f"[Omitted non-base64 data URI ({media_type or 'unknown'})]",
                                         })
                             else:
-                                is_local_file = False
-                                if url_str and len(url_str) < 4096 and not url_str.startswith(("http://", "https://")):
-                                    try:
-                                        is_local_file = Path(url_str).is_file()
-                                    except OSError:
-                                        is_local_file = False
-                                if is_local_file:
-                                    mime, b64 = encode_image_file_to_base64(url_str)
-                                    anth_blocks.append({
-                                        "type": "image",
-                                        "source": {
-                                            "type": "base64",
-                                            "media_type": mime,
-                                            "data": b64,
-                                        },
-                                    })
-                                else:
+                                if url_str.startswith(("http://", "https://")):
                                     anth_blocks.append({
                                         "type": "text",
-                                        "text": f"[Image URL: {url_str}]" if url_str else "[Image]",
+                                        "text": f"[Image URL: {url_str}]",
                                     })
+                                else:
+                                    allowed_local = _resolve_allowed_image_path(
+                                        url_str,
+                                        allowed_root=self._allowed_image_root,
+                                    )
+                                    is_local_file = False
+                                    if allowed_local is not None:
+                                        try:
+                                            is_local_file = allowed_local.is_file()
+                                        except OSError:
+                                            is_local_file = False
+                                    if is_local_file and allowed_local is not None:
+                                        mime, b64 = encode_image_file_to_base64(
+                                            allowed_local,
+                                            allowed_root=self._allowed_image_root,
+                                        )
+                                        anth_blocks.append({
+                                            "type": "image",
+                                            "source": {
+                                                "type": "base64",
+                                                "media_type": mime,
+                                                "data": b64,
+                                            },
+                                        })
+                                    else:
+                                        anth_blocks.append({
+                                            "type": "text",
+                                            "text": "[Omitted disallowed local image path]" if url_str else "[Image]",
+                                        })
                         else:
                             anth_blocks.append(b)
                     else:
@@ -797,10 +918,13 @@ class AnthropicAdapter(ProviderAdapter):
         anthropic_messages = merged_messages
 
         # Format request payload
-        thinking_level = normalize_thinking_level(config.get("thinking_level"))
+        thinking_level = _resolve_effective_thinking_level(config)
         anthropic_budgets = {"low": 2048, "medium": 6144, "high": 12288, "xhigh": 20480}
+        model_max_cap = _get_model_max_output_tokens(model_id)
         default_max_tok = 24576 if thinking_level in ("high", "xhigh") else 16384
         max_tokens = int(config.get("max_tokens") or default_max_tok)
+        if model_max_cap is not None:
+            max_tokens = min(max_tokens, model_max_cap)
         temperature = config.get("temperature", 0.7)
 
         payload: Dict[str, Any] = {
@@ -812,8 +936,12 @@ class AnthropicAdapter(ProviderAdapter):
         }
         if thinking_level in anthropic_budgets:
             budget_tok = max(1024, int(config.get("thinking_budget_tokens") or anthropic_budgets[thinking_level]))
+            if model_max_cap is not None:
+                budget_tok = min(budget_tok, max(1024, model_max_cap - 1024))
+                payload["max_tokens"] = min(model_max_cap, max(max_tokens, budget_tok + 1024))
+            else:
+                payload["max_tokens"] = max(max_tokens, budget_tok + 4096)
             payload["thinking"] = {"type": "enabled", "budget_tokens": budget_tok}
-            payload["max_tokens"] = max(max_tokens, budget_tok + 4096)
             payload["temperature"] = 1.0  # Required by Anthropic Messages API when thinking is enabled
         elif thinking_level == "off":
             payload["thinking"] = {"type": "disabled"}
@@ -914,6 +1042,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         default_headers: Optional[Dict[str, str]] = None,
         client: Optional[httpx.AsyncClient] = None,
         provider_name: str = "openai",
+        allowed_image_root: Optional[Union[str, Path]] = None,
     ):
         self.base_url = base_url.rstrip("/")
         resolved_keys = [k.strip() for k in (api_keys or []) if k and k.strip()]
@@ -923,6 +1052,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         self.default_headers = default_headers or {}
         self._client = client
         self.provider_name = provider_name
+        self._allowed_image_root = allowed_image_root
 
     def _next_api_key_sequence(self) -> List[str]:
         """Return ordered API keys for round-robin load sharing and failover."""
@@ -933,7 +1063,11 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             start = _OLLAMA_KEY_COUNTER % len(self.api_keys)
             _OLLAMA_KEY_COUNTER += 1
         rotated = self.api_keys[start:] + self.api_keys[:start]
+        now = time.monotonic()
         with _REVOKED_KEYS_LOCK:
+            expired = [pair for pair, ts in _REVOKED_KEYS.items() if (now - ts) >= _REVOKED_KEY_TTL_SEC]
+            for pair in expired:
+                del _REVOKED_KEYS[pair]
             revoked_snapshot = {k for (ep, k) in _REVOKED_KEYS if ep == self.base_url}
         if not revoked_snapshot:
             return rotated
@@ -978,7 +1112,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                                     "image_url": img_obj,
                                 })
                             elif "path" in b:
-                                mime, b64 = encode_image_file_to_base64(b["path"])
+                                mime, b64 = encode_image_file_to_base64(
+                                    b["path"],
+                                    allowed_root=self._allowed_image_root,
+                                )
                                 img_obj = {"url": f"data:{mime};base64,{b64}"}
                                 if detail in ("low", "high", "auto"):
                                     img_obj["detail"] = detail
@@ -991,21 +1128,39 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                         elif btype == "image_url":
                             url_val = b.get("image_url", {})
                             url_str = url_val.get("url", "") if isinstance(url_val, dict) else str(url_val)
-                            is_local_file = False
-                            if url_str and len(url_str) < 4096 and not url_str.startswith(("http://", "https://", "data:")):
-                                try:
-                                    is_local_file = Path(url_str).is_file()
-                                except OSError:
-                                    is_local_file = False
-                            if is_local_file:
-                                mime, b64 = encode_image_file_to_base64(url_str)
-                                detail = url_val.get("detail", "auto") if isinstance(url_val, dict) else "auto"
+                            if url_str.startswith(("http://", "https://", "data:image/")):
+                                openai_blocks.append(b)
+                            elif url_str.startswith("data:"):
                                 openai_blocks.append({
-                                    "type": "image_url",
-                                    "image_url": {"url": f"data:{mime};base64,{b64}", "detail": detail},
+                                    "type": "text",
+                                    "text": "[Omitted non-image data URI]",
                                 })
                             else:
-                                openai_blocks.append(b)
+                                allowed_local = _resolve_allowed_image_path(
+                                    url_str,
+                                    allowed_root=self._allowed_image_root,
+                                )
+                                is_local_file = False
+                                if allowed_local is not None:
+                                    try:
+                                        is_local_file = allowed_local.is_file()
+                                    except OSError:
+                                        is_local_file = False
+                                if is_local_file and allowed_local is not None:
+                                    mime, b64 = encode_image_file_to_base64(
+                                        allowed_local,
+                                        allowed_root=self._allowed_image_root,
+                                    )
+                                    detail = url_val.get("detail", "auto") if isinstance(url_val, dict) else "auto"
+                                    openai_blocks.append({
+                                        "type": "image_url",
+                                        "image_url": {"url": f"data:{mime};base64,{b64}", "detail": detail},
+                                    })
+                                else:
+                                    openai_blocks.append({
+                                        "type": "text",
+                                        "text": "[Omitted disallowed local image path]" if url_str else "[Image]",
+                                    })
                         else:
                             openai_blocks.append(b)
                     else:
@@ -1014,9 +1169,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             else:
                 formatted_messages.append({"role": m["role"], "content": content})
 
-        thinking_level = normalize_thinking_level(
-            config.get("thinking_level") if "thinking_level" in config else config.get("reasoning_effort")
-        )
+        thinking_level = _resolve_effective_thinking_level(config)
+        model_max_cap = _get_model_max_output_tokens(model_id)
         default_max_tok = 32768 if thinking_level == "xhigh" else (24576 if thinking_level == "high" else 16384)
         payload: Dict[str, Any] = {
             "model": model_id,
@@ -1024,7 +1178,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         }
         if not self._is_reasoning_model_without_temp_max_tokens(model_id):
             payload["temperature"] = config.get("temperature", 0.7)
-            payload["max_tokens"] = int(config.get("max_tokens") or default_max_tok)
+            req_max_tok = int(config.get("max_tokens") or default_max_tok)
+            if model_max_cap is not None:
+                req_max_tok = min(req_max_tok, model_max_cap)
+            payload["max_tokens"] = req_max_tok
         elif "max_completion_tokens" in config:
             payload["max_completion_tokens"] = config["max_completion_tokens"]
 
@@ -1060,6 +1217,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                         try:
                             resp = await client.post(endpoint, headers=headers, json=active_payload)
                             resp.raise_for_status()
+                            if candidate_key:
+                                with _REVOKED_KEYS_LOCK:
+                                    _REVOKED_KEYS.pop((self.base_url, candidate_key), None)
                             return resp.json()
                         except httpx.HTTPStatusError as exc:
                             # Gracefully fall back in a loop: xhigh -> high -> pop("reasoning_effort")
@@ -1079,7 +1239,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     last_err = exc
                     if exc.response.status_code == 401 and candidate_key:
                         with _REVOKED_KEYS_LOCK:
-                            _REVOKED_KEYS.add((self.base_url, candidate_key))
+                            _REVOKED_KEYS[(self.base_url, candidate_key)] = time.monotonic()
                     # Fail over immediately to next rotated key on quota/auth errors before outer backoff
                     if exc.response.status_code in (401, 403, 429) and idx + 1 < len(key_sequence):
                         logger.warning(
@@ -1347,11 +1507,12 @@ def parse_codex_sse_lines(lines: List[str]) -> LLMResponse:
     cached_tokens = 0
     output_tokens = 0
     finish_reason: Optional[str] = None
+    saw_terminal_event = False
     last_event_payload: Dict[str, Any] = {}
     current_event_name: str = ""
 
     def _handle_event(event_name: str, payload: Dict[str, Any]) -> None:
-        nonlocal input_tokens, cached_tokens, output_tokens, finish_reason, last_event_payload
+        nonlocal input_tokens, cached_tokens, output_tokens, finish_reason, saw_terminal_event, last_event_payload
         last_event_payload = payload
         etype = str(payload.get("type") or event_name or "").strip()
 
@@ -1426,6 +1587,7 @@ def parse_codex_sse_lines(lines: List[str]) -> LLMResponse:
             return
 
         if etype in ("response.completed", "response.done"):
+            saw_terminal_event = True
             resp_obj = payload.get("response") if isinstance(payload.get("response"), dict) else payload
             usage = resp_obj.get("usage") if isinstance(resp_obj.get("usage"), dict) else {}
             if usage:
@@ -1433,12 +1595,6 @@ def parse_codex_sse_lines(lines: List[str]) -> LLMResponse:
                 output_tokens = int(usage.get("output_tokens") or 0)
                 in_details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
                 cached_tokens = int(in_details.get("cached_tokens") or usage.get("cached_tokens") or 0)
-
-            status = str(resp_obj.get("status") or "").lower()
-            if status == "incomplete":
-                finish_reason = "length"
-            elif status == "completed":
-                finish_reason = "tool_calls" if tool_calls else "stop"
 
             # Fallback extraction if no output_item.done events were seen
             for item in resp_obj.get("output") or []:
@@ -1463,7 +1619,23 @@ def parse_codex_sse_lines(lines: List[str]) -> LLMResponse:
                         if isinstance(s, dict) and s.get("text"):
                             done_thought_parts.append(str(s["text"]))
 
-    for raw_line in lines:
+            status = str(resp_obj.get("status") or "").lower()
+            if status in ("failed", "cancelled"):
+                err_obj = resp_obj.get("error")
+                msg = err_obj.get("message") if isinstance(err_obj, dict) else (err_obj or f"status={status}")
+                raise RuntimeError(f"OpenAI Codex stream error: {msg}")
+            if status == "incomplete":
+                finish_reason = "length"
+            elif status == "completed":
+                finish_reason = "tool_calls" if tool_calls else "stop"
+
+    total_sse_bytes = 0
+    for line_idx, raw_line in enumerate(lines, start=1):
+        total_sse_bytes += len(raw_line.encode("utf-8", errors="replace")) + 1
+        if line_idx > _CODEX_SSE_MAX_LINES or total_sse_bytes > _CODEX_SSE_MAX_BYTES:
+            raise RuntimeError(
+                f"OpenAI Codex SSE stream exceeded safety limit ({line_idx} lines, {total_sse_bytes} bytes)."
+            )
         line = raw_line.strip()
         if not line:
             current_event_name = ""
@@ -1481,6 +1653,11 @@ def parse_codex_sse_lines(lines: List[str]) -> LLMResponse:
                 continue
             if isinstance(parsed, dict):
                 _handle_event(current_event_name, parsed)
+
+    if not saw_terminal_event:
+        raise RuntimeError(
+            "OpenAI Codex SSE stream truncated before receiving response.completed/failed/error."
+        )
 
     # Flush any partial streamed function calls that lacked an output_item.done event
     for item_id, (call_id, name) in partial_fn_meta.items():
@@ -1526,12 +1703,7 @@ class OpenAICodexOAuthAdapter(ProviderAdapter):
 
     @staticmethod
     def _resolve_reasoning_effort(config: Dict[str, Any]) -> Optional[str]:
-        raw_tl = config.get("thinking_level")
-        raw_re = config.get("reasoning_effort")
-        if raw_re is not None and str(raw_re).strip():
-            level = normalize_thinking_level(raw_re, default="auto")
-        else:
-            level = normalize_thinking_level(raw_tl, default="auto")
+        level = _resolve_effective_thinking_level(config)
         if level in ("off", "auto"):
             return None
         if level in ("low", "medium", "high", "xhigh"):
@@ -1631,15 +1803,30 @@ class OpenAICodexOAuthAdapter(ProviderAdapter):
 
                     content_type = (resp.headers.get("content-type") or "").lower()
                     if "text/event-stream" not in content_type:
-                        raw_body = await resp.aread()
-                        body_text = raw_body.decode("utf-8", errors="replace")
+                        body_chunks: List[bytes] = []
+                        body_bytes = 0
+                        async for chunk in resp.aiter_bytes():
+                            body_bytes += len(chunk)
+                            if body_bytes > _CODEX_SSE_MAX_BYTES:
+                                raise RuntimeError(
+                                    f"OpenAI Codex response exceeded safety limit ({body_bytes} bytes)."
+                                )
+                            body_chunks.append(chunk)
+                        body_text = b"".join(body_chunks).decode("utf-8", errors="replace")
                         if "data:" in body_text:
                             return parse_codex_sse_lines(body_text.splitlines())
                         data = json.loads(body_text)
                         return parse_codex_sse_lines([f"data: {json.dumps({'type': 'response.completed', 'response': data})}"])
 
                     sse_lines: List[str] = []
+                    sse_bytes = 0
                     async for line in resp.aiter_lines():
+                        sse_bytes += len(line.encode("utf-8", errors="replace")) + 1
+                        if len(sse_lines) >= _CODEX_SSE_MAX_LINES or sse_bytes > _CODEX_SSE_MAX_BYTES:
+                            raise RuntimeError(
+                                f"OpenAI Codex SSE stream exceeded safety limit "
+                                f"({len(sse_lines)} lines, {sse_bytes} bytes)."
+                            )
                         sse_lines.append(line)
                     return parse_codex_sse_lines(sse_lines)
 
@@ -1751,12 +1938,17 @@ def get_provider_adapter(
     provider_name: str,
     api_key: Optional[str] = None,
     client: Optional[httpx.AsyncClient] = None,
+    allowed_image_root: Optional[Union[str, Path]] = None,
 ) -> ProviderAdapter:
     """Instantiate and return the appropriate provider adapter."""
     p = provider_name.lower()
 
     if p == "anthropic":
-        return AnthropicAdapter(api_key=api_key, client=client)
+        return AnthropicAdapter(
+            api_key=api_key,
+            client=client,
+            allowed_image_root=allowed_image_root,
+        )
 
     elif p in ("openai_oauth", "openai-oauth", "chatgpt_oauth", "chatgpt-oauth", "chatgpt", "codex_oauth", "codex"):
         return OpenAICodexOAuthAdapter(client=client)
@@ -1767,6 +1959,7 @@ def get_provider_adapter(
             api_key=api_key or os.environ.get("OPENAI_API_KEY"),
             client=client,
             provider_name="openai",
+            allowed_image_root=allowed_image_root,
         )
 
     elif p == "deepseek":
@@ -1775,6 +1968,7 @@ def get_provider_adapter(
             api_key=api_key or os.environ.get("DEEPSEEK_API_KEY"),
             client=client,
             provider_name="deepseek",
+            allowed_image_root=allowed_image_root,
         )
 
     elif p == "openrouter":
@@ -1787,6 +1981,7 @@ def get_provider_adapter(
             },
             client=client,
             provider_name="openrouter",
+            allowed_image_root=allowed_image_root,
         )
 
     elif p == "gemini":
@@ -1797,6 +1992,7 @@ def get_provider_adapter(
             api_key=gemini_key,
             client=client,
             provider_name="gemini",
+            allowed_image_root=allowed_image_root,
         )
 
     elif p in ("ollama", "ollama_cloud", "ollama-cloud", "local"):
@@ -1809,6 +2005,7 @@ def get_provider_adapter(
             api_keys=ollama_keys or ["ollama"],
             client=client,
             provider_name="ollama" if p != "local" else "local",
+            allowed_image_root=allowed_image_root,
         )
 
     elif p in ("mock", "test"):
@@ -1821,4 +2018,5 @@ def get_provider_adapter(
             api_key=api_key,
             client=client,
             provider_name=provider_name,
+            allowed_image_root=allowed_image_root,
         )

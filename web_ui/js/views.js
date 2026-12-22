@@ -278,6 +278,32 @@ function hideNodeTooltip() {
 // Timeline Replay Controls
 // ============================================================================
 
+function getReplayBounds() {
+  const events = state.events || [];
+  const seqSet = new Set();
+  for (const ev of events) {
+    const s = Number(ev?.seq_id || 0);
+    if (s > 0) seqSet.add(s);
+  }
+  if (seqSet.size > 0) {
+    const seqList = Array.from(seqSet).sort((a, b) => a - b);
+    return { events, maxSeq: seqList[seqList.length - 1], seqList, usesSeqIds: true };
+  }
+  const len = events.length;
+  const seqList = Array.from({ length: len }, (_, i) => i + 1);
+  return { events, maxSeq: len, seqList, usesSeqIds: false };
+}
+
+function getReplaySlice() {
+  const { events, usesSeqIds } = getReplayBounds();
+  const limit = Math.max(0, Number(state.replaySeq) || 0);
+  if (limit === 0) return [];
+  if (usesSeqIds) {
+    return events.filter((ev) => Number(ev?.seq_id || 0) <= limit);
+  }
+  return events.slice(0, Math.min(events.length, limit));
+}
+
 function setupTimelineControls() {
   const playBtn = document.getElementById("btn-replay-play");
   const slider = document.getElementById("replay-slider");
@@ -295,8 +321,8 @@ function setupTimelineControls() {
   if (slider) {
     slider.addEventListener("input", () => {
       stopReplayPlayback();
-      const max = (state.events || []).length;
-      state.replaySeq = Math.max(0, Math.min(max, Number(slider.value) || 0));
+      const { maxSeq } = getReplayBounds();
+      state.replaySeq = Math.max(0, Math.min(maxSeq, Number(slider.value) || 0));
       syncReplayDisplay();
       renderInteractionGraph();
     });
@@ -304,33 +330,33 @@ function setupTimelineControls() {
 }
 
 function startReplayPlayback() {
-  const events = state.events || [];
-  const max = events.length;
-  if (max === 0) {
+  const { events, maxSeq, seqList } = getReplayBounds();
+  if (events.length === 0 || maxSeq === 0) {
     showToast("No events recorded in this session yet.", "info");
     return;
   }
 
   stopReplayPlayback();
-  if (state.replaySeq >= max) {
+  if (state.replaySeq >= maxSeq) {
     state.replaySeq = 0;
   }
 
-  const stepMs = Math.max(120, Math.min(480, Math.floor(14000 / Math.max(1, max))));
+  const stepMs = Math.max(120, Math.min(480, Math.floor(14000 / Math.max(1, seqList.length))));
   syncReplayDisplay();
   renderInteractionGraph();
 
   state.replayInterval = setInterval(() => {
-    const total = (state.events || []).length;
-    if (state.replaySeq >= total) {
+    const bounds = getReplayBounds();
+    const nextSeq = bounds.seqList.find((s) => s > state.replaySeq);
+    if (nextSeq === undefined) {
       stopReplayPlayback();
       return;
     }
-    state.replaySeq += 1;
+    state.replaySeq = nextSeq;
     syncReplayDisplay();
     renderInteractionGraph();
 
-    if (state.replaySeq >= total) {
+    if (state.replaySeq >= bounds.maxSeq) {
       stopReplayPlayback();
     }
   }, stepMs);
@@ -355,8 +381,8 @@ function syncPlayButtonUI() {
 }
 
 function syncReplayDisplay() {
-  const max = (state.events || []).length;
-  const curr = Math.max(0, Math.min(max, Number(state.replaySeq) || 0));
+  const { maxSeq } = getReplayBounds();
+  const curr = Math.max(0, Math.min(maxSeq, Number(state.replaySeq) || 0));
   state.replaySeq = curr;
 
   const currEl = document.getElementById("replay-curr-seq");
@@ -364,18 +390,17 @@ function syncReplayDisplay() {
   const slider = document.getElementById("replay-slider");
 
   if (currEl) currEl.textContent = String(curr);
-  if (maxEl) maxEl.textContent = String(max);
+  if (maxEl) maxEl.textContent = String(maxSeq);
   if (slider) {
     slider.min = "0";
-    slider.max = String(max);
+    slider.max = String(maxSeq);
     slider.value = String(curr);
-    slider.disabled = max === 0;
+    slider.disabled = maxSeq === 0;
   }
 }
 
 export function updateTimelineSlider() {
-  const events = state.events || [];
-  const max = events.length;
+  const { maxSeq } = getReplayBounds();
 
   if (graphRuntime.lastSessionId !== state.currentSessionId) {
     graphRuntime.lastSessionId = state.currentSessionId;
@@ -389,16 +414,16 @@ export function updateTimelineSlider() {
 
   if (!state.replayInterval) {
     const wasAtTail = state.replaySeq === graphRuntime.lastKnownMax;
-    if ((graphRuntime.lastKnownMax === 0 && max > 0) || wasAtTail) {
-      state.replaySeq = max;
+    if ((graphRuntime.lastKnownMax === 0 && maxSeq > 0) || wasAtTail) {
+      state.replaySeq = maxSeq;
     } else {
-      state.replaySeq = Math.max(0, Math.min(max, state.replaySeq));
+      state.replaySeq = Math.max(0, Math.min(maxSeq, state.replaySeq));
     }
   } else {
-    state.replaySeq = Math.max(0, Math.min(max, state.replaySeq));
+    state.replaySeq = Math.max(0, Math.min(maxSeq, state.replaySeq));
   }
 
-  graphRuntime.lastKnownMax = max;
+  graphRuntime.lastKnownMax = maxSeq;
   syncReplayDisplay();
   syncPlayButtonUI();
 }
@@ -670,9 +695,7 @@ export function renderInteractionGraph() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, width, height);
 
-  const events = state.events || [];
-  const limit = Math.max(0, Math.min(events.length, Number(state.replaySeq) || 0));
-  const replayEvents = events.slice(0, limit);
+  const replayEvents = getReplaySlice();
   const { nodes, edges, latestIdx, activeEventSummary } = buildGraphModel(replayEvents);
 
   updateGraphEventHud(activeEventSummary);

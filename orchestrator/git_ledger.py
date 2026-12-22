@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -848,16 +849,28 @@ class GitLedger:
                 slug = f"w{wave_id}" if wave_id is not None else "checkpoint"
             base_tag = f"milestone/{slug}-{short_sha}"
 
-            # Pick a collision-free valid ref name
+            # Validate base_tag once before collision probing so fallback never reverts to an invalid ref
+            chk = self._run_git(["check-ref-format", "--allow-onelevel", f"refs/tags/{base_tag}"], check=False)
+            if chk.returncode != 0:
+                base_tag = f"milestone/cp-{short_sha}"
+
+            # Pick a collision-free valid ref name (unbounded counter fallback to monotonic ns)
             tag_name = base_tag
-            for idx in range(1, 20):
-                chk = self._run_git(["check-ref-format", "--allow-onelevel", f"refs/tags/{tag_name}"], check=False)
-                if chk.returncode != 0:
-                    tag_name = f"milestone/cp-{short_sha}"
-                exists = self._run_git(["rev-parse", "-q", "--verify", f"refs/tags/{tag_name}"], check=False)
-                if exists.returncode != 0:
-                    break
-                tag_name = f"{base_tag}-{idx}"
+            exists = self._run_git(["rev-parse", "-q", "--verify", f"refs/tags/{tag_name}"], check=False)
+            if exists.returncode == 0:
+                found_free = False
+                for idx in range(1, 1000):
+                    candidate = f"{base_tag}-{idx}"
+                    exists = self._run_git(["rev-parse", "-q", "--verify", f"refs/tags/{candidate}"], check=False)
+                    if exists.returncode != 0:
+                        tag_name = candidate
+                        found_free = True
+                        break
+                if not found_free:
+                    tag_name = f"{base_tag}-{time.time_ns()}"
+                    chk_fb = self._run_git(["check-ref-format", "--allow-onelevel", f"refs/tags/{tag_name}"], check=False)
+                    if chk_fb.returncode != 0:
+                        tag_name = f"milestone/cp-{short_sha}-{time.time_ns()}"
 
             author_name, author_email = self._sanitize_author_identity(seat_id or "OBSERVER")
             tag_msg = (message or f"Milestone {tag_name} by {author_name}").strip()[:500]

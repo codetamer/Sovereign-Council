@@ -311,18 +311,45 @@ class SandboxConfig:
     max_output_lines: int = 140
     truncation_head_lines: int = 60
     truncation_tail_lines: int = 80
+    max_output_bytes: int = 16 * 1024 * 1024  # 16 MB hard cap before spillover
+    tmpfs_size_bytes: int = 256 * 1024 * 1024  # 256 MB cap for bwrap --tmpfs mounts
     venv_dir: Optional[Path] = None
     bridge_sdk_dir: Optional[Path] = None
     force_fallback: bool = False
 
 
 # ==============================================================================
-# System Capability Detection
+# System Capability Detection (TTL-cached so transient failures recover)
 # ==============================================================================
 
-@functools.lru_cache(maxsize=1)
-def check_bwrap_support() -> bool:
-    """Check if bubblewrap (`bwrap`) is functional on this system."""
+_PROBE_TTL_SUCCESS_SEC = 60.0
+_PROBE_TTL_FAILURE_SEC = 5.0
+_probe_cache_lock = threading.Lock()
+_probe_cache: Dict[str, Tuple[bool, float]] = {}
+
+
+def _run_cached_probe(key: str, probe_fn) -> bool:
+    now = time.monotonic()
+    with _probe_cache_lock:
+        entry = _probe_cache.get(key)
+        if entry is not None:
+            cached_val, cached_at = entry
+            ttl = _PROBE_TTL_SUCCESS_SEC if cached_val else _PROBE_TTL_FAILURE_SEC
+            if (now - cached_at) < ttl:
+                return cached_val
+    val = bool(probe_fn())
+    with _probe_cache_lock:
+        _probe_cache[key] = (val, time.monotonic())
+    return val
+
+
+def _clear_probe_cache(key: str) -> None:
+    with _probe_cache_lock:
+        _probe_cache.pop(key, None)
+
+
+def _probe_bwrap_support() -> bool:
+    """Probe whether bubblewrap (`bwrap`) is functional on this system."""
     bwrap_path = shutil.which("bwrap")
     if not bwrap_path:
         return False
@@ -351,9 +378,16 @@ def check_bwrap_support() -> bool:
         return False
 
 
-@functools.lru_cache(maxsize=1)
-def check_systemd_run_support() -> bool:
-    """Check if `systemd-run --user` is responsive on this system."""
+def check_bwrap_support() -> bool:
+    """Check if bubblewrap (`bwrap`) is functional on this system (retryable TTL cache)."""
+    return _run_cached_probe("bwrap", _probe_bwrap_support)
+
+
+check_bwrap_support.cache_clear = lambda: _clear_probe_cache("bwrap")  # type: ignore[attr-defined]
+
+
+def _probe_systemd_run_support() -> bool:
+    """Probe whether `systemd-run --user` is responsive on this system."""
     sr_path = shutil.which("systemd-run")
     if not sr_path:
         return False
@@ -368,6 +402,14 @@ def check_systemd_run_support() -> bool:
     except Exception as e:
         logger.debug(f"systemd-run detection probe failed: {e}")
         return False
+
+
+def check_systemd_run_support() -> bool:
+    """Check if `systemd-run --user` is responsive on this system (retryable TTL cache)."""
+    return _run_cached_probe("systemd_run", _probe_systemd_run_support)
+
+
+check_systemd_run_support.cache_clear = lambda: _clear_probe_cache("systemd_run")  # type: ignore[attr-defined]
 
 
 # ==============================================================================
@@ -494,10 +536,14 @@ class SandboxRunner:
         run_dir = session_dir / "run"
         sock_path = run_dir / f"seat_{clean_seat}.sock"
 
-        # Ensure all host directories exist
+        # Ensure all host directories exist (never follow symlinked .logs)
         shared_dir.mkdir(parents=True, exist_ok=True)
         private_dir.mkdir(parents=True, exist_ok=True)
-        (private_dir / ".logs").mkdir(parents=True, exist_ok=True)
+        logs_dir = private_dir / ".logs"
+        if logs_dir.is_symlink():
+            logger.warning("Refusing to use symlinked logs directory: %s", logs_dir)
+        else:
+            logs_dir.mkdir(parents=True, exist_ok=True)
         bridge_stubs_dir.mkdir(parents=True, exist_ok=True)
         run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -505,15 +551,26 @@ class SandboxRunner:
 
     @staticmethod
     def _is_shared_frozen_for_seat(session_dir: Path, seat_id: str) -> bool:
-        """Check whether .verification_freeze.json locks /shared/ read-only for this seat."""
+        """Check whether .verification_freeze.json locks /shared/ read-only for this seat.
+
+        Fails closed (returns True) if the freeze file exists or is a symlink but
+        cannot be read or parsed as a valid JSON object.
+        """
         freeze_file = session_dir / ".verification_freeze.json"
-        if not freeze_file.is_file():
+        if not freeze_file.exists() and not freeze_file.is_symlink():
             return False
+        if freeze_file.is_symlink() or not freeze_file.is_file():
+            logger.warning("Freeze file %s is not a regular file; failing closed (RO shared).", freeze_file)
+            return True
         try:
             data = json.loads(freeze_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return False
-        if not isinstance(data, dict) or not data.get("enabled"):
+        except (OSError, json.JSONDecodeError, ValueError) as e:
+            logger.warning("Failed to read/parse freeze file %s (%s); failing closed (RO shared).", freeze_file, e)
+            return True
+        if not isinstance(data, dict):
+            logger.warning("Invalid freeze file %s payload type %s; failing closed (RO shared).", freeze_file, type(data).__name__)
+            return True
+        if not data.get("enabled"):
             return False
         allowed = {str(s).strip().lstrip("@") for s in (data.get("allowed_seats") or []) if str(s).strip()}
         clean_seat = str(seat_id or "").strip().lstrip("@")
@@ -528,6 +585,7 @@ class SandboxRunner:
         timeout_sec: float = 15.0,
         workspace_dir: Optional[Union[str, Path]] = None,
         read_only_shared: bool = False,
+        mount_ipc_socket: Optional[bool] = None,
     ) -> List[str]:
         """Build the complete bwrap + systemd-run command vector."""
         session_dir, shared_dir, private_dir, bridge_stubs_dir, sock_path = self.resolve_workspace_dirs(
@@ -535,6 +593,8 @@ class SandboxRunner:
         )
         freeze_shared_ro = self._is_shared_frozen_for_seat(session_dir, seat_id)
         py_packages_dir = session_dir / "py_packages"
+        tmpfs_size_str = str(max(16 * 1024 * 1024, int(self.config.tmpfs_size_bytes)))
+        effective_mount_sock = (not read_only_shared) if mount_ipc_socket is None else bool(mount_ipc_socket)
 
         bwrap_args: List[str] = [
             "bwrap",
@@ -543,6 +603,7 @@ class SandboxRunner:
             "--new-session",
             "--proc", "/proc",
             "--dev", "/dev",
+            "--size", tmpfs_size_str,
             "--tmpfs", "/tmp",
         ]
 
@@ -584,18 +645,21 @@ class SandboxRunner:
         # 4. Bridge Stubs
         bwrap_args.extend(["--ro-bind", str(bridge_stubs_dir.resolve()), "/workspace/.bridge_stubs"])
 
-        # 5. Socket mount (only bind if live Unix domain socket exists; never mount stale regular files)
-        try:
-            if sock_path.exists() and stat.S_ISSOCK(sock_path.stat().st_mode):
-                bwrap_args.extend(["--bind", str(sock_path.resolve()), "/run/council.sock"])
-        except OSError:
-            pass
+        # 5. Socket mount (only bind if live Unix domain socket exists; omit on read_only_shared unless opted in)
+        sock_mounted = False
+        if effective_mount_sock:
+            try:
+                if sock_path.exists() and stat.S_ISSOCK(sock_path.stat().st_mode):
+                    bwrap_args.extend(["--bind", str(sock_path.resolve()), "/run/council.sock"])
+                    sock_mounted = True
+            except OSError:
+                pass
 
         # 6. Workspace mounts (read-only shared + scratch private on Coordinator run_check,
         #    or read-only shared + persistent private when verification_freeze is enabled)
         if read_only_shared:
             bwrap_args.extend(["--ro-bind", str(shared_dir.resolve()), "/workspace/shared"])
-            bwrap_args.extend(["--tmpfs", "/workspace/private"])
+            bwrap_args.extend(["--size", tmpfs_size_str, "--tmpfs", "/workspace/private"])
         elif freeze_shared_ro:
             bwrap_args.extend(["--ro-bind", str(shared_dir.resolve()), "/workspace/shared"])
             bwrap_args.extend(["--bind", str(private_dir.resolve()), "/workspace/private"])
@@ -631,8 +695,8 @@ class SandboxRunner:
             "PATH": path_str,
             "PYTHONPATH": bwrap_pythonpath,
             "HOME": "/workspace/private",
-            "COUNCIL_SOCK": "/run/council.sock",
-            "COUNCIL_IPC_SOCK": "/run/council.sock",
+            "COUNCIL_SOCK": "/run/council.sock" if (effective_mount_sock and (sock_mounted or not read_only_shared)) else "",
+            "COUNCIL_IPC_SOCK": "/run/council.sock" if (effective_mount_sock and (sock_mounted or not read_only_shared)) else "",
             "SESSION_ID": clean_session,
             "SEAT_ID": clean_seat,
             "MPLBACKEND": "Agg",
@@ -715,6 +779,7 @@ class SandboxRunner:
                         seq_id=cmd_seq_id,
                         workspace_dir=workspace_dir,
                         read_only_shared=read_only_shared,
+                        mount_ipc_socket=kwargs.get("mount_ipc_socket"),
                     )
                 except asyncio.CancelledError:
                     raise
@@ -827,17 +892,55 @@ class SandboxRunner:
         proc: asyncio.subprocess.Process,
         timeout_sec: float,
     ) -> Tuple[bytes, bytes, int, bool]:
-        """Await subprocess output with process-group timeout and cancellation cleanup."""
+        """Await subprocess output in chunks with a hard byte cap, timeout, and cancellation cleanup."""
+        max_bytes = max(65536, int(self.config.max_output_bytes))
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
+        total_bytes = 0
+        cap_exceeded = False
+        cap_notice = f"\n[Output byte cap exceeded ({max_bytes} bytes); process group terminated.]\n".encode("utf-8")
+
+        async def _read_stream(stream: Optional[asyncio.StreamReader], target: bytearray) -> None:
+            nonlocal total_bytes, cap_exceeded
+            if stream is None:
+                return
+            while True:
+                chunk = await stream.read(65536)
+                if not chunk:
+                    break
+                remaining = max_bytes - total_bytes
+                if remaining <= 0:
+                    cap_exceeded = True
+                    await self._kill_process_group(proc)
+                    break
+                if len(chunk) > remaining:
+                    target.extend(chunk[:remaining])
+                    total_bytes += remaining
+                    cap_exceeded = True
+                    await self._kill_process_group(proc)
+                    break
+                target.extend(chunk)
+                total_bytes += len(chunk)
+
+        async def _drain_and_wait() -> int:
+            await asyncio.gather(
+                _read_stream(proc.stdout, stdout_buf),
+                _read_stream(proc.stderr, stderr_buf),
+            )
+            return await proc.wait()
+
         try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(),
+            exit_code = await asyncio.wait_for(
+                _drain_and_wait(),
                 timeout=timeout_sec + self.config.kill_after_sec + 2.0,
             )
-            exit_code = proc.returncode if proc.returncode is not None else 0
-            return stdout_bytes, stderr_bytes, exit_code, False
+            if cap_exceeded:
+                stderr_buf.extend(cap_notice)
+            return bytes(stdout_buf), bytes(stderr_buf), (exit_code if exit_code is not None else 0), False
         except asyncio.TimeoutError:
             await self._kill_process_group(proc)
-            return b"", b"Command execution timed out.", 124, True
+            stderr_out = bytes(stderr_buf) + (b"\n" if stderr_buf else b"") + b"Command execution timed out."
+            return bytes(stdout_buf), stderr_out, 124, True
         except BaseException:
             await self._kill_process_group(proc)
             raise
@@ -852,6 +955,7 @@ class SandboxRunner:
         seq_id: int,
         workspace_dir: Optional[Union[str, Path]],
         read_only_shared: bool = False,
+        mount_ipc_socket: Optional[bool] = None,
     ) -> ExecutionResult:
         """Execute command via bwrap + systemd-run."""
         full_cmd = self.build_bwrap_command(
@@ -862,6 +966,7 @@ class SandboxRunner:
             timeout_sec=timeout_sec,
             workspace_dir=workspace_dir,
             read_only_shared=read_only_shared,
+            mount_ipc_socket=mount_ipc_socket,
         )
 
         _, _, private_dir, _, _ = self.resolve_workspace_dirs(
@@ -870,6 +975,7 @@ class SandboxRunner:
 
         proc: Optional[asyncio.subprocess.Process] = None
         proc_key: Optional[Tuple[str, str]] = None
+        t0 = time.monotonic()
         try:
             proc = await asyncio.create_subprocess_exec(
                 *full_cmd,
@@ -890,8 +996,9 @@ class SandboxRunner:
             if proc is not None and proc_key is not None:
                 self._unregister_proc(proc_key, proc)
 
-        if exit_code in (124, 137) and not timed_out:
-            # Code 124 from timeout command or 137 from kill-after
+        elapsed = time.monotonic() - t0
+        if not timed_out and (exit_code == 124 or (exit_code == 137 and elapsed >= max(0.0, timeout_sec - 0.1))):
+            # Code 124 from timeout command, or 137 only when elapsed time reached timeout (not early OOM/kill)
             timed_out = True
 
         return self._process_output(
@@ -1005,6 +1112,7 @@ class SandboxRunner:
 
         proc: Optional[asyncio.subprocess.Process] = None
         proc_key: Optional[Tuple[str, str]] = None
+        t0 = time.monotonic()
         try:
             proc = await asyncio.create_subprocess_exec(
                 *exec_args,
@@ -1036,7 +1144,8 @@ class SandboxRunner:
             if proc is not None and proc_key is not None:
                 self._unregister_proc(proc_key, proc)
 
-        if exit_code in (124, 137):
+        elapsed = time.monotonic() - t0
+        if not timed_out and (exit_code == 124 or (exit_code == 137 and elapsed >= max(0.0, timeout_sec - 0.1))):
             timed_out = True
 
         return self._process_output(
@@ -1051,21 +1160,89 @@ class SandboxRunner:
             is_sandboxed=False,
         )
 
-    def _allocate_spillover_log_file(self, logs_dir: Path, seq_id: int) -> Tuple[Path, str]:
-        """Allocate a non-overwriting spillover log filename under logs_dir."""
-        logs_dir.mkdir(parents=True, exist_ok=True)
-        with self._seq_lock:
-            candidate_name = f"cmd_{seq_id}.log"
-            candidate = logs_dir / candidate_name
-            suffix = 2
-            while candidate.exists():
-                candidate_name = f"cmd_{seq_id}_{suffix}.log"
-                candidate = logs_dir / candidate_name
-                suffix += 1
-            # Reserve filename atomically so concurrent commands never clobber
-            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            os.close(fd)
-            return candidate, candidate_name
+    def _open_confined_logs_dir_fd(self, logs_dir: Path, private_dir: Path) -> Tuple[int, Path]:
+        """Validate logs_dir is strictly inside private_dir (no symlinks) and return (dir_fd, resolved_path)."""
+        private_res = private_dir.resolve()
+        if logs_dir.is_symlink():
+            raise ValueError(f"Refusing symlinked logs directory: {logs_dir}")
+        logs_res = logs_dir.resolve()
+        try:
+            logs_res.relative_to(private_res)
+        except ValueError as err:
+            raise ValueError(f"Logs directory {logs_res} escapes private_dir {private_res}") from err
+        if not logs_res.exists():
+            os.mkdir(logs_res, 0o755)
+        if logs_res.is_symlink():
+            raise ValueError(f"Refusing symlinked logs directory: {logs_res}")
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        dir_fd = os.open(str(logs_res), dir_flags)
+        return dir_fd, logs_res
+
+    def _allocate_spillover_log_file(
+        self,
+        logs_dir: Path,
+        seq_id: int,
+        private_dir: Optional[Path] = None,
+    ) -> Tuple[Path, str]:
+        """Allocate a non-overwriting spillover log filename strictly confined under private_dir."""
+        base_private = private_dir if private_dir is not None else logs_dir.parent
+        dir_fd, logs_res = self._open_confined_logs_dir_fd(logs_dir, base_private)
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            with self._seq_lock:
+                suffix = 1
+                while True:
+                    candidate_name = f"cmd_{seq_id}.log" if suffix == 1 else f"cmd_{seq_id}_{suffix}.log"
+                    try:
+                        fd = os.open(
+                            candidate_name,
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY | no_follow,
+                            0o644,
+                            dir_fd=dir_fd,
+                        )
+                        os.close(fd)
+                        return logs_res / candidate_name, candidate_name
+                    except FileExistsError:
+                        suffix += 1
+        finally:
+            os.close(dir_fd)
+
+    def _write_spillover_log(self, private_dir: Path, seq_id: int, content: str) -> Tuple[Optional[Path], Optional[str]]:
+        """Safely allocate and write spillover log content using dir_fd + O_NOFOLLOW."""
+        logs_dir = private_dir / ".logs"
+        dir_fd, logs_res = self._open_confined_logs_dir_fd(logs_dir, private_dir)
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        private_res = private_dir.resolve()
+        candidate_name: Optional[str] = None
+        try:
+            with self._seq_lock:
+                suffix = 1
+                while True:
+                    candidate_name = f"cmd_{seq_id}.log" if suffix == 1 else f"cmd_{seq_id}_{suffix}.log"
+                    try:
+                        fd = os.open(
+                            candidate_name,
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY | no_follow,
+                            0o644,
+                            dir_fd=dir_fd,
+                        )
+                        break
+                    except FileExistsError:
+                        suffix += 1
+            log_path = logs_res / candidate_name
+            log_path.resolve().relative_to(private_res)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+                    fh.write(content)
+            except Exception:
+                try:
+                    os.unlink(candidate_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                raise
+            return log_path, candidate_name
+        finally:
+            os.close(dir_fd)
 
     def _process_output(
         self,
@@ -1102,18 +1279,14 @@ class SandboxRunner:
         # Check for 140-line spillover threshold
         if total_lines > self.config.max_output_lines:
             truncated = True
-            logs_dir = private_dir / ".logs"
-            log_file, log_filename = self._allocate_spillover_log_file(logs_dir, seq_id)
-
+            log_file: Optional[Path] = None
+            log_filename: Optional[str] = None
             try:
-                log_file.write_text(raw_output, encoding="utf-8", errors="replace")
-                spillover_path = str(log_file)
+                log_file, log_filename = self._write_spillover_log(private_dir, seq_id, raw_output)
+                if log_file is not None:
+                    spillover_path = str(log_file)
             except Exception as e:
-                logger.error(f"Failed to write output spillover log to {log_file}: {e}")
-                try:
-                    log_file.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                logger.error(f"Failed to write output spillover log for seat {seat_id}: {e}")
 
             head_count = min(self.config.truncation_head_lines, total_lines)
             remaining = max(0, total_lines - head_count)

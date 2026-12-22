@@ -15,10 +15,16 @@ import {
   showToast,
 } from "./utils.js";
 
+const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024;
+const MAX_UPLOAD_BATCH_BYTES = 50 * 1024 * 1024;
+
 let deckInitialized = false;
 let selectedSharedFilePath = null;
 let currentPreviewContent = "";
 let isSendingBroadcast = false;
+let isUploadingSharedFiles = false;
+let pendingUploads = [];
+let pendingUploadsSessionId = null;
 let currentStageSessionId = null;
 let lastPreviewSessionId = null;
 let hadSeatsInRoster = false;
@@ -525,7 +531,27 @@ function buildBoardEventNode(ev) {
     } else if (type === "OBSERVER_FILE_DROP") {
       badgeText = "File Drop";
       badgeClass = "badge-blue";
-      if (!text) text = `Data file dropped: \`${payload.filename || ""}\``;
+      const relFile = String(payload.filename || "").replace(/^\/+/, "");
+      const sizeStr =
+        typeof payload.size_bytes === "number" ? ` · ${formatBytes(payload.size_bytes)}` : "";
+      const gitNote =
+        payload.git_committed === false ? " · stored on disk (>5 MB)" : "";
+      if (relFile) {
+        article.className = "board-event-row is-system";
+        article.innerHTML = `
+          <div class="event-system-inline">
+            <div class="event-system-content">
+              <span class="badge ${badgeClass}">${escapeHtml(badgeText)}</span>
+              <div class="event-body">
+                Uploaded <button type="button" class="file-drop-link" data-open-shared-file="${escapeHtml(relFile)}">/shared/${escapeHtml(relFile)}</button><span class="dim">${escapeHtml(sizeStr + gitNote)}</span>
+              </div>
+            </div>
+            <span class="event-meta-right mono-num">${escapeHtml(metaRight)}</span>
+          </div>
+        `;
+        return article;
+      }
+      if (!text) text = `Data file dropped: \`${relFile}\``;
     } else if (type === "PASS") {
       badgeText = "Pass";
       const sInfo = resolveSeatInfo(ev.seat_id);
@@ -826,7 +852,7 @@ export function updateClosingBanner() {
           : 0;
 
     if (iconEl) iconEl.textContent = "⏳";
-    if (titleEl) titleEl.textContent = "Closing Ticket Active";
+    if (titleEl) titleEl.textContent = "Legacy Review Check";
     if (counterEl) {
       if (totalActive > 0) {
         counterEl.textContent = `${agreed}/${totalActive} Agreed`;
@@ -837,8 +863,8 @@ export function updateClosingBanner() {
     }
     if (descEl) {
       descEl.textContent = initiatorName
-        ? `${initiatorName} signaled objective completion. Waiting for unanimous seat agreement.`
-        : "A seat signaled objective completion. Waiting for unanimous seat agreement.";
+        ? `${initiatorName} triggered a legacy review check. Review handoff status to proceed.`
+        : "Legacy pre-v2.4 review check active. Open handoff to proceed.";
     }
     if (btnView) btnView.hidden = false;
     if (btnAccept) btnAccept.hidden = true;
@@ -895,6 +921,7 @@ export function renderSharedTree(tree) {
     lastPreviewSessionId = state.currentSessionId;
     selectedSharedFilePath = null;
     currentPreviewContent = "";
+    renderPendingAttachments();
     const pathEl = document.getElementById("preview-filepath");
     const previewEl = document.getElementById("preview-content");
     if (pathEl) pathEl.textContent = "No file selected";
@@ -1022,8 +1049,116 @@ export async function openSharedFileInDeck(filePath) {
 // Composer & Clipboard Handlers
 // ============================================================================
 
+// ============================================================================
+// Pending File Uploads (Board Composer & Quiet Shared Files Upload)
+// ============================================================================
+
+function syncPendingUploadsSession() {
+  if (pendingUploadsSessionId !== state.currentSessionId) {
+    pendingUploads = [];
+    pendingUploadsSessionId = state.currentSessionId;
+  }
+}
+
+function renderPendingAttachments() {
+  syncPendingUploadsSession();
+  const tray = document.getElementById("broadcast-attachments");
+  if (!tray) return;
+  if (pendingUploads.length === 0) {
+    tray.innerHTML = "";
+    tray.hidden = true;
+    return;
+  }
+  tray.hidden = false;
+  tray.innerHTML = pendingUploads
+    .map(
+      (file, idx) => `
+      <span class="attachment-chip" title="${escapeHtml(file.name)} (${escapeHtml(formatBytes(file.size))})">
+        <span class="attachment-chip-name">${escapeHtml(file.name)}</span>
+        <span class="attachment-chip-size">${escapeHtml(formatBytes(file.size))}</span>
+        <button type="button" class="attachment-chip-remove" data-remove-upload="${idx}" aria-label="Remove ${escapeHtml(file.name)}">×</button>
+      </span>
+    `
+    )
+    .join("");
+}
+
+function queueFilesForUpload(fileList) {
+  syncPendingUploadsSession();
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  if (!state.currentSessionId) {
+    showToast("Select a council before attaching files.", "warning");
+    return;
+  }
+
+  let batchBytes = pendingUploads.reduce((sum, f) => sum + Number(f.size || 0), 0);
+  let added = 0;
+  for (const file of files) {
+    if (file.size > MAX_UPLOAD_FILE_BYTES) {
+      showToast(`${file.name} exceeds the 25 MB per-file limit.`, "error");
+      continue;
+    }
+    if (batchBytes + file.size > MAX_UPLOAD_BATCH_BYTES) {
+      showToast(`Batch limit (50 MB) reached; skipped ${file.name}.`, "warning");
+      continue;
+    }
+    pendingUploads.push(file);
+    batchBytes += file.size;
+    added += 1;
+  }
+  if (added > 0) {
+    renderPendingAttachments();
+  }
+}
+
+async function handleQuietSharedUpload(fileList) {
+  if (isUploadingSharedFiles) return;
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const sid = state.currentSessionId;
+  if (!sid) {
+    showToast("Select a council before uploading files.", "warning");
+    return;
+  }
+
+  const btn = document.getElementById("btn-upload-shared-file");
+  isUploadingSharedFiles = true;
+  if (btn) btn.disabled = true;
+  let uploadedCount = 0;
+  let totalBytes = 0;
+  try {
+    for (const file of files) {
+      if (file.size > MAX_UPLOAD_FILE_BYTES) {
+        showToast(`${file.name} exceeds the 25 MB per-file limit.`, "error");
+        continue;
+      }
+      if (totalBytes + file.size > MAX_UPLOAD_BATCH_BYTES) {
+        showToast(`Batch limit (50 MB) reached; skipped ${file.name}.`, "warning");
+        continue;
+      }
+      await api.uploadSessionFile(sid, file);
+      uploadedCount += 1;
+      totalBytes += file.size;
+    }
+    if (uploadedCount > 0) {
+      showToast(
+        `Uploaded ${uploadedCount} file${uploadedCount === 1 ? "" : "s"} to /shared/uploads/.`,
+        "success"
+      );
+      await actions.loadSharedTree?.();
+    }
+  } catch (err) {
+    showToast(`Upload failed: ${err.message}`, "error");
+  } finally {
+    isUploadingSharedFiles = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function submitBroadcast() {
   if (isSendingBroadcast) return;
+  syncPendingUploadsSession();
   const input = document.getElementById("broadcast-input");
   const targetSelect = document.getElementById("broadcast-mention-target");
   const sendBtn = document.getElementById("btn-send-broadcast");
@@ -1033,9 +1168,10 @@ async function submitBroadcast() {
     return;
   }
 
-  const content = (input?.value || "").trim();
-  if (!content) {
-    showToast("Enter a message to broadcast.", "warning");
+  const rawContent = (input?.value || "").trim();
+  const filesToUpload = [...pendingUploads];
+  if (!rawContent && filesToUpload.length === 0) {
+    showToast("Enter a message or attach a file to send.", "warning");
     input?.focus();
     return;
   }
@@ -1044,10 +1180,51 @@ async function submitBroadcast() {
   const mentions = selectedTarget && selectedTarget !== "ALL" ? [selectedTarget] : [];
 
   isSendingBroadcast = true;
+  const origSendLabel = sendBtn?.textContent || "Send";
   if (sendBtn) sendBtn.disabled = true;
 
+  const sid = state.currentSessionId;
+  const uploadedPaths = [];
+  const failedFiles = [];
+
   try {
-    await api.broadcastMessage(state.currentSessionId, { content, mentions });
+    for (let i = 0; i < filesToUpload.length; i++) {
+      const file = filesToUpload[i];
+      if (sendBtn) {
+        sendBtn.textContent =
+          filesToUpload.length > 1 ? `Uploading ${i + 1}/${filesToUpload.length}…` : "Uploading…";
+      }
+      try {
+        const res = await api.uploadSessionFile(sid, file);
+        const sPath = res?.sandbox_path || `/workspace/shared/${res?.filename || file.name}`;
+        uploadedPaths.push(sPath);
+      } catch (err) {
+        failedFiles.push(file);
+        showToast(`Failed to upload ${file.name}: ${err.message}`, "error");
+      }
+    }
+
+    pendingUploads = failedFiles;
+    renderPendingAttachments();
+
+    if (uploadedPaths.length > 0) {
+      await actions.loadSharedTree?.();
+    }
+
+    if (!rawContent && uploadedPaths.length === 0) {
+      return;
+    }
+
+    if (sendBtn) sendBtn.textContent = origSendLabel;
+    let finalContent = rawContent;
+    if (uploadedPaths.length > 0) {
+      const suffix = `[Attached files: ${uploadedPaths.join(", ")}]`;
+      finalContent = finalContent
+        ? `${finalContent}\n\n${suffix}`
+        : `Uploaded ${uploadedPaths.length} file${uploadedPaths.length === 1 ? "" : "s"} for the council.\n\n${suffix}`;
+    }
+
+    await api.broadcastMessage(sid, { content: finalContent, mentions });
     if (input) {
       input.value = "";
       input.style.height = "";
@@ -1060,7 +1237,10 @@ async function submitBroadcast() {
     showToast(`Broadcast failed: ${err.message}`, "error");
   } finally {
     isSendingBroadcast = false;
-    if (sendBtn) sendBtn.disabled = false;
+    if (sendBtn) {
+      sendBtn.disabled = false;
+      sendBtn.textContent = origSendLabel;
+    }
   }
 }
 
@@ -1195,11 +1375,15 @@ export function initDeck() {
   });
 
   // Closing, Quiet-Parked & Review banner actions
-  document.getElementById("btn-banner-view-handoff")?.addEventListener("click", async () => {
+  document.getElementById("btn-banner-view-handoff")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
     const sid = state.currentSessionId;
     const status = String(state.currentSession?.status || "").toUpperCase();
     actions.openCoordinatorDrawer?.();
     if (sid && status === "QUIET_PARKED") {
+      const prevLabel = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Synthesizing…";
       try {
         const res = await api.generateHandoff(sid, false);
         if (res?.handoff) {
@@ -1207,6 +1391,9 @@ export function initDeck() {
         }
       } catch (err) {
         showToast(`Could not generate handoff: ${err.message}`, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevLabel || "Synthesize Handoff";
       }
     }
   });
@@ -1230,6 +1417,87 @@ export function initDeck() {
     broadcastInput.style.height = `${Math.min(broadcastInput.scrollHeight, 140)}px`;
   });
   document.getElementById("btn-send-broadcast")?.addEventListener("click", submitBroadcast);
+
+  // Composer file attachments (paperclip + drag & drop)
+  const attachBtn = document.getElementById("btn-attach-file");
+  const broadcastFileInput = document.getElementById("broadcast-file-input");
+  attachBtn?.addEventListener("click", () => {
+    if (!state.currentSessionId) {
+      showToast("Select a council before attaching files.", "warning");
+      return;
+    }
+    broadcastFileInput?.click();
+  });
+  broadcastFileInput?.addEventListener("change", () => {
+    queueFilesForUpload(broadcastFileInput.files);
+    broadcastFileInput.value = "";
+  });
+  document.getElementById("broadcast-attachments")?.addEventListener("click", (e) => {
+    const rmBtn = e.target.closest("[data-remove-upload]");
+    if (!rmBtn) return;
+    const idx = Number(rmBtn.dataset.removeUpload);
+    if (Number.isInteger(idx) && idx >= 0 && idx < pendingUploads.length) {
+      pendingUploads.splice(idx, 1);
+      renderPendingAttachments();
+    }
+  });
+
+  // Clickable OBSERVER_FILE_DROP links on board feed
+  document.getElementById("board-feed")?.addEventListener("click", (e) => {
+    const linkBtn = e.target.closest("[data-open-shared-file]");
+    if (!linkBtn) return;
+    const rel = linkBtn.dataset.openSharedFile;
+    if (rel) openSharedFileInDeck(rel);
+  });
+
+  // Drag & drop onto center board or broadcast composer
+  const centerBoard = document.getElementById("center-board");
+  const broadcastBar = document.getElementById("observer-broadcast-bar");
+  let dragDepth = 0;
+  const hasFilesTransfer = (ev) =>
+    Array.from(ev.dataTransfer?.types || []).includes("Files");
+  const setDragState = (active) => {
+    centerBoard?.classList.toggle("is-dragover", active);
+    broadcastBar?.classList.toggle("is-dragover", active);
+  };
+  centerBoard?.addEventListener("dragenter", (e) => {
+    if (!hasFilesTransfer(e)) return;
+    e.preventDefault();
+    dragDepth += 1;
+    setDragState(true);
+  });
+  centerBoard?.addEventListener("dragover", (e) => {
+    if (!hasFilesTransfer(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  });
+  centerBoard?.addEventListener("dragleave", (e) => {
+    if (!hasFilesTransfer(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) setDragState(false);
+  });
+  centerBoard?.addEventListener("drop", (e) => {
+    if (!hasFilesTransfer(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    setDragState(false);
+    queueFilesForUpload(e.dataTransfer?.files);
+  });
+
+  // Quiet upload inside Shared Files explorer (does not post or wake seats)
+  const sharedUploadBtn = document.getElementById("btn-upload-shared-file");
+  const sharedFileInput = document.getElementById("shared-file-input");
+  sharedUploadBtn?.addEventListener("click", () => {
+    if (!state.currentSessionId) {
+      showToast("Select a council before uploading files.", "warning");
+      return;
+    }
+    sharedFileInput?.click();
+  });
+  sharedFileInput?.addEventListener("change", async () => {
+    await handleQuietSharedUpload(sharedFileInput.files);
+    sharedFileInput.value = "";
+  });
 
   // Right stage tabs & actions
   document.querySelectorAll("#right-stage .stage-tab[data-tab]").forEach((tabBtn) => {

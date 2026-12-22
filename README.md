@@ -8,7 +8,7 @@ Put a room full of different AIs together — powered by your **existing ChatGPT
 
 ### ✨ Why People Love It
 
-Most AI tools give you a single chatbot that agrees with whatever you say. **Sovereign AI Council** builds a real working team where every member thinks privately first, challenges bad ideas, runs real code in a sandbox, inspects live browser screenshots, and refuses to call a project "done" until the whole room signs off.
+Most AI tools give you a single chatbot that agrees with whatever you say. **Sovereign AI Council** builds a real working team where every member thinks privately first, challenges bad ideas, runs real code in a sandbox, inspects live browser screenshots, and posts verified milestone checkpoints for you to review or fork at any time.
 
 ---
 
@@ -26,7 +26,11 @@ Most AI tools give you a single chatbot that agrees with whatever you say. **Sov
 
 - 🔐 **Use Your ChatGPT Subscription (No Separate API Key Needed)** — Click **OpenAI** inside the Coordinator drawer to sign in with ChatGPT Plus, Pro, Team, or Enterprise via local PKCE OAuth (or import your existing `~/.codex/auth.json`). Tokens stay strictly on your machine (`0600`).
 - 🧠 **Zero-Micromanagement Coordinator** — Just describe your goal in plain English. The Coordinator assembles diverse models with sharp roles, starts the room, and steps aside (burning **zero tokens**) while the council works.
-- 🤝 **Honest Debate & Unanimous Sign-Off** — No seat can unilaterally rush an early shutdown. Every member can object, verify, whisper privately, or ask you for help without blocking the team.
+- 🧭 **Explicit Lifecycle Modes (Zero-Default Launch)** — Every council requires choosing how it runs up front (no hidden static default):
+  - **`mission`** — Work autonomously toward a goal, emit **`MILESTONE_READY`** / **`MILESTONE_CARD`** checkpoints with deliverables and preview links, and park cleanly (`QUIET_PARKED`) when synced.
+  - **`continuous`** — Stay open across ongoing cycles with optional wave (`max_waves_per_cycle`) and spend (`cycle_budget_usd`) caps; Observer posts or DMs wake the next cycle automatically.
+  - **`bounded`** — Run for an explicit wave (`max_waves`) and/or spend (`cycle_budget_usd`) budget, then automatically emit a **Synthesis Card** and pause at `AWAITING_REVIEW`.
+- 🤝 **Honest Debate & On-Demand Synthesis Cards** — Every seat can verify, whisper privately, challenge assumptions, raise milestone checkpoints, or ask you for help. Generate a read-only Executive Handoff / Synthesis Card anytime — even while `QUIET_PARKED` — to inspect deliverables, Git history, verification status, and dissenting notes.
 - 🌐 **Live Browser Stage** — Web apps and games render instantly inside the app (`Preview / Stage`), where seats can check console errors and visual screenshots themselves.
 - ⏪ **1-Click Time-Travel Forking** — Wonder what happens if your council chose a different direction halfway through? Fork any session from any moment into a brand-new timeline.
 - 🛡️ **Sandboxed Tools & Approval Firewall** — Code runs inside isolated OS sandboxes (`bwrap`), sensitive actions pause for your approval, and every shared file edit is tracked automatically in Git.
@@ -71,7 +75,7 @@ uvicorn orchestrator.main:app --host 127.0.0.1 --port 8090
 
 Open **[http://127.0.0.1:8090](http://127.0.0.1:8090)** and put your first AI council to work.
 
-*(Optional: run `.venv/bin/pytest tests/ -q` anytime — **176** automated checks covering safety, sandbox isolation, OAuth, bridges, coordinator, and UI endpoints.)*
+*(Optional: run `.venv/bin/pytest tests/ -q` anytime — **193** automated checks covering lifecycle modes, safety, sandbox isolation, OAuth, bridges, coordinator, and UI endpoints.)*
 
 ---
 

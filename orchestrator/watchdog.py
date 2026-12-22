@@ -138,6 +138,8 @@ class Watchdog:
         action_taken = None
         msg = "Session operating within normal bounds."
 
+        lifecycle_mode = (getattr(session, "lifecycle_mode", None) or "").strip().lower()
+
         # 2. Check Dollar Budget Limit
         if budget_exceeded:
             action_taken = "BUDGET_PAUSED"
@@ -162,10 +164,9 @@ class Watchdog:
                     },
                 )
 
-        lifecycle_mode = (getattr(session, "lifecycle_mode", None) or "").strip().lower()
-
         # 3. Check Quiet Room (including stalled legacy CLOSING_WINDOW or ERROR-quiescent seats)
-        if quiet_room and status_str in ("RUNNING", "CLOSING_WINDOW"):
+        # Use elif so a hard BUDGET_PAUSED stop on the same wave is never overwritten by QUIET_PARKED.
+        elif quiet_room and status_str in ("RUNNING", "CLOSING_WINDOW"):
             action_taken = "QUIET_PARKED"
             closing_stalled = (status_str == "CLOSING_WINDOW")
             if closing_stalled:

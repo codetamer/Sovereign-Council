@@ -4,7 +4,7 @@
 
 import { state, actions, registerActions, resetSessionScopedState } from "./state.js";
 import * as api from "./api.js";
-import { showToast, confirmDialog } from "./utils.js";
+import { showToast, confirmDialog, setSeatNameResolver } from "./utils.js";
 import * as chrome from "./chrome.js";
 import * as studio from "./studio.js";
 import * as deck from "./deck.js";
@@ -527,7 +527,26 @@ export function handleSessionWsMessage(msg) {
         if (msg.auto_close_on_handoff !== undefined) {
           state.currentSession.auto_close_on_handoff = msg.auto_close_on_handoff;
         }
+        if ("lifecycle_mode" in msg) state.currentSession.lifecycle_mode = msg.lifecycle_mode;
+        if ("max_waves" in msg) state.currentSession.max_waves = msg.max_waves;
+        if ("max_waves_per_cycle" in msg) {
+          state.currentSession.max_waves_per_cycle = msg.max_waves_per_cycle;
+        }
+        if ("cycle_budget_usd" in msg) {
+          state.currentSession.cycle_budget_usd = msg.cycle_budget_usd;
+        }
+        const sMatch = (state.sessions || []).find((s) => s.id === state.currentSession.id);
+        if (sMatch) {
+          if (msg.title !== undefined) sMatch.title = msg.title;
+          if ("lifecycle_mode" in msg) sMatch.lifecycle_mode = msg.lifecycle_mode;
+          if ("max_waves" in msg) sMatch.max_waves = msg.max_waves;
+          if ("max_waves_per_cycle" in msg) sMatch.max_waves_per_cycle = msg.max_waves_per_cycle;
+          if ("cycle_budget_usd" in msg) sMatch.cycle_budget_usd = msg.cycle_budget_usd;
+        }
         chrome.updateHeaderTelemetry();
+        deck.updateClosingBanner();
+        chrome.renderCouncilSwitcher();
+        studio.renderStudioSessions();
         if (titleChanged) {
           loadSessions();
         }
@@ -549,12 +568,13 @@ export function handleSessionWsMessage(msg) {
       break;
 
     case "MILESTONE_CARD":
-      chrome.renderMilestoneCard(msg);
-      showToast(
-        `${msg.signal_type === "READY_FOR_REVIEW" ? "Review ready" : "Milestone"}: ${msg.label || msg.git_tag || "checkpoint"}`,
-        "info",
-        3500
-      );
+      if (chrome.renderMilestoneCard(msg)) {
+        showToast(
+          `${msg.signal_type === "READY_FOR_REVIEW" ? "Review ready" : "Milestone"}: ${msg.label || msg.git_tag || "checkpoint"}`,
+          "info",
+          3500
+        );
+      }
       break;
 
     case "ERROR":
@@ -716,6 +736,11 @@ function setupGlobalDelegation() {
 }
 
 async function init() {
+  setSeatNameResolver((seatId) => {
+    const low = String(seatId || "").toLowerCase();
+    const match = (state.seats || []).find((s) => String(s.id || "").toLowerCase() === low);
+    return match?.display_name || null;
+  });
   chrome.initChrome();
   studio.initStudio();
   deck.initDeck();

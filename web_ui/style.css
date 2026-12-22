@@ -296,6 +296,12 @@ button {
   border: 1px solid var(--border-subtle);
 }
 
+.badge-quiet {
+  background: rgba(100, 210, 255, 0.14);
+  color: #64d2ff;
+  border: 1px solid rgba(100, 210, 255, 0.28);
+}
+
 .badge-completed {
   background: var(--accent-blue-tint);
   color: #64b5ff;
@@ -320,6 +326,11 @@ button {
   box-shadow: 0 0 0 3px rgba(255, 159, 10, 0.18);
 }
 
+.status-dot.quiet {
+  background: #64d2ff;
+  box-shadow: 0 0 0 3px rgba(100, 210, 255, 0.18);
+}
+
 .status-dot.paused {
   background: var(--text-tertiary);
 }
@@ -334,6 +345,16 @@ button {
   flex-direction: column;
   gap: 6px;
   margin-bottom: 14px;
+}
+
+.form-row-split {
+  display: flex;
+  gap: 8px;
+}
+
+.form-row-split > * {
+  flex: 1;
+  min-width: 0;
 }
 
 .form-group label {

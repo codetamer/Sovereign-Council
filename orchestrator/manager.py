@@ -11,13 +11,16 @@ Orchestrates concurrent sovereign councils within a single FastAPI process:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -239,6 +242,54 @@ class CouncilRuntime:
 # ==============================================================================
 # Multi-Council Manager
 # ==============================================================================
+
+MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024  # 25 MiB per uploaded file
+GIT_AUTO_COMMIT_MAX_BYTES = 5 * 1024 * 1024  # Skip Git commit above 5 MiB to avoid repo bloat
+
+
+def sanitize_upload_filename(raw_name: str) -> str:
+    """Sanitize a browser-supplied filename into a safe single basename."""
+    raw = str(raw_name or "").replace("\\", "/").strip()
+    if "\x00" in raw:
+        raise ValueError("Invalid filename.")
+    base = raw.rsplit("/", 1)[-1].strip()
+    if not base or base in (".", "..") or base.lower() == ".git":
+        raise ValueError("Invalid upload filename.")
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", base)
+    cleaned = re.sub(r"[^A-Za-z0-9._\- ]+", "_", cleaned)
+    cleaned = re.sub(r"\s+", "_", cleaned).strip(" ._")
+    if not cleaned or cleaned in (".", "..") or cleaned.lower() == ".git":
+        raise ValueError("Invalid upload filename.")
+    if len(cleaned) > 180:
+        p = Path(cleaned)
+        suffix = p.suffix[:24]
+        stem = p.stem[: 180 - len(suffix)].rstrip("._- ") or "upload"
+        cleaned = f"{stem}{suffix}"
+    return cleaned
+
+
+def _escape_gitignore_literal(rel_posix: str) -> str:
+    """Escape glob metacharacters so a repo-relative path matches literally in .git/info/exclude."""
+    escaped = re.sub(r"([\\\[\]*?#!])", r"\\\1", rel_posix)
+    return f"/{escaped.lstrip('/')}"
+
+
+def _append_git_info_exclude(shared_dir: Path, rel_posix: str) -> None:
+    """Record a large skipped upload in .git/info/exclude so later auto-commits ignore it."""
+    exclude_file = shared_dir / ".git" / "info" / "exclude"
+    if not (shared_dir / ".git").exists():
+        return
+    pattern = _escape_gitignore_literal(rel_posix)
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    existing_bytes = exclude_file.read_bytes() if exclude_file.exists() else b""
+    existing = existing_bytes.decode("utf-8", errors="ignore").splitlines()
+    if pattern in existing:
+        return
+    with open(exclude_file, "a", encoding="utf-8") as f:
+        if existing_bytes and not existing_bytes.endswith(b"\n"):
+            f.write("\n")
+        f.write(f"{pattern}\n")
+
 
 class CouncilManager:
     """Multi-Council Manager maintaining concurrent council runtimes.
@@ -479,97 +530,104 @@ class CouncilManager:
                 event_callback=lambda ev: self._broadcast_event(sid, ev),
             )
             await ipc_broker.start_general_socket()
+            try:
+                # 6. Provision Initial Seats
+                for seat_data in validated_seats:
+                    s_id = seat_data["id"]
+                    seat_conf = seat_data["config"]
 
-            # 6. Provision Initial Seats
-            for seat_data in validated_seats:
-                s_id = seat_data["id"]
-                seat_conf = seat_data["config"]
+                    # Create private seat workspace
+                    (private_dir / s_id).mkdir(parents=True, exist_ok=True)
 
-                # Create private seat workspace
-                (private_dir / s_id).mkdir(parents=True, exist_ok=True)
+                    # Persist seat in SQLite
+                    seat_rec = SeatRecord(
+                        id=s_id,
+                        session_id=sid,
+                        display_name=seat_data["display_name"],
+                        provider=seat_data["provider"],
+                        model_id=seat_data["model_id"],
+                        role_brief=seat_data["role_brief"],
+                        state="PARKED",
+                        status="ACTIVE",
+                        joined_at_seq_id=0,
+                        config_json=json.dumps(seat_conf) if isinstance(seat_conf, dict) else str(seat_conf),
+                    )
+                    await storage.upsert_seat(seat_rec)
 
-                # Persist seat in SQLite
-                seat_rec = SeatRecord(
-                    id=s_id,
-                    session_id=sid,
-                    display_name=seat_data["display_name"],
-                    provider=seat_data["provider"],
-                    model_id=seat_data["model_id"],
-                    role_brief=seat_data["role_brief"],
-                    state="PARKED",
-                    status="ACTIVE",
-                    joined_at_seq_id=0,
-                    config_json=json.dumps(seat_conf) if isinstance(seat_conf, dict) else str(seat_conf),
+                    # Bind per-seat Unix domain socket
+                    await ipc_broker.register_seat_socket(session_id=sid, seat_id=s_id)
+
+                # 7. Initialize Sandbox Runner & Deterministic Watchdog
+                sandbox_runner = SandboxRunner(workspace_root=ws_dir)
+                watchdog = Watchdog()
+
+                # 8. Initialize Sovereign Event Loop Engine
+                engine = CouncilEngine(
+                    workspace_dir=ws_dir,
+                    storage=storage,
+                    sandbox_runner=sandbox_runner,
+                    git_ledger=git_ledger,
+                    event_broadcaster=lambda ev: self._broadcast_event(sid, ev),
+                    max_tool_steps_per_turn=max_tool_steps,
+                    debounce_ms=debounce_ms,
+                    max_concurrent_seats=max(4, len(validated_seats)),
                 )
-                await storage.upsert_seat(seat_rec)
+                engine.council_manager = self
+                engine.ipc_broker = ipc_broker
 
-                # Bind per-seat Unix domain socket
-                await ipc_broker.register_seat_socket(session_id=sid, seat_id=s_id)
+                # 9. Create CouncilRuntime
+                if hasattr(engine, "get_roster_lock"):
+                    roster_lock = engine.get_roster_lock(sid)
+                else:
+                    roster_lock = asyncio.Lock()
+                    if hasattr(engine, "roster_lock"):
+                        setattr(engine, "roster_lock", roster_lock)
 
-            # 7. Initialize Sandbox Runner & Deterministic Watchdog
-            sandbox_runner = SandboxRunner(workspace_root=ws_dir)
-            watchdog = Watchdog()
+                runtime = CouncilRuntime(
+                    session_id=sid,
+                    storage=storage,
+                    engine=engine,
+                    ipc_broker=ipc_broker,
+                    watchdog=watchdog,
+                    roster_lock=roster_lock,
+                    workspace_dir=ws_dir,
+                    shared_dir=shared_dir,
+                    private_dir=private_dir,
+                    run_dir=run_dir,
+                    git_ledger=git_ledger,
+                    sandbox_runner=sandbox_runner,
+                    metadata={
+                        "id": sid,
+                        "name": name,
+                        "title": name,
+                        "objective": objective,
+                        "config": session_cfg,
+                        "budget_limit_usd": float(budget_usd),
+                        "auto_close_on_handoff": bool(auto_close_on_handoff),
+                        "status": initial_status,
+                        "created_at": getattr(
+                            session_rec, "created_at", datetime.now(timezone.utc).isoformat()
+                        ),
+                    },
+                )
 
-            # 8. Initialize Sovereign Event Loop Engine
-            engine = CouncilEngine(
-                workspace_dir=ws_dir,
-                storage=storage,
-                sandbox_runner=sandbox_runner,
-                git_ledger=git_ledger,
-                event_broadcaster=lambda ev: self._broadcast_event(sid, ev),
-                max_tool_steps_per_turn=max_tool_steps,
-                debounce_ms=debounce_ms,
-                max_concurrent_seats=max(4, len(validated_seats)),
-            )
-            engine.council_manager = self
-            engine.ipc_broker = ipc_broker
+                self.councils[sid] = runtime
 
-            # 9. Create CouncilRuntime
-            if hasattr(engine, "get_roster_lock"):
-                roster_lock = engine.get_roster_lock(sid)
-            else:
-                roster_lock = asyncio.Lock()
-                if hasattr(engine, "roster_lock"):
-                    setattr(engine, "roster_lock", roster_lock)
+                # 10. Start engine if requested
+                if start_immediately:
+                    await engine.start_session(sid)
 
-            runtime = CouncilRuntime(
-                session_id=sid,
-                storage=storage,
-                engine=engine,
-                ipc_broker=ipc_broker,
-                watchdog=watchdog,
-                roster_lock=roster_lock,
-                workspace_dir=ws_dir,
-                shared_dir=shared_dir,
-                private_dir=private_dir,
-                run_dir=run_dir,
-                git_ledger=git_ledger,
-                sandbox_runner=sandbox_runner,
-                metadata={
-                    "id": sid,
-                    "name": name,
-                    "title": name,
-                    "objective": objective,
-                    "config": session_cfg,
-                    "budget_limit_usd": float(budget_usd),
-                    "auto_close_on_handoff": bool(auto_close_on_handoff),
-                    "status": initial_status,
-                    "created_at": getattr(
-                        session_rec, "created_at", datetime.now(timezone.utc).isoformat()
-                    ),
-                },
-            )
-
-            self.councils[sid] = runtime
-
-            # 10. Start engine if requested
-            if start_immediately:
-                await engine.start_session(sid)
-
-            logger.info(
-                f"Council '{name}' ({sid}) created with {len(validated_seats)} seats (status={initial_status})."
-            )
-            return runtime
+                logger.info(
+                    f"Council '{name}' ({sid}) created with {len(validated_seats)} seats (status={initial_status})."
+                )
+                return runtime
+            except BaseException:
+                self.councils.pop(sid, None)
+                try:
+                    await ipc_broker.close()
+                except Exception as close_exc:
+                    logger.debug(f"Failed to close ipc_broker after partial init error for {sid}: {close_exc}")
+                raise
 
     def get_council(self, session_id: str) -> Optional[CouncilRuntime]:
         """Retrieve an active council runtime by session_id."""
@@ -985,7 +1043,7 @@ class CouncilManager:
             )
 
         raw_cfg = dict(config or {})
-        raw_cfg.setdefault("onboarding_mode", onboarding_mode)
+        raw_cfg["onboarding_mode"] = onboarding_mode
         if "thinking_level" in raw_cfg and raw_cfg["thinking_level"] is not None:
             raw_cfg["thinking_level"] = normalize_thinking_level(raw_cfg["thinking_level"])
 
@@ -1034,6 +1092,7 @@ class CouncilManager:
                 status="ACTIVE",
                 joined_at_seq_id=current_seq_id,
                 config_json=json.dumps(raw_cfg),
+                onboarding_mode=onboarding_mode,
             )
             await runtime.storage.upsert_seat(seat_record)
 
@@ -1309,7 +1368,7 @@ class CouncilManager:
             cost_summary = await runtime.storage.get_cost_summary(session_id=session_id)
             spent = float(cost_summary.get("total_cost_usd", 0.0) or 0.0)
             budget_limit = runtime.metadata.get("budget_limit_usd")
-            if budget_limit is not None and spent >= float(budget_limit):
+            if budget_limit is not None and float(budget_limit) > 0.0 and spent >= float(budget_limit):
                 await runtime.storage.update_session(session_id=session_id, status="BUDGET_PAUSED")
                 runtime.metadata["status"] = "BUDGET_PAUSED"
                 return {
@@ -1332,14 +1391,20 @@ class CouncilManager:
             return {"status": "RUNNING", "session_id": session_id, "reopen_note": value}
 
         elif act in ("update_budget", "budget"):
-            new_budget = float(value)
+            try:
+                new_budget = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Budget limit must be a valid finite number >= 0.") from exc
+            if not math.isfinite(new_budget) or new_budget < 0.0:
+                raise ValueError("Budget limit must be a finite number >= 0 (use 0 for unlimited).")
             await runtime.storage.update_session(
                 session_id=session_id, budget_limit_usd=new_budget
             )
             runtime.metadata["budget_limit_usd"] = new_budget
             cost_summary = await runtime.storage.get_cost_summary(session_id=session_id)
             spent = float(cost_summary.get("total_cost_usd", 0.0))
-            if runtime.metadata.get("status") == "BUDGET_PAUSED" and new_budget > spent:
+            cur_status = await runtime.get_status()
+            if cur_status == "BUDGET_PAUSED" and (new_budget <= 0.0 or new_budget > spent):
                 await self.resume_council(session_id)
             return {
                 "status": "success",
@@ -1713,15 +1778,19 @@ class CouncilManager:
             new_auto_close = bool(updates["auto_close_on_handoff"])
             runtime.metadata["auto_close_on_handoff"] = new_auto_close
 
+        clear_cycle_caps = bool(updates.get("clear_cycle_caps", False))
         new_lifecycle_mode: Optional[str] = None
         new_max_waves: Optional[int] = None
         new_max_waves_per_cycle: Optional[int] = None
         new_cycle_budget: Optional[float] = None
-        if any(k in updates for k in ("lifecycle_mode", "max_waves", "max_waves_per_cycle", "cycle_budget_usd")):
-            eff_mode = updates.get("lifecycle_mode") if "lifecycle_mode" in updates and updates["lifecycle_mode"] is not None else getattr(sess, "lifecycle_mode", None)
-            eff_mw = updates.get("max_waves") if "max_waves" in updates else getattr(sess, "max_waves", None)
-            eff_mwc = updates.get("max_waves_per_cycle") if "max_waves_per_cycle" in updates else getattr(sess, "max_waves_per_cycle", None)
-            eff_cb = updates.get("cycle_budget_usd") if "cycle_budget_usd" in updates else getattr(sess, "cycle_budget_usd", None)
+        if clear_cycle_caps or any(k in updates for k in ("lifecycle_mode", "max_waves", "max_waves_per_cycle", "cycle_budget_usd")):
+            raw_mode = updates.get("lifecycle_mode")
+            if "lifecycle_mode" in updates and raw_mode is not None and not str(raw_mode).strip():
+                raise ValueError("lifecycle_mode cannot be empty or whitespace.")
+            eff_mode = raw_mode if "lifecycle_mode" in updates and raw_mode is not None else getattr(sess, "lifecycle_mode", None)
+            eff_mw = updates["max_waves"] if updates.get("max_waves") is not None else (None if clear_cycle_caps else getattr(sess, "max_waves", None))
+            eff_mwc = updates["max_waves_per_cycle"] if updates.get("max_waves_per_cycle") is not None else (None if clear_cycle_caps else getattr(sess, "max_waves_per_cycle", None))
+            eff_cb = updates["cycle_budget_usd"] if updates.get("cycle_budget_usd") is not None else (None if clear_cycle_caps else getattr(sess, "cycle_budget_usd", None))
             lc = validate_lifecycle_config(
                 eff_mode,
                 max_waves=eff_mw,
@@ -1729,10 +1798,10 @@ class CouncilManager:
                 cycle_budget_usd=eff_cb,
                 require_mode=False,
             )
-            new_lifecycle_mode = lc["lifecycle_mode"] if "lifecycle_mode" in updates else None
-            new_max_waves = lc["max_waves"] if "max_waves" in updates else None
-            new_max_waves_per_cycle = lc["max_waves_per_cycle"] if "max_waves_per_cycle" in updates else None
-            new_cycle_budget = lc["cycle_budget_usd"] if "cycle_budget_usd" in updates else None
+            new_lifecycle_mode = lc["lifecycle_mode"] if "lifecycle_mode" in updates and raw_mode is not None else None
+            new_max_waves = lc["max_waves"] if updates.get("max_waves") is not None else None
+            new_max_waves_per_cycle = lc["max_waves_per_cycle"] if updates.get("max_waves_per_cycle") is not None else None
+            new_cycle_budget = lc["cycle_budget_usd"] if updates.get("cycle_budget_usd") is not None else None
 
         if "verification_freeze" in updates and updates["verification_freeze"] is not None:
             vf = updates["verification_freeze"]
@@ -1749,7 +1818,7 @@ class CouncilManager:
             elif freeze_file.exists():
                 freeze_file.unlink()
 
-        await runtime.storage.update_session(
+        updated_sess = await runtime.storage.update_session(
             session_id=session_id,
             title=new_title,
             objective=new_objective,
@@ -1759,11 +1828,13 @@ class CouncilManager:
             max_waves=new_max_waves,
             max_waves_per_cycle=new_max_waves_per_cycle,
             cycle_budget_usd=new_cycle_budget,
+            clear_cycle_caps=clear_cycle_caps,
         )
         runtime.metadata["config"] = sess_cfg
         if hasattr(runtime.ipc_broker, "update_session_config"):
             runtime.ipc_broker.update_session_config(sess_cfg)
 
+        synced_seats: List[Tuple[str, Dict[str, Any]]] = []
         if normalized_thinking is not None:
             # Keep seat-level thinking overrides in sync, matching update_thinking_level()
             async with runtime.roster_lock:
@@ -1794,6 +1865,15 @@ class CouncilManager:
                             config_json=json.dumps(scfg),
                             onboarding_mode=getattr(s, "onboarding_mode", "full_public"),
                         ))
+                        synced_seats.append((s.id, dict(scfg)))
+            for s_id, scfg in synced_seats:
+                self._broadcast_event(session_id, {
+                    "type": "SEAT_UPDATED",
+                    "session_id": session_id,
+                    "seat_id": s_id,
+                    "thinking_level": normalized_thinking,
+                    "config": scfg,
+                })
 
         if new_objective is not None:
             current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
@@ -1808,18 +1888,22 @@ class CouncilManager:
                 payload={"message": note_msg, "action": "update_objective"},
             )
 
-        eff_lm = new_lifecycle_mode if new_lifecycle_mode is not None else getattr(sess, "lifecycle_mode", None)
-        eff_mw = new_max_waves if "max_waves" in updates else getattr(sess, "max_waves", None)
-        eff_mwc = new_max_waves_per_cycle if "max_waves_per_cycle" in updates else getattr(sess, "max_waves_per_cycle", None)
-        eff_cb = new_cycle_budget if "cycle_budget_usd" in updates else getattr(sess, "cycle_budget_usd", None)
+        fresh_sess = updated_sess or await runtime.storage.get_session(session_id)
+        eff_title = getattr(fresh_sess, "title", None) if fresh_sess else (new_title if new_title is not None else runtime.name)
+        eff_obj = getattr(fresh_sess, "objective", None) if fresh_sess else (new_objective if new_objective is not None else runtime.objective)
+        eff_auto_close = bool(getattr(fresh_sess, "auto_close_on_handoff", False)) if fresh_sess else bool(new_auto_close if new_auto_close is not None else False)
+        eff_lm = getattr(fresh_sess, "lifecycle_mode", None) if fresh_sess else new_lifecycle_mode
+        eff_mw = getattr(fresh_sess, "max_waves", None) if fresh_sess else new_max_waves
+        eff_mwc = getattr(fresh_sess, "max_waves_per_cycle", None) if fresh_sess else new_max_waves_per_cycle
+        eff_cb = getattr(fresh_sess, "cycle_budget_usd", None) if fresh_sess else new_cycle_budget
         self._broadcast_event(session_id, {
             "type": "SESSION_CONFIG_UPDATED",
             "session_id": session_id,
             "thinking_level": sess_cfg.get("thinking_level", "auto"),
             "max_tool_steps_per_turn": sess_cfg.get("max_tool_steps_per_turn", runtime.engine.max_tool_steps_per_turn),
-            "title": new_title if new_title is not None else runtime.name,
-            "objective": new_objective if new_objective is not None else runtime.objective,
-            "auto_close_on_handoff": new_auto_close if new_auto_close is not None else bool(getattr(sess, "auto_close_on_handoff", False)),
+            "title": eff_title,
+            "objective": eff_obj,
+            "auto_close_on_handoff": eff_auto_close,
             "lifecycle_mode": eff_lm,
             "max_waves": eff_mw,
             "max_waves_per_cycle": eff_mwc,
@@ -1829,13 +1913,13 @@ class CouncilManager:
         return {
             "status": "success",
             "session_id": session_id,
-            "title": new_title if new_title is not None else runtime.name,
-            "objective": new_objective if new_objective is not None else runtime.objective,
+            "title": eff_title,
+            "objective": eff_obj,
             "lifecycle_mode": eff_lm,
             "max_waves": eff_mw,
             "max_waves_per_cycle": eff_mwc,
             "cycle_budget_usd": eff_cb,
-            "auto_close_on_handoff": new_auto_close if new_auto_close is not None else bool(getattr(sess, "auto_close_on_handoff", False)),
+            "auto_close_on_handoff": eff_auto_close,
             "config": sess_cfg,
         }
 
@@ -1905,8 +1989,11 @@ class CouncilManager:
         sess_cfg["thinking_level"] = normalized
         await runtime.storage.update_session(session_id=session_id, config=sess_cfg)
         runtime.metadata["config"] = sess_cfg
+        if hasattr(runtime.ipc_broker, "update_session_config"):
+            runtime.ipc_broker.update_session_config(sess_cfg)
 
         # Reset any seat-specific overrides back to inherit cleanly OR update if requested
+        synced_seats: List[Tuple[str, Dict[str, Any]]] = []
         async with runtime.roster_lock:
             seats = await runtime.storage.list_seats(session_id=session_id)
             for s in seats:
@@ -1935,6 +2022,16 @@ class CouncilManager:
                         config_json=json.dumps(scfg),
                         onboarding_mode=getattr(s, "onboarding_mode", "full_public"),
                     ))
+                    synced_seats.append((s.id, dict(scfg)))
+
+        for s_id, scfg in synced_seats:
+            self._broadcast_event(session_id, {
+                "type": "SEAT_UPDATED",
+                "session_id": session_id,
+                "seat_id": s_id,
+                "thinking_level": normalized,
+                "config": scfg,
+            })
 
         self._broadcast_event(session_id, {
             "type": "SESSION_CONFIG_UPDATED",
@@ -1948,41 +2045,70 @@ class CouncilManager:
             "thinking_level": normalized,
         }
 
-    async def drop_data_file(
-        self, session_id: str, filename: str, content: Union[str, bytes]
+    async def _commit_or_exclude_shared_file(
+        self,
+        runtime: CouncilRuntime,
+        safe_rel_str: str,
+        size_bytes: int,
+        commit_to_git: bool,
+        message: str,
+    ) -> Tuple[Optional[str], bool]:
+        """Commit a single file path as OBSERVER_DATA when <= 5 MB, else add to .git/info/exclude."""
+        should_commit = bool(commit_to_git and size_bytes <= GIT_AUTO_COMMIT_MAX_BYTES)
+        if not should_commit:
+            def _exclude() -> None:
+                with runtime.git_ledger._lock:
+                    _append_git_info_exclude(runtime.shared_dir, safe_rel_str)
+            await asyncio.to_thread(_exclude)
+            return None, False
+
+        def _commit_one() -> Optional[str]:
+            ledger = runtime.git_ledger
+            with ledger._lock:
+                ledger.auto_init()
+                ledger._run_git(["add", "--", safe_rel_str], check=True)
+                staged = ledger._run_git(["diff", "--cached", "--name-only"], check=False)
+                if not staged.stdout.strip():
+                    return ledger.get_head_commit()
+                author_name, author_email = ledger._sanitize_author_identity("OBSERVER_DATA")
+                author = f"{author_name} <{author_email}>"
+                env_override = {
+                    "GIT_AUTHOR_NAME": author_name,
+                    "GIT_AUTHOR_EMAIL": author_email,
+                    "GIT_COMMITTER_NAME": author_name,
+                    "GIT_COMMITTER_EMAIL": author_email,
+                }
+                ledger._run_git(["commit", "-m", message, f"--author={author}"], extra_env=env_override)
+                return ledger.get_head_commit()
+
+        commit_sha = await asyncio.to_thread(_commit_one)
+        return commit_sha, True
+
+    async def _log_and_broadcast_file_drop(
+        self,
+        runtime: CouncilRuntime,
+        session_id: str,
+        safe_rel_str: str,
+        size_bytes: int,
+        sha256_hex: str,
+        commit_sha: Optional[str],
+        git_committed: bool,
+        message: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Write a data file into /shared/ with auto-git commit authored by OBSERVER_DATA."""
-        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
-        if not runtime:
-            raise ValueError(f"Council '{session_id}' not found.")
-
-        # Path traversal & .git guard (shared single source of truth)
-        dest_path, safe_rel_str = self._resolve_shared_path(runtime, filename)
-        safe_rel = Path(safe_rel_str)
-
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        if isinstance(content, bytes):
-            await asyncio.to_thread(dest_path.write_bytes, content)
-            size_bytes = len(content)
-        else:
-            text_str = str(content)
-            await asyncio.to_thread(dest_path.write_text, text_str, encoding="utf-8")
-            size_bytes = len(text_str.encode("utf-8"))
-
-        # Git commit stamped with OBSERVER_DATA
-        commit_sha = await asyncio.to_thread(
-            runtime.git_ledger.auto_commit,
-            seat_id="OBSERVER_DATA",
-            message=f"Observer data dropped: {safe_rel}",
-        )
-
-        # Log room event
         current_wave = runtime.engine._current_wave_ids.get(session_id, 0)
+        sandbox_path = f"/workspace/shared/{safe_rel_str.lstrip('/')}"
+        display_msg = message or (
+            f"[OBSERVER] Uploaded file: `{sandbox_path}`"
+            + ("" if git_committed else " (stored on disk; >5 MB Git cutoff)")
+        )
         drop_payload = {
-            "message": f"[OBSERVER] Data file dropped: {filename}",
-            "filename": str(safe_rel),
+            "message": display_msg,
+            "filename": safe_rel_str,
+            "sandbox_path": sandbox_path,
             "size_bytes": size_bytes,
+            "sha256": sha256_hex,
             "commit_sha": commit_sha,
+            "git_committed": git_committed,
         }
         ev = await runtime.storage.log_event(
             session_id=session_id,
@@ -1994,27 +2120,165 @@ class CouncilManager:
             payload=drop_payload,
             git_commit_sha=commit_sha,
         )
-
         self._broadcast_event(session_id, {
             "type": "OBSERVER_FILE_DROP",
             "session_id": session_id,
             "seq_id": getattr(ev, "seq_id", 0),
             "wave_id": getattr(ev, "wave_id", current_wave),
             "seat_id": "OBSERVER_DATA",
-            "filename": str(safe_rel),
+            "filename": safe_rel_str,
+            "sandbox_path": sandbox_path,
             "size_bytes": size_bytes,
+            "sha256": sha256_hex,
             "commit_sha": commit_sha,
+            "git_committed": git_committed,
             "payload": drop_payload,
             "created_at": getattr(ev, "created_at", None),
         })
-
         return {
             "status": "success",
             "session_id": session_id,
-            "filename": str(safe_rel),
+            "filename": safe_rel_str,
+            "sandbox_path": sandbox_path,
             "size_bytes": size_bytes,
+            "sha256": sha256_hex,
             "commit_sha": commit_sha,
+            "git_committed": git_committed,
+            "seq_id": getattr(ev, "seq_id", 0),
         }
+
+    def _pick_upload_dest(
+        self,
+        runtime: CouncilRuntime,
+        raw_filename: str,
+        overwrite: bool = False,
+    ) -> Tuple[Path, str]:
+        """Resolve a safe upload destination inside /shared/uploads/, auto-suffixing collisions."""
+        clean_name = sanitize_upload_filename(raw_filename)
+        shared_root = runtime.shared_dir.resolve()
+        uploads_dir = runtime.shared_dir / "uploads"
+        if uploads_dir.is_symlink():
+            raise ValueError("Refusing to write into symlinked uploads directory.")
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        uploads_resolved = uploads_dir.resolve()
+        try:
+            uploads_resolved.relative_to(shared_root)
+        except ValueError:
+            raise ValueError("Uploads directory escapes /shared/.")
+
+        candidate_name = clean_name
+        dest_path = uploads_resolved / candidate_name
+        if not overwrite:
+            p = Path(clean_name)
+            stem, suffix = p.stem or "upload", p.suffix
+            idx = 2
+            while dest_path.exists() or dest_path.is_symlink():
+                if idx > 1000:
+                    candidate_name = f"{stem}-{uuid.uuid4().hex[:8]}{suffix}"
+                    dest_path = uploads_resolved / candidate_name
+                    break
+                candidate_name = f"{stem}-{idx}{suffix}"
+                dest_path = uploads_resolved / candidate_name
+                idx += 1
+        elif dest_path.is_symlink():
+            raise ValueError("Refusing to overwrite symlink in /shared/uploads/.")
+
+        safe_rel = f"uploads/{candidate_name}"
+        return dest_path, safe_rel
+
+    async def save_uploaded_file_from_temp(
+        self,
+        session_id: str,
+        raw_filename: str,
+        temp_path: Path,
+        size_bytes: int,
+        sha256_hex: str,
+        overwrite: bool = False,
+    ) -> Dict[str, Any]:
+        """Atomically move a streamed temp upload into /shared/uploads/ with Git cutoff + event log."""
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+
+        dest_path, safe_rel_str = self._pick_upload_dest(runtime, raw_filename, overwrite=overwrite)
+        if dest_path.is_symlink():
+            raise ValueError("Refusing to overwrite symlink.")
+
+        def _move() -> None:
+            os.replace(str(temp_path), str(dest_path))
+
+        await asyncio.to_thread(_move)
+        commit_sha, git_committed = await self._commit_or_exclude_shared_file(
+            runtime=runtime,
+            safe_rel_str=safe_rel_str,
+            size_bytes=size_bytes,
+            commit_to_git=True,
+            message=f"Observer uploaded file: {safe_rel_str}",
+        )
+        return await self._log_and_broadcast_file_drop(
+            runtime=runtime,
+            session_id=session_id,
+            safe_rel_str=safe_rel_str,
+            size_bytes=size_bytes,
+            sha256_hex=sha256_hex,
+            commit_sha=commit_sha,
+            git_committed=git_committed,
+        )
+
+    async def drop_data_file(
+        self,
+        session_id: str,
+        filename: str,
+        content: Union[str, bytes],
+        commit_to_git: bool = True,
+    ) -> Dict[str, Any]:
+        """Atomically write a data file into /shared/ with OBSERVER_DATA Git commit (<= 5 MB)."""
+        runtime = self.get_council(session_id) or await self.ensure_runtime(session_id)
+        if not runtime:
+            raise ValueError(f"Council '{session_id}' not found.")
+
+        # Path traversal & .git guard (shared single source of truth)
+        dest_path, safe_rel_str = self._resolve_shared_path(runtime, filename)
+        if dest_path.is_symlink():
+            raise ValueError("Refusing to overwrite symlink in /shared/.")
+        raw_bytes = content if isinstance(content, bytes) else str(content).encode("utf-8")
+        size_bytes = len(raw_bytes)
+        sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+
+        def _write_atomic() -> None:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".drop_", dir=str(dest_path.parent))
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw_bytes)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_name, str(dest_path))
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+
+        await asyncio.to_thread(_write_atomic)
+        commit_sha, git_committed = await self._commit_or_exclude_shared_file(
+            runtime=runtime,
+            safe_rel_str=safe_rel_str,
+            size_bytes=size_bytes,
+            commit_to_git=commit_to_git,
+            message=f"Observer data dropped: {safe_rel_str}",
+        )
+        return await self._log_and_broadcast_file_drop(
+            runtime=runtime,
+            session_id=session_id,
+            safe_rel_str=safe_rel_str,
+            size_bytes=size_bytes,
+            sha256_hex=sha256_hex,
+            commit_sha=commit_sha,
+            git_committed=git_committed,
+            message=f"[OBSERVER] Data file dropped: {filename}",
+        )
 
     def _resolve_shared_path(self, runtime: CouncilRuntime, filename: str) -> Tuple[Path, str]:
         """Resolve a user-supplied filename strictly inside runtime.shared_dir (forbids .git & root)."""
@@ -2198,7 +2462,12 @@ class CouncilManager:
         from orchestrator.coordinator import ExecutiveHandoffGenerator
         generator = ExecutiveHandoffGenerator()
         sess = await runtime.storage.get_session(session_id)
-        cur_status = "AWAITING_REVIEW" if mark_awaiting_review else (getattr(sess, "status", "QUIET_PARKED") if sess else "QUIET_PARKED")
+        existing_status = getattr(sess, "status", "QUIET_PARKED") if sess else "QUIET_PARKED"
+        if mark_awaiting_review and existing_status in ("COMPLETED", "TERMINATED"):
+            raise ValueError(
+                f"Cannot mark council '{session_id}' as AWAITING_REVIEW from terminal status '{existing_status}'."
+            )
+        cur_status = "AWAITING_REVIEW" if mark_awaiting_review else existing_status
         card_obj = await generator.generate_handoff(
             session_id=session_id,
             workspace_dir=runtime.workspace_dir,
@@ -2212,7 +2481,29 @@ class CouncilManager:
         card["reason"] = reason
 
         if mark_awaiting_review:
+            # Pause engine cleanly (clear _pause_events, cancel pending coalesce timer & queued state tasks)
+            # without emitting a spurious PAUSED status before AWAITING_REVIEW.
+            pause_ev = getattr(runtime.engine, "_pause_events", {}).get(session_id)
+            if pause_ev is not None:
+                pause_ev.clear()
+            timer = getattr(runtime.engine, "_coalesce_timer_tasks", {}).pop(session_id, None)
+            if timer and not timer.done():
+                timer.cancel()
+            for key in [k for k in list(getattr(runtime.engine, "_queued_state_tasks", {}).keys()) if k[0] == session_id]:
+                q_task = runtime.engine._queued_state_tasks.pop(key, None)
+                if q_task and not q_task.done():
+                    q_task.cancel()
+            queued = getattr(runtime.engine, "_coalesce_queues", {}).pop(session_id, set())
+            if queued:
+                valid_queued = {
+                    q_sid for q_sid in queued
+                    if q_sid and not runtime.engine.is_seat_removed(session_id, q_sid)
+                }
+                if valid_queued:
+                    runtime.engine._paused_coalesce_queues.setdefault(session_id, set()).update(valid_queued)
+
             await runtime.storage.update_session_status("AWAITING_REVIEW", session_id=session_id)
+            runtime.metadata["status"] = "AWAITING_REVIEW"
             card["status"] = "AWAITING_REVIEW"
             self._broadcast_event(session_id, {
                 "type": "SESSION_STATUS",
@@ -2220,6 +2511,20 @@ class CouncilManager:
                 "status": "AWAITING_REVIEW",
                 "reason": reason,
             })
+
+        # Persist synthesized card in coordinator_messages when coordinator is attached
+        if self.coordinator and hasattr(self.coordinator, "record_message"):
+            card_md = card.get("markdown") or ""
+            try:
+                await self.coordinator.record_message(
+                    role="assistant",
+                    content=f"[EXECUTIVE_HANDOFF_CARD]\n{card_md}",
+                    active_session_id=session_id,
+                    tool_calls=[],
+                    cost_usd=0.0,
+                )
+            except Exception as rec_exc:
+                logger.warning(f"Failed to persist synthesized handoff card for {session_id}: {rec_exc}")
 
         self._broadcast_event(session_id, {
             "type": "HANDOFF_CARD",
@@ -2918,140 +3223,146 @@ class CouncilManager:
             event_callback=lambda ev: self._broadcast_event(session_id, ev),
         )
         await ipc_broker.start_general_socket()
-
-        # Re-register sockets for all active seats and reset transient crash states
-        seats = await storage.list_seats(session_id=session_id)
-        interrupted_seat_ids: List[str] = []
-        for s in seats:
-            if getattr(s, "status", "ACTIVE") == "ACTIVE":
-                if getattr(s, "state", "PARKED") in ("THINKING", "EXECUTING", "QUEUED"):
-                    interrupted_seat_ids.append(s.id)
-                    try:
-                        await storage.update_seat_state(s.id, "PARKED", session_id=session_id)
-                    except Exception:
-                        pass
-                try:
-                    await ipc_broker.register_seat_socket(
-                        session_id=session_id, seat_id=s.id
-                    )
-                except Exception as e:
-                    logger.debug(f"Socket registration during recovery for {s.id}: {e}")
-
-        sandbox_runner = SandboxRunner(workspace_root=ws_dir)
-        watchdog = Watchdog()
-
-        engine = CouncilEngine(
-            workspace_dir=ws_dir,
-            storage=storage,
-            sandbox_runner=sandbox_runner,
-            git_ledger=git_ledger,
-            event_broadcaster=lambda ev: self._broadcast_event(session_id, ev),
-            max_tool_steps_per_turn=max_tool_steps,
-            debounce_ms=debounce_ms,
-            max_concurrent_seats=max(4, len(seats)),
-        )
-        engine.council_manager = self
-        engine.ipc_broker = ipc_broker
-        engine._active_wave_locks.setdefault(session_id, asyncio.Lock())
-        pause_ev = engine._pause_events.setdefault(session_id, asyncio.Event())
-        if getattr(sess, "status", "") in ("RUNNING", "CLOSING_WINDOW"):
-            pause_ev.set()
-        else:
-            pause_ev.clear()
-
-        # Re-populate removed seats and wave counter
-        active_seat_objs = []
-        for s in seats:
-            if getattr(s, "status", "ACTIVE") == "REMOVED":
-                engine._removed_seats.setdefault(session_id, set()).add(s.id)
-            else:
-                active_seat_objs.append(s)
-
         try:
-            events = await storage.get_events(session_id=session_id)
-            if events:
-                engine._current_wave_ids[session_id] = max(
-                    int(getattr(e, "wave_id", 0) or 0) for e in events
-                )
+            # Re-register sockets for all active seats and reset transient crash states
+            seats = await storage.list_seats(session_id=session_id)
+            interrupted_seat_ids: List[str] = []
+            for s in seats:
+                if getattr(s, "status", "ACTIVE") == "ACTIVE":
+                    if getattr(s, "state", "PARKED") in ("THINKING", "EXECUTING", "QUEUED"):
+                        interrupted_seat_ids.append(s.id)
+                        try:
+                            await storage.update_seat_state(s.id, "PARKED", session_id=session_id)
+                        except Exception:
+                            pass
+                    try:
+                        await ipc_broker.register_seat_socket(
+                            session_id=session_id, seat_id=s.id
+                        )
+                    except Exception as e:
+                        logger.debug(f"Socket registration during recovery for {s.id}: {e}")
+
+            sandbox_runner = SandboxRunner(workspace_root=ws_dir)
+            watchdog = Watchdog()
+
+            engine = CouncilEngine(
+                workspace_dir=ws_dir,
+                storage=storage,
+                sandbox_runner=sandbox_runner,
+                git_ledger=git_ledger,
+                event_broadcaster=lambda ev: self._broadcast_event(session_id, ev),
+                max_tool_steps_per_turn=max_tool_steps,
+                debounce_ms=debounce_ms,
+                max_concurrent_seats=max(4, len(seats)),
+            )
+            engine.council_manager = self
+            engine.ipc_broker = ipc_broker
+            engine._active_wave_locks.setdefault(session_id, asyncio.Lock())
+            pause_ev = engine._pause_events.setdefault(session_id, asyncio.Event())
+            if getattr(sess, "status", "") in ("RUNNING", "CLOSING_WINDOW"):
+                pause_ev.set()
             else:
-                engine._current_wave_ids[session_id] = 0
+                pause_ev.clear()
 
-            # Reconstruct closing window state if server restarted mid-closing-window
-            if getattr(sess, "status", "") == "CLOSING_WINDOW":
-                from orchestrator.engine import ClosingWindowState
+            # Re-populate removed seats and wave counter
+            active_seat_objs = []
+            for s in seats:
+                if getattr(s, "status", "ACTIVE") == "REMOVED":
+                    engine._removed_seats.setdefault(session_id, set()).add(s.id)
+                else:
+                    active_seat_objs.append(s)
 
-                initiator_id = getattr(sess, "closing_initiator_seat_id", None) or (
-                    active_seat_objs[0].id if active_seat_objs else "seat_1"
-                )
-                initiator_obj = next((s for s in active_seat_objs if s.id == initiator_id), None)
-                initiator_name = getattr(initiator_obj, "display_name", initiator_id) if initiator_obj else initiator_id
-                agreed = {initiator_id}
-                for ev in reversed(events):
-                    if getattr(ev, "event_type", "") == "SIGNAL_COORDINATOR":
-                        raw_p = getattr(ev, "payload", {}) or {}
-                        if isinstance(raw_p, str):
-                            try:
-                                p = json.loads(raw_p)
-                            except Exception:
+            try:
+                events = await storage.get_events(session_id=session_id)
+                if events:
+                    engine._current_wave_ids[session_id] = max(
+                        int(getattr(e, "wave_id", 0) or 0) for e in events
+                    )
+                else:
+                    engine._current_wave_ids[session_id] = 0
+
+                # Reconstruct closing window state if server restarted mid-closing-window
+                if getattr(sess, "status", "") == "CLOSING_WINDOW":
+                    from orchestrator.engine import ClosingWindowState
+
+                    initiator_id = getattr(sess, "closing_initiator_seat_id", None) or (
+                        active_seat_objs[0].id if active_seat_objs else "seat_1"
+                    )
+                    initiator_obj = next((s for s in active_seat_objs if s.id == initiator_id), None)
+                    initiator_name = getattr(initiator_obj, "display_name", initiator_id) if initiator_obj else initiator_id
+                    agreed = {initiator_id}
+                    for ev in reversed(events):
+                        if getattr(ev, "event_type", "") == "SIGNAL_COORDINATOR":
+                            raw_p = getattr(ev, "payload", {}) or {}
+                            if isinstance(raw_p, str):
+                                try:
+                                    p = json.loads(raw_p)
+                                except Exception:
+                                    p = {}
+                            elif isinstance(raw_p, dict):
+                                p = raw_p
+                            else:
                                 p = {}
-                        elif isinstance(raw_p, dict):
-                            p = raw_p
-                        else:
-                            p = {}
-                        st = p.get("signal_type")
-                        if st == "OBJECT_TO_CLOSE":
-                            break
-                        if st in ("OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE") and getattr(ev, "seat_id", None):
-                            agreed.add(ev.seat_id)
-                pending = {s.id for s in active_seat_objs if s.id not in agreed}
-                engine._closing_states[session_id] = ClosingWindowState(
-                    session_id=session_id,
-                    initiator_seat_id=initiator_id,
-                    initiator_display_name=initiator_name,
-                    summary="",
-                    pending_seat_ids=pending,
-                    agreed_seat_ids=agreed,
-                    wave_id=engine._current_wave_ids[session_id],
-                )
-        except Exception as e:
-            logger.debug(f"Wave/closing state restoration skipped for {session_id}: {e}")
+                            st = p.get("signal_type")
+                            if st == "OBJECT_TO_CLOSE":
+                                break
+                            if st in ("OBJECTIVE_COMPLETE", "AGREE_TO_CLOSE") and getattr(ev, "seat_id", None):
+                                agreed.add(ev.seat_id)
+                    pending = {s.id for s in active_seat_objs if s.id not in agreed}
+                    engine._closing_states[session_id] = ClosingWindowState(
+                        session_id=session_id,
+                        initiator_seat_id=initiator_id,
+                        initiator_display_name=initiator_name,
+                        summary="",
+                        pending_seat_ids=pending,
+                        agreed_seat_ids=agreed,
+                        wave_id=engine._current_wave_ids[session_id],
+                    )
+            except Exception as e:
+                logger.debug(f"Wave/closing state restoration skipped for {session_id}: {e}")
 
-        if hasattr(engine, "get_roster_lock"):
-            roster_lock = engine.get_roster_lock(session_id)
-        else:
-            roster_lock = asyncio.Lock()
-            if hasattr(engine, "roster_lock"):
-                setattr(engine, "roster_lock", roster_lock)
+            if hasattr(engine, "get_roster_lock"):
+                roster_lock = engine.get_roster_lock(session_id)
+            else:
+                roster_lock = asyncio.Lock()
+                if hasattr(engine, "roster_lock"):
+                    setattr(engine, "roster_lock", roster_lock)
 
-        runtime = CouncilRuntime(
-            session_id=session_id,
-            storage=storage,
-            engine=engine,
-            ipc_broker=ipc_broker,
-            watchdog=watchdog,
-            roster_lock=roster_lock,
-            workspace_dir=ws_dir,
-            shared_dir=shared_dir,
-            private_dir=private_dir,
-            run_dir=run_dir,
-            git_ledger=git_ledger,
-            sandbox_runner=sandbox_runner,
-            metadata={
-                "id": session_id,
-                "name": sess.title,
-                "title": sess.title,
-                "objective": sess.objective,
-                "config": session_cfg,
-                "budget_limit_usd": sess.budget_limit_usd,
-                "auto_close_on_handoff": bool(
-                    getattr(sess, "auto_close_on_handoff", 0)
-                ),
-                "status": sess.status,
-                "created_at": sess.created_at,
-                "_recovered_interrupted_seats": interrupted_seat_ids,
-            },
-        )
-        return runtime
+            runtime = CouncilRuntime(
+                session_id=session_id,
+                storage=storage,
+                engine=engine,
+                ipc_broker=ipc_broker,
+                watchdog=watchdog,
+                roster_lock=roster_lock,
+                workspace_dir=ws_dir,
+                shared_dir=shared_dir,
+                private_dir=private_dir,
+                run_dir=run_dir,
+                git_ledger=git_ledger,
+                sandbox_runner=sandbox_runner,
+                metadata={
+                    "id": session_id,
+                    "name": sess.title,
+                    "title": sess.title,
+                    "objective": sess.objective,
+                    "config": session_cfg,
+                    "budget_limit_usd": sess.budget_limit_usd,
+                    "auto_close_on_handoff": bool(
+                        getattr(sess, "auto_close_on_handoff", 0)
+                    ),
+                    "status": sess.status,
+                    "created_at": sess.created_at,
+                    "_recovered_interrupted_seats": interrupted_seat_ids,
+                },
+            )
+            return runtime
+        except BaseException:
+            try:
+                await ipc_broker.close()
+            except Exception as close_exc:
+                logger.debug(f"Failed to close ipc_broker after partial recovery error for {session_id}: {close_exc}")
+            raise
 
     # --------------------------------------------------------------------------
     # Graceful Shutdown

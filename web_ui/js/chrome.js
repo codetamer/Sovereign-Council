@@ -14,6 +14,8 @@ import {
   renderMarkdown,
   stripAnsi,
   showToast,
+  activateModalFocus,
+  releaseModalFocus,
 } from "./utils.js";
 
 const MANAGED_MODALS = [
@@ -59,6 +61,7 @@ let selectedPrivateFilePath = null;
 function statusDotClass(status) {
   const s = String(status || "").toUpperCase();
   if (s === "RUNNING") return "running";
+  if (s === "QUIET_PARKED") return "quiet";
   if (s === "AWAITING_REVIEW" || s === "CLOSING_WINDOW") return "review";
   if (s === "COMPLETED" || s === "ARCHIVED") return "completed";
   return "paused";
@@ -122,6 +125,54 @@ function updateUnreadCoordBadge(increment = false) {
 
 const TERMINAL_SESSION_STATUSES = ["COMPLETED", "ARCHIVED", "TERMINATED", "FAILED"];
 const recentMutationBadgeKeys = new Map();
+const recentMilestoneCardKeys = new Map();
+
+function closeModal(modalId) {
+  if (!modalId) return;
+  if (modalId === "openai-oauth-modal") {
+    stopOAuthPolling();
+  }
+  const modal = document.getElementById(modalId);
+  if (modal?.classList.contains("open")) {
+    modal.classList.remove("open");
+    releaseModalFocus(modal);
+  }
+}
+
+function syncTelemetryCapsRowVisibility(mode) {
+  const capsRow = document.getElementById("telemetry-caps-row");
+  const mwLabel = document.getElementById("telemetry-max-waves-label");
+  const mwInput = document.getElementById("telemetry-max-waves-input");
+  if (capsRow) {
+    capsRow.hidden = !(mode === "bounded" || mode === "continuous");
+  }
+  if (mwLabel) {
+    mwLabel.textContent = mode === "continuous" ? "Waves / cycle" : "Max waves";
+  }
+  if (mwInput) {
+    mwInput.placeholder = mode === "continuous" ? "e.g. 5" : "e.g. 6";
+  }
+}
+
+function applyLifecycleConfigResult(sid, res) {
+  if (!res) return;
+  const applyFields = (target) => {
+    if (!target) return;
+    if ("lifecycle_mode" in res) target.lifecycle_mode = res.lifecycle_mode;
+    if ("max_waves" in res) target.max_waves = res.max_waves;
+    if ("max_waves_per_cycle" in res) target.max_waves_per_cycle = res.max_waves_per_cycle;
+    if ("cycle_budget_usd" in res) target.cycle_budget_usd = res.cycle_budget_usd;
+    if (res.config) target.config = res.config;
+  };
+  if (state.currentSession && state.currentSession.id === sid) {
+    applyFields(state.currentSession);
+  }
+  applyFields((state.sessions || []).find((s) => s.id === sid));
+  updateHeaderTelemetry();
+  actions.updateClosingBanner?.();
+  renderCouncilSwitcher();
+  actions.renderStudioSessions?.();
+}
 
 function scrollCoordStreamToBottom() {
   const stream = document.getElementById("coordinator-chat-stream");
@@ -335,7 +386,7 @@ export function initChrome() {
     btn.addEventListener("click", () => {
       const targetId = btn.dataset.modal;
       if (targetId) {
-        document.getElementById(targetId)?.classList.remove("open");
+        closeModal(targetId);
       } else {
         closeAllModals();
       }
@@ -346,7 +397,7 @@ export function initChrome() {
     const backdrop = document.getElementById(modalId);
     backdrop?.addEventListener("click", (e) => {
       if (e.target === backdrop) {
-        backdrop.classList.remove("open");
+        closeModal(modalId);
       }
     });
   });
@@ -404,6 +455,81 @@ export function initChrome() {
       updateHeaderTelemetry();
     } finally {
       e.target.disabled = false;
+    }
+  });
+
+  // Live council lifecycle_mode & cycle caps controls inside telemetry popover
+  document.getElementById("telemetry-lifecycle-select")?.addEventListener("change", (e) => {
+    syncTelemetryCapsRowVisibility(e.target.value);
+  });
+
+  document.getElementById("btn-telemetry-apply-lifecycle")?.addEventListener("click", async (e) => {
+    const sid = state.currentSessionId;
+    if (!sid) return;
+    const modeSel = document.getElementById("telemetry-lifecycle-select");
+    const mwEl = document.getElementById("telemetry-max-waves-input");
+    const cbEl = document.getElementById("telemetry-cycle-budget-input");
+    const btn = e.currentTarget;
+    const mode = modeSel?.value || "";
+    if (!mode) {
+      showToast("Choose a lifecycle mode (Mission, Continuous, or Bounded).", "warning");
+      modeSel?.focus();
+      return;
+    }
+
+    const rawMw = Number.parseInt(mwEl?.value || "", 10);
+    const rawCb = Number.parseFloat(cbEl?.value || "");
+    const prevMode = String(state.currentSession?.lifecycle_mode || "");
+    const payload = { lifecycle_mode: mode };
+
+    if (mode === "mission") {
+      payload.clear_cycle_caps = true;
+    } else if (mode === "bounded") {
+      if (prevMode && prevMode !== "bounded") {
+        payload.clear_cycle_caps = true;
+      }
+      if (Number.isFinite(rawMw) && rawMw >= 1) payload.max_waves = rawMw;
+      if (Number.isFinite(rawCb) && rawCb > 0) payload.cycle_budget_usd = rawCb;
+      if (!payload.max_waves && !payload.cycle_budget_usd) {
+        showToast("Bounded mode requires at least Max Waves or Cycle Budget ($).", "warning");
+        mwEl?.focus();
+        return;
+      }
+    } else if (mode === "continuous") {
+      if (prevMode && prevMode !== "continuous") {
+        payload.clear_cycle_caps = true;
+      } else if (!Number.isFinite(rawMw) && !Number.isFinite(rawCb)) {
+        payload.clear_cycle_caps = true;
+      }
+      if (Number.isFinite(rawMw) && rawMw >= 1) payload.max_waves_per_cycle = rawMw;
+      if (Number.isFinite(rawCb) && rawCb > 0) payload.cycle_budget_usd = rawCb;
+    }
+
+    btn.disabled = true;
+    try {
+      const res = await api.updateSessionConfig(sid, payload);
+      applyLifecycleConfigResult(sid, res);
+      showToast(`Lifecycle updated to ${mode}`, "success");
+    } catch (err) {
+      showToast(`Failed to update lifecycle mode: ${err.message}`, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-telemetry-clear-caps")?.addEventListener("click", async (e) => {
+    const sid = state.currentSessionId;
+    if (!sid) return;
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api.updateSessionConfig(sid, { clear_cycle_caps: true });
+      applyLifecycleConfigResult(sid, res);
+      showToast("Cycle caps cleared", "success");
+    } catch (err) {
+      showToast(`Failed to clear caps: ${err.message}`, "error");
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -471,7 +597,6 @@ export function updateToolbarForView(viewName) {
   const session = state.currentSession;
   const status = String(session?.status || "PAUSED").toUpperCase();
   const isRunning = status === "RUNNING";
-  const isTerminated = status === "TERMINATED";
   const isCompleted = TERMINAL_SESSION_STATUSES.includes(status);
   const isAwaitingReview = status === "AWAITING_REVIEW";
   const transportDisabled = !state.currentSessionId || isCompleted || isAwaitingReview;
@@ -553,6 +678,7 @@ export function renderCouncilSwitcher() {
   const buckets = {
     active: [],
     review: [],
+    quiet: [],
     paused: [],
     archived: [],
   };
@@ -561,6 +687,8 @@ export function renderCouncilSwitcher() {
     const st = String(s.status || "PAUSED").toUpperCase();
     if (st === "RUNNING") {
       buckets.active.push(s);
+    } else if (st === "QUIET_PARKED") {
+      buckets.quiet.push(s);
     } else if (st === "AWAITING_REVIEW" || st === "CLOSING_WINDOW") {
       buckets.review.push(s);
     } else if (st === "COMPLETED" || st === "ARCHIVED" || st === "FAILED" || st === "TERMINATED") {
@@ -589,12 +717,13 @@ export function renderCouncilSwitcher() {
       btn.className = `switcher-item${isSelected ? " active" : ""}`;
       const seatCount = s.seat_count ?? (Array.isArray(s.seats) ? s.seats.length : 0);
       const costStr = formatCurrency(s.total_cost_usd || 0, 2);
+      const modeTag = s.lifecycle_mode ? ` · ${s.lifecycle_mode}` : "";
 
       btn.innerHTML = `
         <span class="status-dot ${statusDotClass(s.status)}"></span>
         <span class="switcher-item-body">
           <span class="switcher-item-title">${escapeHtml(s.title || s.id)}</span>
-          <span class="switcher-item-meta mono-num">${escapeHtml(s.id)} · ${seatCount} seats · ${costStr}</span>
+          <span class="switcher-item-meta mono-num">${escapeHtml(s.id)}${escapeHtml(modeTag)} · ${seatCount} ${seatCount === 1 ? "seat" : "seats"} · ${costStr}</span>
         </span>
         ${isSelected ? '<span class="switcher-item-check" aria-hidden="true">✓</span>' : ""}
       `;
@@ -608,6 +737,7 @@ export function renderCouncilSwitcher() {
 
   renderBucket("switcher-active-list", buckets.active, "No active councils");
   renderBucket("switcher-review-list", buckets.review, "None awaiting review");
+  renderBucket("switcher-quiet-list", buckets.quiet, "None idle & synced");
   renderBucket("switcher-paused-list", buckets.paused, "No paused councils");
   renderBucket("switcher-archived-list", buckets.archived, "No archived councils");
 }
@@ -640,7 +770,10 @@ export function updateHeaderTelemetry() {
 
   const statusTextEl = document.getElementById("session-status-text");
   const statusPillDot = document.querySelector("#session-status-pill .status-dot");
-  if (statusTextEl) statusTextEl.textContent = status;
+  if (statusTextEl) {
+    statusTextEl.textContent = status === "QUIET_PARKED" ? "Idle & Synced · $0" : status;
+    statusTextEl.title = status;
+  }
   if (statusPillDot) statusPillDot.className = `status-dot ${statusDotClass(status)}`;
 
   // Sandbox & execution indicator
@@ -692,6 +825,39 @@ export function updateHeaderTelemetry() {
     const clampedSteps = Number.isFinite(rawSteps) ? Math.max(4, Math.min(64, Math.round(rawSteps))) : 32;
     stepsInput.value = String(clampedSteps);
     stepsInput.disabled = !session || TERMINAL_SESSION_STATUSES.includes(status);
+  }
+
+  const isDisabledSession = !session || TERMINAL_SESSION_STATUSES.includes(status);
+  const lcSelect = document.getElementById("telemetry-lifecycle-select");
+  const mwInput = document.getElementById("telemetry-max-waves-input");
+  const cbInput = document.getElementById("telemetry-cycle-budget-input");
+  const applyLcBtn = document.getElementById("btn-telemetry-apply-lifecycle");
+  const clearCapsBtn = document.getElementById("btn-telemetry-clear-caps");
+  const activeMode = String(session?.lifecycle_mode || "").toLowerCase();
+  if (lcSelect) {
+    if (document.activeElement !== lcSelect) {
+      lcSelect.value = ["mission", "continuous", "bounded"].includes(activeMode) ? activeMode : "";
+    }
+    lcSelect.disabled = isDisabledSession;
+    syncTelemetryCapsRowVisibility(lcSelect.value);
+  }
+  if (mwInput) {
+    if (document.activeElement !== mwInput) {
+      const mwVal = activeMode === "continuous" ? session?.max_waves_per_cycle : session?.max_waves;
+      mwInput.value = mwVal ? String(mwVal) : "";
+    }
+    mwInput.disabled = isDisabledSession;
+  }
+  if (cbInput) {
+    if (document.activeElement !== cbInput) {
+      cbInput.value = session?.cycle_budget_usd ? String(session.cycle_budget_usd) : "";
+    }
+    cbInput.disabled = isDisabledSession;
+  }
+  if (applyLcBtn) applyLcBtn.disabled = isDisabledSession;
+  if (clearCapsBtn) {
+    const hasCaps = Boolean(session?.max_waves || session?.max_waves_per_cycle || session?.cycle_budget_usd);
+    clearCapsBtn.disabled = isDisabledSession || !hasCaps;
   }
 
   // Firewall pending badge counters
@@ -817,7 +983,9 @@ export function updateCoordinatorIdentityUI() {
   const subEl = document.getElementById("coord-drawer-sub");
   const thinkEl = document.getElementById("coord-thinking-select");
   const info = state.coordinatorInfo || { provider: "ollama", model_id: "glm-5.3", thinking_level: "high" };
-  const thinkLevel = info.thinking_level || "high";
+  const rawThink = String(info.thinking_level || "high").toLowerCase();
+  const validLevels = ["auto", "off", "low", "medium", "high", "xhigh"];
+  const thinkLevel = validLevels.includes(rawThink) ? rawThink : "high";
   if (titleEl) {
     titleEl.textContent = "Coordinator";
   }
@@ -833,17 +1001,21 @@ export function openCoordinatorDrawer() {
   actions.clearStudioAutoEnterTimer?.();
   closeAllPopovers();
   closeMindDrawer();
-  document.getElementById("coordinator-drawer-overlay")?.classList.add("open");
-  document.getElementById("coordinator-drawer")?.classList.add("open");
+  const overlay = document.getElementById("coordinator-drawer-overlay");
+  const drawer = document.getElementById("coordinator-drawer");
+  overlay?.classList.add("open");
+  drawer?.classList.add("open");
   updateUnreadCoordBadge(false);
-  setTimeout(() => {
-    document.getElementById("coordinator-input")?.focus();
-  }, 160);
+  activateModalFocus(drawer, document.getElementById("coordinator-input"));
 }
 
 export function closeCoordinatorDrawer() {
+  const drawer = document.getElementById("coordinator-drawer");
   document.getElementById("coordinator-drawer-overlay")?.classList.remove("open");
-  document.getElementById("coordinator-drawer")?.classList.remove("open");
+  if (drawer?.classList.contains("open")) {
+    drawer.classList.remove("open");
+    releaseModalFocus(drawer);
+  }
 }
 
 function parseHandoffFromHistoryItem(item) {
@@ -1318,27 +1490,34 @@ export function renderAssistancePetition(petition) {
 function applyHandoffCardResolvedState(card, sessionStatus) {
   if (!card) return;
   const normalized = String(sessionStatus || "AWAITING_REVIEW").toUpperCase();
-  const isResolved = normalized !== "AWAITING_REVIEW" && normalized !== "CLOSING_WINDOW";
+  const isQuiet = normalized === "QUIET_PARKED";
+  const isActionable =
+    normalized === "AWAITING_REVIEW" || normalized === "CLOSING_WINDOW" || isQuiet;
+  const isResolved = !isActionable;
 
   const statusBadge = card.querySelector(".handoff-status-badge");
   const sid = card.dataset.sessionId || "";
   if (statusBadge) {
-    statusBadge.textContent = `${sid} · ${normalized}`;
+    statusBadge.textContent = isQuiet
+      ? `${sid} · Idle & Synced · $0`
+      : `${sid} · ${normalized}`;
   }
 
   const acceptBtn = card.querySelector(".handoff-accept-btn");
   const reopenBtn = card.querySelector(".handoff-reopen-btn");
   if (acceptBtn) {
     acceptBtn.disabled = isResolved;
-    acceptBtn.textContent =
-      normalized === "COMPLETED" || normalized === "ARCHIVED"
+    acceptBtn.textContent = isQuiet
+      ? "Archive"
+      : normalized === "COMPLETED" || normalized === "ARCHIVED"
         ? "Accepted ✓"
         : "Accept & Archive";
   }
   if (reopenBtn) {
     reopenBtn.disabled = isResolved;
-    reopenBtn.textContent =
-      normalized === "RUNNING" || normalized === "PAUSED"
+    reopenBtn.textContent = isQuiet
+      ? "Wake Next Cycle…"
+      : normalized === "RUNNING" || normalized === "PAUSED"
         ? "Reopened"
         : "Reopen…";
   }
@@ -1348,20 +1527,36 @@ function applyHandoffCardResolvedState(card, sessionStatus) {
 export function syncHandoffCardsStatus(sessionId, sessionStatus) {
   const stream = document.getElementById("coordinator-chat-stream");
   if (!stream || !sessionId) return;
-  stream.querySelectorAll(`.coord-handoff-card[data-session-id="${CSS.escape(sessionId)}"]`).forEach((card) => {
-    applyHandoffCardResolvedState(card, sessionStatus);
-  });
+  stream
+    .querySelectorAll(`.coord-handoff-card:not(.coord-milestone-card)[data-session-id="${CSS.escape(sessionId)}"]`)
+    .forEach((card) => {
+      applyHandoffCardResolvedState(card, sessionStatus);
+    });
 }
 
 export function renderMilestoneCard(card) {
   const stream = document.getElementById("coordinator-chat-stream");
-  if (!stream || !card) return;
-  const welcome = stream.querySelector(".coord-welcome-card");
-  if (welcome) welcome.remove();
+  if (!stream || !card) return false;
 
   const sid = card.session_id || state.currentSessionId || "";
   const isReview = String(card.signal_type || "").toUpperCase() === "READY_FOR_REVIEW";
   const label = card.label || card.git_tag || (isReview ? "Ready for Review" : "Milestone");
+  const dedupKey = `${sid}:${card.seq_id || card.git_tag || label}`;
+
+  const now = Date.now();
+  for (const [key, ts] of recentMilestoneCardKeys.entries()) {
+    if (now - ts >= 60000) recentMilestoneCardKeys.delete(key);
+  }
+  if (
+    recentMilestoneCardKeys.has(dedupKey) ||
+    Array.from(stream.querySelectorAll(".coord-milestone-card")).some(
+      (existing) => existing.dataset.milestoneKey === dedupKey
+    )
+  ) {
+    return false;
+  }
+  recentMilestoneCardKeys.set(dedupKey, now);
+
   const artifacts = Array.isArray(card.artifact_paths) ? card.artifact_paths : [];
   const artifactsHtml = artifacts.length
     ? `<div class="handoff-deliverables">${artifacts
@@ -1375,6 +1570,7 @@ export function renderMilestoneCard(card) {
   const el = document.createElement("div");
   el.className = "coord-handoff-card coord-milestone-card";
   el.dataset.sessionId = sid;
+  el.dataset.milestoneKey = dedupKey;
   el.innerHTML = `
     <div class="launch-card-header">
       <div class="launch-card-title">${isReview ? "📋 Ready for Review" : "🏁 Milestone"} · ${escapeHtml(label)}</div>
@@ -1388,20 +1584,33 @@ export function renderMilestoneCard(card) {
     </div>
   `;
   el.querySelectorAll(".handoff-file-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const p = btn.dataset.path;
-      if (p) actions.openSharedFileInDeck?.(p);
+      if (!p) return;
+      closeCoordinatorDrawer();
+      if (sid && sid !== state.currentSessionId) {
+        await actions.selectSession?.(sid);
+      } else {
+        actions.switchView?.("deck");
+      }
+      actions.openSharedFileInDeck?.(p);
     });
   });
   el.querySelector(".milestone-fork-btn")?.addEventListener("click", async () => {
+    closeCoordinatorDrawer();
+    if (sid && sid !== state.currentSessionId) {
+      await actions.selectSession?.(sid);
+    }
+    openModal("fork-modal");
     const seqInput = document.getElementById("fork-target-seq");
     const titleInput = document.getElementById("fork-session-title");
     if (seqInput) seqInput.value = String(card.seq_id);
     if (titleInput) titleInput.value = `Fork @ ${label}`;
-    openModal("fork-modal");
   });
   stream.appendChild(el);
-  stream.scrollTop = stream.scrollHeight;
+  updateUnreadCoordBadge(true);
+  scrollCoordStreamToBottom();
+  return true;
 }
 
 export function renderHandoffCard(handoff, options = {}) {
@@ -1637,14 +1846,20 @@ export async function openMindDrawer(seatId, initialTab = "thoughts") {
   syncMindDrawerTabs(state.activeDrawerTab);
 
   document.getElementById("mind-drawer-overlay")?.classList.add("open");
-  document.getElementById("mind-drawer")?.classList.add("open");
+  const drawer = document.getElementById("mind-drawer");
+  drawer?.classList.add("open");
+  activateModalFocus(drawer, document.getElementById("btn-close-drawer"));
 
   await refreshMindDrawerContent();
 }
 
 export function closeMindDrawer() {
+  const drawer = document.getElementById("mind-drawer");
   document.getElementById("mind-drawer-overlay")?.classList.remove("open");
-  document.getElementById("mind-drawer")?.classList.remove("open");
+  if (drawer?.classList.contains("open")) {
+    drawer.classList.remove("open");
+    releaseModalFocus(drawer);
+  }
 }
 
 export async function refreshMindDrawerContent() {
@@ -1898,13 +2113,17 @@ export function renderArenasModal() {
         <div class="arena-card-desc">${escapeHtml(arena.description || arena.objective || "")}</div>
       </div>
       ${seatRowsHtml ? `<div class="arena-seats-list">${seatRowsHtml}</div>` : ""}
-      <div class="arena-card-mode-row" style="margin:8px 0 6px; display:flex; gap:6px; align-items:center;">
-        <select class="form-input arena-mode-select" aria-label="Lifecycle Mode" style="font-size:12px; padding:5px 8px;">
+      <div class="arena-card-mode-row">
+        <select class="form-input arena-mode-select" aria-label="Lifecycle Mode">
           <option value="" selected disabled>Choose mode…</option>
           <option value="mission">Mission</option>
           <option value="continuous">Continuous</option>
-          <option value="bounded">Bounded (6 waves)</option>
+          <option value="bounded">Bounded</option>
         </select>
+        <div class="arena-caps-row" hidden>
+          <input type="number" class="form-input arena-cap-input arena-max-waves mono-num" min="1" step="1" placeholder="Max waves" aria-label="Max waves" />
+          <input type="number" class="form-input arena-cap-input arena-cycle-budget mono-num" min="0.1" step="0.5" placeholder="Cycle $" aria-label="Cycle budget USD" />
+        </div>
       </div>
       <div class="arena-card-footer">
         <span class="mono-num dim">${formatCurrency(arena.budget_limit_usd ?? 10, 2)} cap</span>
@@ -1913,7 +2132,26 @@ export function renderArenasModal() {
     `;
 
     const modeSel = card.querySelector(".arena-mode-select");
+    const capsRow = card.querySelector(".arena-caps-row");
+    const mwInput = card.querySelector(".arena-max-waves");
+    const cbInput = card.querySelector(".arena-cycle-budget");
     const launchBtn = card.querySelector(".arena-launch-btn");
+
+    modeSel?.addEventListener("change", () => {
+      const m = modeSel.value;
+      if (capsRow) {
+        capsRow.hidden = !(m === "bounded" || m === "continuous");
+      }
+      if (mwInput) {
+        mwInput.placeholder = m === "continuous" ? "Waves / cycle" : "Max waves (e.g. 6)";
+        if (m === "bounded" && !mwInput.value) {
+          mwInput.value = "6";
+        } else if (m === "continuous") {
+          mwInput.value = "";
+        }
+      }
+    });
+
     launchBtn?.addEventListener("click", async () => {
       const chosenMode = modeSel?.value || "";
       if (!chosenMode) {
@@ -1921,11 +2159,24 @@ export function renderArenasModal() {
         modeSel?.focus();
         return;
       }
+      const payload = { lifecycle_mode: chosenMode };
+      const rawMw = Number.parseInt(mwInput?.value || "", 10);
+      const rawCb = Number.parseFloat(cbInput?.value || "");
+      if (chosenMode === "bounded") {
+        if (Number.isFinite(rawMw) && rawMw >= 1) payload.max_waves = rawMw;
+        if (Number.isFinite(rawCb) && rawCb > 0) payload.cycle_budget_usd = rawCb;
+        if (!payload.max_waves && !payload.cycle_budget_usd) {
+          showToast("Bounded mode requires at least Max Waves or Cycle Budget ($).", "warning");
+          mwInput?.focus();
+          return;
+        }
+      } else if (chosenMode === "continuous") {
+        if (Number.isFinite(rawMw) && rawMw >= 1) payload.max_waves_per_cycle = rawMw;
+        if (Number.isFinite(rawCb) && rawCb > 0) payload.cycle_budget_usd = rawCb;
+      }
       launchBtn.disabled = true;
       launchBtn.textContent = "Launching…";
       try {
-        const payload = { lifecycle_mode: chosenMode };
-        if (chosenMode === "bounded") payload.max_waves = 6;
         const res = await api.launchArena(arena.id, payload);
         closeAllModals();
         await actions.loadSessions?.();
@@ -1986,9 +2237,20 @@ export function openModal(modalId) {
   const modal = document.getElementById(modalId);
   if (!modal) return;
 
+  let preferredFocus = null;
   if (modalId === "arenas-modal") {
     updateProviderReadinessBanner();
     renderArenasModal();
+  } else if (modalId === "new-session-modal") {
+    const modeEl = document.getElementById("new-session-lifecycle");
+    const maxWavesEl = document.getElementById("new-session-max-waves");
+    const cycleBudgetEl = document.getElementById("new-session-cycle-budget");
+    const capsRow = document.getElementById("new-session-caps-row");
+    if (modeEl) modeEl.value = "";
+    if (maxWavesEl) maxWavesEl.value = "";
+    if (cycleBudgetEl) cycleBudgetEl.value = "";
+    if (capsRow) capsRow.hidden = true;
+    preferredFocus = document.getElementById("new-session-title");
   } else if (modalId === "fork-modal") {
     const seqInput = document.getElementById("fork-target-seq");
     const titleInput = document.getElementById("fork-session-title");
@@ -1997,26 +2259,45 @@ export function openModal(modalId) {
       const baseTitle = state.currentSession?.title || "Council";
       titleInput.value = `${baseTitle} (Fork)`;
     }
+    preferredFocus = seqInput;
   } else if (modalId === "hot-add-seat-modal") {
     const preferredProvider = state.configuredProviders?.ollama
       ? "ollama"
       : document.getElementById("hot-add-provider")?.value || "ollama";
     syncHotAddModelOptions(preferredProvider, true);
+    preferredFocus = document.getElementById("hot-add-name");
   } else if (modalId === "reopen-council-modal") {
+    const isQuiet = String(state.currentSession?.status || "").toUpperCase() === "QUIET_PARKED";
+    const titleEl = document.getElementById("reopen-modal-title");
+    const labelEl = document.getElementById("reopen-note-label");
     const noteInput = document.getElementById("reopen-note-input");
+    const submitBtn = document.getElementById("btn-confirm-reopen");
+    if (titleEl) titleEl.textContent = isQuiet ? "Wake Next Cycle" : "Reopen Council";
+    if (labelEl) {
+      labelEl.textContent = isQuiet ? "Direction / Next Cycle Note" : "Feedback / Reopening Note";
+    }
+    if (submitBtn) submitBtn.textContent = isQuiet ? "Wake Next Cycle" : "Reopen Council";
     if (noteInput) {
       noteInput.value = "";
-      setTimeout(() => noteInput.focus(), 80);
+      noteInput.placeholder = isQuiet
+        ? "Describe what the council should tackle next…"
+        : "Describe what the council should revisit…";
+      preferredFocus = noteInput;
     }
   }
 
   modal.classList.add("open");
+  activateModalFocus(modal, preferredFocus);
 }
 
 export function closeAllModals() {
   stopOAuthPolling();
   for (const id of MANAGED_MODALS) {
-    document.getElementById(id)?.classList.remove("open");
+    const el = document.getElementById(id);
+    if (el?.classList.contains("open")) {
+      el.classList.remove("open");
+      releaseModalFocus(el);
+    }
   }
 }
 

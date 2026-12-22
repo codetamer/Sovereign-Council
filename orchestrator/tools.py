@@ -35,6 +35,7 @@ import re
 import shlex
 import signal
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -149,7 +150,12 @@ def resolve_scope_path(
                     remainder = clean_rel[len(generic_prefix):]
                     first_seg = remainder.split("/", 1)[0]
                     other_seat_dir = workspace_dir / "private" / first_seg
-                    if first_seg and first_seg != clean_seat and other_seat_dir.exists():
+                    looks_like_seat_ns = (
+                        "/" in remainder
+                        and not (base_dir / first_seg).exists()
+                        and bool(re.match(r"^(?:seat[_-]|other[_-]|agent[_-]|ghost[_-])|(?:[_-]seat)$", first_seg, re.I))
+                    )
+                    if first_seg and first_seg != clean_seat and (other_seat_dir.exists() or looks_like_seat_ns):
                         raise SecurityError(
                             f"Access denied: path '{rel_path}' escapes {scope} boundary for seat '{clean_seat}'."
                         )
@@ -782,7 +788,7 @@ def _raw_tool_definitions() -> List[Dict[str, Any]]:
         {
             "name": "signal_coordinator",
             "concise_description": "Signal the Control-Plane Coordinator (non-blocking): MILESTONE_READY, READY_FOR_REVIEW, or REQUEST_ASSISTANCE.",
-            "detailed_description": "Non-blocking checkpoint and assistance primitive (no closing votes). Calling signal_type='MILESTONE_READY' creates a Git milestone tag and Milestone Card without pausing or closing the council (works in all modes). Calling signal_type='READY_FOR_REVIEW' signals the Observer in mission mode that deliverables are ready for review (still non-blocking; peers simply park naturally when done). Calling signal_type='REQUEST_ASSISTANCE' logs a non-blocking petition for Coordinator help. Legacy OBJECTIVE_COMPLETE/AGREE_TO_CLOSE map cleanly to READY_FOR_REVIEW/MILESTONE_READY.",
+            "detailed_description": "Non-blocking checkpoint and assistance primitive (no closing votes). Calling signal_type='MILESTONE_READY' creates a Git milestone tag and Milestone Card without pausing or closing the council (works in all modes). Calling signal_type='READY_FOR_REVIEW' signals the Observer in mission mode that deliverables are ready for review (still non-blocking; peers simply park naturally when done). Calling signal_type='REQUEST_ASSISTANCE' logs a non-blocking petition for Coordinator help.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1225,8 +1231,19 @@ def execute_write_file(
             )
 
         target_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(target_file, "w", encoding="utf-8") as f:
-            f.write(content)
+        fd, tmp_name = tempfile.mkstemp(dir=str(target_file.parent), prefix=f".{target_file.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, target_file)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
         new_sha256 = compute_file_sha256(target_file)
         git_commit_sha, git_commit_err = (
@@ -1278,6 +1295,11 @@ def execute_patch_file(
         return freeze_err
 
     expected_sha = (base_sha256 or "").strip()
+    occ_warning: Optional[str] = None
+    if not expected_sha:
+        occ_warning = (
+            "base_sha256 was omitted; pass the file's sha256 from read_file for optimistic concurrency protection."
+        )
 
     with _get_path_lock(target_file):
         if not target_file.exists():
@@ -1360,6 +1382,11 @@ def execute_patch_file(
     if occurrences > 1:
         res_payload["ambiguous_match"] = True
         res_payload["warning"] = f"Search block matched {occurrences} locations; only the first occurrence was replaced."
+    if occ_warning:
+        if "warning" in res_payload:
+            res_payload["warning"] = f"{res_payload['warning']} {occ_warning}"
+        else:
+            res_payload["warning"] = occ_warning
     if git_commit_err:
         res_payload["git_commit_error"] = git_commit_err
     return res_payload

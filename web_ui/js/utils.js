@@ -76,6 +76,13 @@ export function formatCurrency(usd, decimals = 2) {
   return `$${Number(usd || 0).toFixed(decimals)}`;
 }
 
+// Optional seat display-name resolver registered by main.js (avoids circular imports)
+let seatNameResolver = null;
+
+export function setSeatNameResolver(fn) {
+  seatNameResolver = typeof fn === "function" ? fn : null;
+}
+
 /**
  * XSS-safe Markdown renderer tailored for Board posts and Coordinator responses.
  * Supports headings, bold, italic, inline code, fenced code blocks, bullet/ordered lists,
@@ -138,13 +145,25 @@ export function renderMarkdown(text) {
       }
     );
 
-    // @mentions (with special badges for @observer and @coordinator)
+    // @mentions (with special badges for @observer and @coordinator, and seat display names)
     safe = safe.replace(/(^|[\s(>])(@[a-zA-Z0-9_\-]+)/g, (_, prefix, mention) => {
       const low = mention.toLowerCase();
+      const rawId = mention.slice(1);
       let cls = "mention-pill";
-      if (low === "@observer" || low === "@user" || low === "@human") cls += " mention-observer";
-      else if (low === "@coordinator") cls += " mention-coordinator";
-      return `${prefix}<span class="${cls}">${mention}</span>`;
+      let displayLabel = mention;
+      let titleAttr = "";
+      if (low === "@observer" || low === "@user" || low === "@human") {
+        cls += " mention-observer";
+      } else if (low === "@coordinator") {
+        cls += " mention-coordinator";
+      } else if (low !== "@all" && seatNameResolver) {
+        const resolvedName = seatNameResolver(rawId);
+        if (resolvedName && resolvedName !== rawId) {
+          displayLabel = `@${escapeHtml(resolvedName)}`;
+          titleAttr = ` title="${mention}"`;
+        }
+      }
+      return `${prefix}<span class="${cls}"${titleAttr}>${displayLabel}</span>`;
     });
 
     // Restore inline links & inline code
@@ -321,6 +340,90 @@ export function showToast(message, type = "info", durationMs = 3800, options = {
   }
 }
 
+// ============================================================================
+// Accessible Modal / Drawer Focus Trap & Restoration
+// ============================================================================
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'textarea:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(",");
+
+const focusStack = [];
+
+function getFocusableElements(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.hidden || el.getAttribute("aria-hidden") === "true") return false;
+    return el.offsetParent !== null || el === document.activeElement;
+  });
+}
+
+export function activateModalFocus(container, preferredFocusEl = null) {
+  if (!container) return;
+  const existingIdx = focusStack.findIndex((entry) => entry.container === container);
+  if (existingIdx !== -1) {
+    focusStack.splice(existingIdx, 1);
+  }
+  const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const onKeyDown = (e) => {
+    if (e.key !== "Tab") return;
+    if (!focusStack.length || focusStack[focusStack.length - 1].container !== container) return;
+    const focusables = getFocusableElements(container);
+    if (focusables.length === 0) {
+      e.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey) {
+      if (!container.contains(document.activeElement) || document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (!container.contains(document.activeElement) || document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+  document.addEventListener("keydown", onKeyDown, true);
+  focusStack.push({ container, prevFocused, onKeyDown });
+
+  requestAnimationFrame(() => {
+    if (preferredFocusEl && typeof preferredFocusEl.focus === "function" && !preferredFocusEl.disabled) {
+      preferredFocusEl.focus();
+      return;
+    }
+    if (!container.contains(document.activeElement)) {
+      const focusables = getFocusableElements(container);
+      if (focusables.length > 0) {
+        focusables[0].focus();
+      }
+    }
+  });
+}
+
+export function releaseModalFocus(container = null) {
+  if (!focusStack.length) return;
+  const idx = container
+    ? focusStack.findIndex((entry) => entry.container === container)
+    : focusStack.length - 1;
+  if (idx === -1) return;
+  const [entry] = focusStack.splice(idx, 1);
+  document.removeEventListener("keydown", entry.onKeyDown, true);
+  if (entry.prevFocused && entry.prevFocused.isConnected && typeof entry.prevFocused.focus === "function") {
+    try {
+      entry.prevFocused.focus({ preventScroll: true });
+    } catch {
+      entry.prevFocused.focus();
+    }
+  }
+}
+
 /**
  * Glass confirmation sheet replacing native window.confirm().
  * Resolves to `true` on confirm, `false` on cancel / backdrop / Escape.
@@ -350,6 +453,7 @@ export function confirmDialog({
   acceptBtn.className = `btn btn-${tone === "danger" ? "danger" : tone === "warning" ? "warning" : "primary"}`;
 
   modal.classList.add("open");
+  activateModalFocus(modal, tone === "danger" ? cancelBtn : acceptBtn);
 
   return new Promise((resolve) => {
     let settled = false;
@@ -363,6 +467,7 @@ export function confirmDialog({
       closeBtn?.removeEventListener("click", onCancel);
       modal.removeEventListener("click", onBackdrop);
       document.removeEventListener("keydown", onKeyDown);
+      releaseModalFocus(modal);
       resolve(result);
     };
 

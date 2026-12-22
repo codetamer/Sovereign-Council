@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -668,22 +669,26 @@ class Storage:
             updates.append("closing_initiator_seat_id = ?")
             params.append(closing_initiator_seat_id)
         if lifecycle_mode is not None:
+            if not str(lifecycle_mode).strip():
+                raise ValueError("lifecycle_mode cannot be empty or whitespace.")
             updates.append("lifecycle_mode = ?")
             params.append(normalize_lifecycle_mode(lifecycle_mode))
         if clear_cycle_caps:
-            updates.append("max_waves_per_cycle = NULL")
-            updates.append("cycle_budget_usd = NULL")
-            updates.append("max_waves = NULL")
-        else:
-            if max_waves_per_cycle is not None:
-                updates.append("max_waves_per_cycle = ?")
-                params.append(int(max_waves_per_cycle))
-            if cycle_budget_usd is not None:
-                updates.append("cycle_budget_usd = ?")
-                params.append(float(cycle_budget_usd))
-            if max_waves is not None:
-                updates.append("max_waves = ?")
-                params.append(int(max_waves))
+            if max_waves_per_cycle is None:
+                updates.append("max_waves_per_cycle = NULL")
+            if cycle_budget_usd is None:
+                updates.append("cycle_budget_usd = NULL")
+            if max_waves is None:
+                updates.append("max_waves = NULL")
+        if max_waves_per_cycle is not None:
+            updates.append("max_waves_per_cycle = ?")
+            params.append(int(max_waves_per_cycle))
+        if cycle_budget_usd is not None:
+            updates.append("cycle_budget_usd = ?")
+            params.append(float(cycle_budget_usd))
+        if max_waves is not None:
+            updates.append("max_waves = ?")
+            params.append(int(max_waves))
         if cycle_start_wave is not None:
             updates.append("cycle_start_wave = ?")
             params.append(int(cycle_start_wave))
@@ -1744,7 +1749,7 @@ class Storage:
         """Fork a session timeline at target_seq_id cleanly without touching parent.
         
         Preserves exact history <= target_seq_id, checks out Git commit at that point,
-        snapshots private folders (excluding seats joined after target_seq_id),
+        snapshots unversioned current private folders (excluding seats joined after target_seq_id),
         and initializes new council.db with status PAUSED.
         
         Returns:
@@ -1762,9 +1767,30 @@ class Storage:
         else:
             base_dir = Path("workspaces")
 
-        new_sid = new_session_id or f"{session_id}_fork_{target_seq_id}_{uuid.uuid4().hex[:6]}"
-        src_ws = base_dir / session_id
-        new_ws = base_dir / new_sid
+        if new_session_id is not None:
+            clean_new_sid = str(new_session_id).strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", clean_new_sid):
+                raise ValueError(
+                    f"Invalid new_session_id '{new_session_id}': must match ^[A-Za-z0-9_-]{{1,64}}$ with no path traversal."
+                )
+            new_sid = clean_new_sid
+        else:
+            new_sid = f"{session_id}_fork_{target_seq_id}_{uuid.uuid4().hex[:6]}"
+
+        if new_sid == session_id:
+            raise ValueError(f"Target fork session_id '{new_sid}' cannot overwrite source session.")
+
+        base_resolved = base_dir.resolve()
+        src_ws = (base_resolved / session_id).resolve()
+        new_ws = (base_resolved / new_sid).resolve()
+        try:
+            new_ws.relative_to(base_resolved)
+        except ValueError as exc:
+            raise ValueError(f"Invalid new_session_id '{new_sid}': escapes base workspace directory.") from exc
+
+        new_db_file = Path(target_db_path) if target_db_path else (new_ws / "council.db")
+        if new_db_file.exists():
+            raise ValueError(f"Target fork database already exists for session '{new_sid}'.")
 
         # 1. Create workspace structure
         new_ws.mkdir(parents=True, exist_ok=True)
@@ -1777,7 +1803,6 @@ class Storage:
         (new_ws / "bridge_stubs").mkdir(parents=True, exist_ok=True)
 
         # 2. Database preparation (Storage.__init__ already runs init_db())
-        new_db_file = Path(target_db_path) if target_db_path else (new_ws / "council.db")
         new_storage = Storage(new_db_file, session_id=new_sid)
 
         # 3. Read parent session slice up to target_seq_id
@@ -1818,8 +1843,11 @@ class Storage:
             else:
                 copied_cmsgs = []
 
-        # Calculate exact cumulative costs up to target_seq_id
+        # Calculate exact cumulative costs & max wave up to target_seq_id
         total_fork_cost = sum(e.cost_usd for e in copied_events)
+        max_fork_wave = max((int(e.wave_id or 0) for e in copied_events), default=0)
+        fork_cycle_start_wave = min(int(getattr(source_session, "cycle_start_wave", 0) or 0), max_fork_wave)
+        fork_cycle_start_cost = min(float(getattr(source_session, "cycle_start_cost_usd", 0.0) or 0.0), float(total_fork_cost))
         seat_fork_costs: Dict[str, float] = {}
         for e in copied_events:
             if e.seat_id:
@@ -1857,8 +1885,8 @@ class Storage:
                     source_session.max_waves_per_cycle,
                     source_session.cycle_budget_usd,
                     source_session.max_waves,
-                    source_session.cycle_start_wave,
-                    source_session.cycle_start_cost_usd,
+                    fork_cycle_start_wave,
+                    fork_cycle_start_cost,
                 )
             )
 
@@ -1886,6 +1914,13 @@ class Storage:
 
                 st_cost = seat_fork_costs.get(seat_id, 0.0)
                 last_seen = min(int(st["last_seen_seq_id"]), target_seq_id)
+                raw_ckpt_seq = int(st["context_checkpoint_seq_id"] or 0)
+                if raw_ckpt_seq > target_seq_id:
+                    fork_ckpt_seq = 0
+                    fork_ckpt_text = None
+                else:
+                    fork_ckpt_seq = raw_ckpt_seq
+                    fork_ckpt_text = st["memory_checkpoint_text"]
                 new_conn.execute(
                     """
                     INSERT INTO seats (
@@ -1903,8 +1938,8 @@ class Storage:
                         st["model_id"],
                         st["role_brief"],
                         last_seen,
-                        min(int(st["context_checkpoint_seq_id"]), target_seq_id),
-                        st["memory_checkpoint_text"],
+                        fork_ckpt_seq,
+                        fork_ckpt_text,
                         st_cost,
                         st["config_json"],
                         seat_fork_status,

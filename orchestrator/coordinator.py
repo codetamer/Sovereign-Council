@@ -103,7 +103,7 @@ You sit strictly outside the council board: you are never a debating seat and yo
 5. `add_seat`: Hot-add a new epistemic seat to an active council (with optional `thinking_level`).
 6. `remove_seat`: Safely retire an existing seat from a council.
 7. `end_council`: Terminate or gracefully finalize a council session.
-8. `control_council`: Absolute Observer management over any council aspect — `pause`, `resume`, `step` (N waves), `reopen`, `update_budget`, `fork`, `set_thinking_level` (session or seat), `set_seat_model`, `update_seat` (edit `display_name`, sovereign `role_brief`, `provider`, `model_id`, `thinking_level`, `config`, `wake` in-place), `update_objective`, `rename_council`, `update_config` (`max_tool_steps_per_turn`, `thinking_level`, `auto_close_on_handoff`), `wake_seats`, `cancel_closing_window`, `resolve_firewall` (`APPROVED`/`REJECTED`), `delete_shared_file`, `rename_shared_file`, `git_revert`, `run_check` (isolated read-only `bwrap` verification of `/shared/`), `install_package` (session-isolated `/workspace/py_packages` install), and `verification_freeze` (lock `/shared/` source writes during verification matrices).
+8. `control_council`: Absolute Observer management over any council aspect — `pause`, `resume`, `step` (N waves), `reopen`, `update_budget`, `fork`, `set_thinking_level` (session or seat), `set_seat_model`, `update_seat` (edit `display_name`, sovereign `role_brief`, `provider`, `model_id`, `thinking_level`, `config`, `wake` in-place), `update_objective`, `rename_council`, `update_config` (`max_tool_steps_per_turn`, `thinking_level`, `objective`, `title`, `auto_close_on_handoff`, `lifecycle_mode`, `max_waves`, `max_waves_per_cycle`, `cycle_budget_usd`, `clear_cycle_caps`, `verification_freeze`), `wake_seats`, `cancel_closing_window`, `resolve_firewall` (`APPROVED`/`REJECTED`), `delete_shared_file`, `rename_shared_file`, `git_revert`, `run_check` (isolated read-only `bwrap` verification of `/shared/`), `install_package` (session-isolated `/workspace/py_packages` install), and `verification_freeze` (lock `/shared/` source writes during verification matrices).
 9. `drop_data_file`: Write/update a reference document, asset, or dataset in `/shared/` as `OBSERVER_DATA`.
 10. `relay_user_dm`: Message the council with full Observer access — send a private 1-on-1 DM (`target_seat_id`), multi-seat DMs (`target_seats`), OR wake/message the room (`target_seat_id="all"` / `visibility="public"`).
 
@@ -382,7 +382,7 @@ CONTROL_PLANE_TOOLS: List[Dict[str, Any]] = [
                             "Action parameter: int wave count for step; str or {'thinking_level','seat_id'} for set_thinking_level; "
                             "{'seat_id','display_name','role_brief','provider','model_id','thinking_level','config','wake'} for update_seat; "
                             "str or {'objective','wake'} for update_objective; str or {'title'} for rename_council; "
-                            "{'max_tool_steps_per_turn','thinking_level','objective','title','auto_close_on_handoff'} for update_config; "
+                            "{'max_tool_steps_per_turn','thinking_level','objective','title','auto_close_on_handoff','lifecycle_mode','max_waves','max_waves_per_cycle','cycle_budget_usd','clear_cycle_caps','verification_freeze'} for update_config; "
                             "'all' or {'seat_ids':[...]} for wake_seats; str or {'reason'} for cancel_closing_window; "
                             "str filename for delete_shared_file; {'src','dst'} for rename_shared_file; str commit_sha for git_revert; "
                             "str or {'cmd','timeout_sec'} for run_check; str or {'packages':[...],'require_firewall','allow_source_build','wake_seats'} for install_package; "
@@ -955,7 +955,7 @@ class ExecutiveHandoffGenerator:
                             sig_type = payload.get("signal_type", "")
                             summary = payload.get("summary", "")
                             if sig_type == "OBJECT_TO_CLOSE":
-                                minority_notes.append(f"Seat '{seat_name}' formally objected to closing: {summary}")
+                                minority_notes.append(f"Seat '{seat_name}' raised a legacy close objection: {summary}")
                             elif sig_type == "REQUEST_ASSISTANCE":
                                 minority_notes.append(f"Seat '{seat_name}' petitioned for assistance: {summary}")
 
@@ -975,7 +975,7 @@ class ExecutiveHandoffGenerator:
         minority_notes = list(dict.fromkeys(minority_notes))
         has_dissent_or_caveats = bool(minority_notes)
         if not minority_notes:
-            minority_notes = ["Uncontested consensus: No dissenting objections recorded during closing window."]
+            minority_notes = ["No dissenting objections or unresolved caveats recorded."]
 
         # 4. Verification Status Synthesis (never claim verified when .git or deliverables missing)
         has_commits = len(git_commits) > 0
@@ -1795,10 +1795,20 @@ class ControlPlaneCoordinator:
     @staticmethod
     def _format_launch_summary(created: Dict[str, Any]) -> str:
         """Format a deterministic structured cast summary and zero-token dormancy signal."""
+        lm = created.get("lifecycle_mode") or "unspecified"
+        caps_parts: List[str] = []
+        if created.get("max_waves") is not None:
+            caps_parts.append(f"max_waves={created.get('max_waves')}")
+        if created.get("max_waves_per_cycle") is not None:
+            caps_parts.append(f"max_waves_per_cycle={created.get('max_waves_per_cycle')}")
+        if created.get("cycle_budget_usd") is not None:
+            caps_parts.append(f"cycle_budget_usd=${float(created.get('cycle_budget_usd')):.2f}")
+        caps_label = f" ({', '.join(caps_parts)})" if caps_parts else ""
         lines = [
             f"Council **{created.get('name', created.get('session_id'))}** is live and auto-started (`{created.get('session_id')}`, status `{created.get('council_status', 'RUNNING')}`).",
             "",
             f"**Objective:** {created.get('objective', '')}",
+            f"**Lifecycle Mode:** `{lm}`{caps_label}",
             f"**Budget Limit:** ${float(created.get('budget_usd', 10.0)):.2f}",
             "",
             f"**Council Cast ({created.get('seat_count', len(created.get('seats', [])))} seats):**",
@@ -2228,6 +2238,8 @@ class ControlPlaneCoordinator:
             "max_waves": getattr(sess, "max_waves", None),
             "max_waves_per_cycle": getattr(sess, "max_waves_per_cycle", None),
             "cycle_budget_usd": getattr(sess, "cycle_budget_usd", None),
+            "cycle_start_wave": int(getattr(sess, "cycle_start_wave", 0) or 0),
+            "cycle_start_cost_usd": float(getattr(sess, "cycle_start_cost_usd", 0.0) or 0.0),
             "verification_freeze": vf_state,
             "objective": objective,
             "budget_limit_usd": budget_usd,
@@ -2628,9 +2640,18 @@ class ControlPlaneCoordinator:
                     )
                     vf_snap = snap.get("verification_freeze") or {}
                     vf_label = "ENABLED" if isinstance(vf_snap, dict) and vf_snap.get("enabled") else "off"
+                    snap_caps: List[str] = []
+                    if snap.get("max_waves") is not None:
+                        snap_caps.append(f"max_waves={snap.get('max_waves')}")
+                    if snap.get("max_waves_per_cycle") is not None:
+                        snap_caps.append(f"max_waves_per_cycle={snap.get('max_waves_per_cycle')}")
+                    if snap.get("cycle_budget_usd") is not None:
+                        snap_caps.append(f"cycle_budget_usd=${float(snap.get('cycle_budget_usd')):.2f}")
+                    snap_caps.append(f"cycle_start_wave={int(snap.get('cycle_start_wave', 0) or 0)}")
+                    snap_caps.append(f"cycle_start_cost=${float(snap.get('cycle_start_cost_usd', 0.0) or 0.0):.4f}")
                     system_prompt += (
                         f"\n\n[Active Council Snapshot: {active_session_id}]\n"
-                        f"Title: {snap.get('title')} | Status: {snap.get('status')} | Mode: {snap.get('lifecycle_mode') or 'unspecified'} | Thinking Level: {snap.get('thinking_level', 'auto')} | Max Tool Steps: {snap.get('max_tool_steps_per_turn', 32)} | Auto-Close: {snap.get('auto_close_on_handoff', False)} | Verification Freeze: {vf_label}\n"
+                        f"Title: {snap.get('title')} | Status: {snap.get('status')} | Mode: {snap.get('lifecycle_mode') or 'unspecified'} ({', '.join(snap_caps)}) | Thinking Level: {snap.get('thinking_level', 'auto')} | Max Tool Steps: {snap.get('max_tool_steps_per_turn', 32)} | Auto-Close: {snap.get('auto_close_on_handoff', False)} | Verification Freeze: {vf_label}\n"
                         f"Objective: {snap.get('objective')}\n"
                         f"Budget: ${snap.get('total_cost_usd', 0.0):.4f} / ${snap.get('budget_limit_usd', 10.0):.2f}\n"
                         f"Active Seats: {seat_brief_lines or len(snap.get('active_seats', []))}\n"

@@ -39,11 +39,19 @@ def test_tool_schemas_and_toggles():
     post_board_concise = next(t for t in concise if t["function"]["name"] == "post_board")
     assert "Examples:" not in post_board_concise["function"]["description"]
 
-    # Check signal_coordinator primitive
+    # Check signal_coordinator primitive (v2.4 signals; retired legacy names removed)
     sig_detailed = next(t for t in detailed if t["function"]["name"] == "signal_coordinator")
-    assert "OBJECTIVE_COMPLETE" in sig_detailed["function"]["description"]
-    assert "Examples:" in sig_detailed["function"]["description"]
+    sig_desc = sig_detailed["function"]["description"]
+    assert "MILESTONE_READY" in sig_desc
+    assert "READY_FOR_REVIEW" in sig_desc
+    assert "REQUEST_ASSISTANCE" in sig_desc
+    assert "OBJECTIVE_COMPLETE" not in sig_desc
+    assert "AGREE_TO_CLOSE" not in sig_desc
+    assert "Examples:" in sig_desc
     sig_concise = next(t for t in concise if t["function"]["name"] == "signal_coordinator")
+    assert "MILESTONE_READY" in sig_concise["function"]["description"]
+    assert "OBJECTIVE_COMPLETE" not in sig_concise["function"]["description"]
+    assert "AGREE_TO_CLOSE" not in sig_concise["function"]["description"]
     assert "Examples:" not in sig_concise["function"]["description"]
 
 

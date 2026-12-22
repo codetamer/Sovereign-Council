@@ -157,10 +157,8 @@ def is_event_visible_to_seat(event: Event, seat_id: str) -> bool:
         return True
     if event.visibility == "PRIVATE":
         return event.seat_id == seat_id
-    if event.seat_id == seat_id:
-        return True
-    if seat_id in event.target_seats:
-        return True
+    if event.visibility in ("WHISPER", "USER_DM"):
+        return event.seat_id == seat_id or seat_id in event.target_seats
     return False
 
 
@@ -696,6 +694,25 @@ def format_event_for_context(
         content = payload.get("message", payload.get("content", ""))
         return f"[Observer Broadcast to Board at {seq_tag}]{mentions_str}:\n{content}"
 
+    elif etype == "OBSERVER_FILE_DROP":
+        rel_name = str(payload.get("filename") or "").lstrip("/")
+        sandbox_path = payload.get("sandbox_path") or (f"/workspace/shared/{rel_name}" if rel_name else "/workspace/shared/")
+        size_bytes = payload.get("size_bytes")
+        sha256 = str(payload.get("sha256") or "")[:12]
+        meta_parts: List[str] = []
+        if isinstance(size_bytes, (int, float)) and not isinstance(size_bytes, bool):
+            meta_parts.append(f"{int(size_bytes)} bytes")
+        if sha256:
+            meta_parts.append(f"sha256:{sha256}")
+        if event.git_commit_sha or payload.get("commit_sha"):
+            csha = str(event.git_commit_sha or payload.get("commit_sha"))[:8]
+            meta_parts.append(f"commit:{csha}")
+        elif payload.get("git_committed") is False:
+            meta_parts.append("on disk; >5 MB Git cutoff")
+        meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+        note = payload.get("message") or f"Observer uploaded file: {sandbox_path}"
+        return f"[Observer File Uploaded at {seq_tag}]{meta_str}:\nPath: {sandbox_path}\n{note}"
+
     elif etype == "THOUGHT":
         if event.seat_id == seat_id:
             content = str(payload.get("content", "") or "")
@@ -822,6 +839,9 @@ class ContextBuilder:
         max_context_tokens: Optional[int] = None,
         exclusive_checkpoint: bool = False,
         include_tool_tokens: Optional[bool] = None,
+        lifecycle_mode: Optional[str] = None,
+        session_id: Optional[str] = None,
+        active_caps: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Compile complete prompt package for an LLM dispatch.
         
@@ -933,7 +953,33 @@ You have complete freedom in how you think, organize, collaborate, compete, veri
         )
         roster_manifest = generate_roster_manifest(all_seats)
 
-        volatile_tail = f"""[ENVIRONMENT STATE — WAVE {wave_id}]
+        meta_lines: List[str] = []
+        clean_sid = str(session_id or "").strip()
+        if clean_sid:
+            meta_lines.append(f"Session ID: {clean_sid}")
+            meta_lines.append(f"Live Preview URL: http://127.0.0.1:8090/stage/{clean_sid}/")
+        clean_mode = str(lifecycle_mode or "").strip().lower()
+        if clean_mode:
+            meta_lines.append(f"Lifecycle Mode: {clean_mode}")
+        if isinstance(active_caps, dict):
+            cap_parts: List[str] = []
+            mw = active_caps.get("max_waves")
+            if mw is not None and int(mw) > 0:
+                cap_parts.append(f"max_waves={int(mw)}")
+            mwc = active_caps.get("max_waves_per_cycle")
+            if mwc is not None and int(mwc) > 0:
+                cap_parts.append(f"max_waves_per_cycle={int(mwc)}")
+            cb = active_caps.get("cycle_budget_usd")
+            if cb is not None and float(cb) > 0.0:
+                cap_parts.append(f"cycle_budget_usd=${float(cb):.2f}")
+            bl = active_caps.get("budget_limit_usd")
+            if bl is not None and float(bl) > 0.0:
+                cap_parts.append(f"budget_limit_usd=${float(bl):.2f}")
+            if cap_parts:
+                meta_lines.append(f"Active Caps: {', '.join(cap_parts)}")
+        meta_block = ("\n" + "\n".join(meta_lines)) if meta_lines else ""
+
+        volatile_tail = f"""[ENVIRONMENT STATE — WAVE {wave_id}]{meta_block}
 Active Peers: {peer_roster_str}
 
 {workspace_manifest}

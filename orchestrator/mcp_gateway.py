@@ -16,16 +16,70 @@ import re
 import sys
 import json
 import time
+import signal
+import socket
 import keyword
 import logging
 import asyncio
+import tempfile
+import ipaddress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Set, Union
+from urllib.parse import urlparse
 
 import httpx
 
 logger = logging.getLogger("council.mcp_gateway")
+
+_STERILE_STDIO_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "USER", "LOGNAME")
+
+
+def _validate_mcp_http_url(url: str, allow_loopback: bool = False) -> Optional[str]:
+    """Validate an HTTP/SSE MCP endpoint URL against SSRF targets."""
+    parsed = urlparse((url or "").strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return "MCP endpoint URL must use http:// or https:// with a valid host."
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "MCP endpoint URL must include a valid hostname."
+    if host in ("metadata.google.internal", "metadata", "169.254.169.254") or host.endswith(".internal"):
+        return f"Blocked internal/metadata MCP host '{host}'."
+    if host == "localhost" or host.endswith(".localhost"):
+        return None if allow_loopback else f"Blocked loopback MCP host '{host}'."
+    try:
+        ip = ipaddress.ip_address(host)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_loopback:
+            return None if allow_loopback else f"Blocked loopback MCP IP '{ip}'."
+        if not ip.is_global:
+            return f"Blocked non-public MCP IP '{ip}'."
+        return None
+    except ValueError:
+        pass
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as e:
+        return f"DNS resolution failed for MCP host '{host}': {e}"
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            if ip.is_loopback and not allow_loopback:
+                return f"MCP host '{host}' resolves to blocked loopback IP '{ip}'."
+            if not ip.is_loopback and not ip.is_global:
+                return f"MCP host '{host}' resolves to blocked non-public IP '{ip}'."
+        except ValueError:
+            continue
+    return None
 
 
 @dataclass
@@ -40,6 +94,7 @@ class MCPServerConfig:
     headers: Dict[str, str] = field(default_factory=dict)
     idle_timeout: float = 300.0  # Auto-reap after 5 minutes idle
     call_timeout: float = 30.0  # Stdio/HTTP per-request timeout in seconds
+    allow_loopback: bool = False  # Explicit opt-in for local HTTP/SSE MCP endpoints
 
 
 class MCPConnectionError(Exception):
@@ -80,7 +135,7 @@ class ActiveMCPServer:
                 if self.config.transport == "stdio" and (
                     self.process is None or self.process.returncode is not None
                 ):
-                    await self.close()
+                    await self._close_unlocked()
                 else:
                     return
 
@@ -117,8 +172,15 @@ class ActiveMCPServer:
         if not self.config.command:
             raise MCPConnectionError(f"Server '{self.config.name}' requires 'command' for stdio transport")
 
-        env = os.environ.copy()
-        env.update(self.config.env)
+        # Minimal sterile env so host API keys/secrets never leak to MCP subprocesses
+        env: Dict[str, str] = {
+            k: os.environ[k]
+            for k in _STERILE_STDIO_ENV_KEYS
+            if k in os.environ
+        }
+        if self.config.env:
+            for k, v in self.config.env.items():
+                env[str(k)] = str(v)
 
         cmd = [self.config.command] + self.config.args
         try:
@@ -129,10 +191,11 @@ class ActiveMCPServer:
                 stderr=asyncio.subprocess.PIPE,
                 limit=16 * 1024 * 1024,
                 env=env,
+                start_new_session=True,
             )
             self._stderr_task = asyncio.create_task(self._drain_stderr())
         except Exception as e:
-            await self.close()
+            await self._close_unlocked()
             raise MCPConnectionError(f"Failed to spawn MCP server '{self.config.name}': {e}")
 
         # Perform MCP initialize handshake
@@ -152,8 +215,8 @@ class ActiveMCPServer:
                     }
                 }
             }
-            await self._send_stdio_json(init_req)
-            resp = await self._recv_stdio_json(expected_id=init_req["id"])
+            await self._send_stdio_json(init_req, already_locked=True)
+            resp = await self._recv_stdio_json(expected_id=init_req["id"], already_locked=True)
 
             if "error" in resp:
                 raise MCPConnectionError(f"MCP initialize rejected: {resp['error']}")
@@ -163,9 +226,9 @@ class ActiveMCPServer:
                 "jsonrpc": "2.0",
                 "method": "notifications/initialized"
             }
-            await self._send_stdio_json(init_note)
+            await self._send_stdio_json(init_note, already_locked=True)
         except Exception as e:
-            await self.close()
+            await self._close_unlocked()
             raise MCPConnectionError(f"Failed to complete handshake with '{self.config.name}': {e}")
 
     @staticmethod
@@ -173,17 +236,33 @@ class ActiveMCPServer:
         content_type = http_resp.headers.get("content-type", "")
         if "text/event-stream" in content_type:
             resp = None
-            for line in http_resp.text.split("\n"):
-                if line.startswith("data:"):
-                    try:
-                        candidate = json.loads(line[5:].strip())
-                        if isinstance(candidate, dict) and ("result" in candidate or "error" in candidate):
-                            resp = candidate
-                            break
-                    except Exception:
-                        pass
+            raw_text = http_resp.text.replace("\r\n", "\n")
+            blocks = raw_text.split("\n\n")
+            for block in blocks:
+                data_lines = [
+                    line[5:].lstrip(" ") if line[5:].startswith(" ") else line[5:]
+                    for line in block.split("\n")
+                    if line.startswith("data:")
+                ]
+                if not data_lines:
+                    continue
+                payload = "\n".join(data_lines).strip()
+                if not payload:
+                    continue
+                try:
+                    candidate = json.loads(payload)
+                    if isinstance(candidate, dict) and ("result" in candidate or "error" in candidate):
+                        resp = candidate
+                        break
+                except Exception:
+                    pass
             if resp is None:
-                sse_data = "".join(line[5:].strip() for line in http_resp.text.split("\n") if line.startswith("data:"))
+                all_data_lines = [
+                    line[5:].lstrip(" ") if line[5:].startswith(" ") else line[5:]
+                    for line in raw_text.split("\n")
+                    if line.startswith("data:")
+                ]
+                sse_data = "\n".join(all_data_lines).strip()
                 resp = json.loads(sse_data) if sse_data else {}
             return resp if isinstance(resp, dict) else {}
         if not http_resp.content:
@@ -195,12 +274,19 @@ class ActiveMCPServer:
         if not self.config.url:
             raise MCPConnectionError(f"Server '{self.config.name}' requires 'url' for http/sse transport")
 
+        allow_loopback = bool(getattr(self.config, "allow_loopback", False)) or (
+            os.environ.get("COUNCIL_MCP_ALLOW_LOOPBACK", "").strip().lower() in ("1", "true", "yes")
+        )
+        ssrf_err = await asyncio.to_thread(_validate_mcp_http_url, self.config.url, allow_loopback)
+        if ssrf_err:
+            raise MCPConnectionError(f"MCP endpoint blocked for '{self.config.name}': {ssrf_err}")
+
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream"
         }
         headers.update(self.config.headers)
-        self.http_client = httpx.AsyncClient(headers=headers, timeout=self.call_timeout)
+        self.http_client = httpx.AsyncClient(headers=headers, timeout=self.call_timeout, follow_redirects=False)
         self.mcp_session_id = None
 
         # Initialize handshake
@@ -235,7 +321,7 @@ class ActiveMCPServer:
             if note_resp.status_code >= 400:
                 note_resp.raise_for_status()
         except Exception as e:
-            await self.close()
+            await self._close_unlocked()
             raise MCPConnectionError(f"HTTP initialize failed for '{self.config.name}': {e}")
 
     def _next_req_id(self) -> int:
@@ -243,7 +329,7 @@ class ActiveMCPServer:
         self.req_id_counter += 1
         return cur
 
-    async def _send_stdio_json(self, data: dict):
+    async def _send_stdio_json(self, data: dict, already_locked: bool = False):
         if not self.process or not self.process.stdin:
             self.initialized = False
             raise MCPConnectionError("Process stdin is not available")
@@ -252,41 +338,45 @@ class ActiveMCPServer:
             self.process.stdin.write(line.encode("utf-8"))
             await self.process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError) as e:
-            await self.close()
+            if already_locked:
+                await self._close_unlocked()
+            else:
+                await self.close()
             raise MCPConnectionError(f"Failed to write to MCP server '{self.config.name}': {e}")
 
-    async def _recv_stdio_json(self, expected_id: Optional[int] = None) -> dict:
+    async def _recv_stdio_json(self, expected_id: Optional[int] = None, already_locked: bool = False) -> dict:
         if not self.process or not self.process.stdout:
             self.initialized = False
             raise MCPConnectionError("Process stdout is not available")
+        close_fn = self._close_unlocked if already_locked else self.close
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.call_timeout
         while True:
             remaining = deadline - loop.time()
             if remaining <= 0:
-                await self.close()
+                await close_fn()
                 raise MCPConnectionError(
                     f"Timed out waiting for response from MCP server '{self.config.name}' after {self.call_timeout}s"
                 )
             try:
                 line = await asyncio.wait_for(self.process.stdout.readline(), timeout=remaining)
             except asyncio.TimeoutError:
-                await self.close()
+                await close_fn()
                 raise MCPConnectionError(
                     f"Timed out waiting for response from MCP server '{self.config.name}' after {self.call_timeout}s"
                 )
             except (asyncio.LimitOverrunError, OSError) as e:
-                await self.close()
+                await close_fn()
                 raise MCPConnectionError(f"Failed reading from MCP server '{self.config.name}': {e}")
 
             if not line:
-                await self.close()
+                await close_fn()
                 raise MCPConnectionError(f"MCP server '{self.config.name}' closed stdout unexpectedly")
 
             try:
                 clean_line = line.decode("utf-8").strip()
             except UnicodeDecodeError as e:
-                await self.close()
+                await close_fn()
                 raise MCPConnectionError(f"Invalid UTF-8 from MCP server '{self.config.name}': {e}")
 
             if not clean_line:
@@ -328,12 +418,14 @@ class ActiveMCPServer:
                 resp = await self._recv_stdio_json(expected_id=req_id)
         else:
             if not self.http_client:
+                self.initialized = False
                 raise MCPConnectionError(f"HTTP client not initialized for '{self.config.name}'")
             try:
                 http_resp = await self.http_client.post(self.config.url, json=req)
                 http_resp.raise_for_status()
                 resp = self._parse_http_jsonrpc_response(http_resp)
             except Exception as e:
+                await self.close()
                 raise MCPConnectionError(f"HTTP tools/list failed for '{self.config.name}': {e}")
 
         if "error" in resp:
@@ -363,12 +455,14 @@ class ActiveMCPServer:
                 resp = await self._recv_stdio_json(expected_id=req_id)
         else:
             if not self.http_client:
+                self.initialized = False
                 raise MCPConnectionError(f"HTTP client not initialized for '{self.config.name}'")
             try:
                 http_resp = await self.http_client.post(self.config.url, json=req)
                 http_resp.raise_for_status()
                 resp = self._parse_http_jsonrpc_response(http_resp)
             except Exception as e:
+                await self.close()
                 raise MCPConnectionError(f"HTTP call_tool failed for '{self.config.name}': {e}")
 
         if "error" in resp:
@@ -378,13 +472,22 @@ class ActiveMCPServer:
         # Check MCP isError flag
         if isinstance(res, dict) and res.get("isError") is True:
             content = res.get("content", [])
-            err_msg = content[0].get("text", "") if isinstance(content, list) and content else str(res)
+            err_msg = (
+                content[0].get("text", "")
+                if isinstance(content, list) and content and isinstance(content[0], dict)
+                else str(res)
+            )
             raise MCPToolError(f"Tool '{tool_name}' execution failed: {err_msg}")
 
         # MCP tools return content list [{type: "text", text: "..."}]
         if isinstance(res, dict) and "content" in res:
             content = res["content"]
-            if isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text":
+            if (
+                isinstance(content, list)
+                and len(content) == 1
+                and isinstance(content[0], dict)
+                and content[0].get("type") == "text"
+            ):
                 text = content[0].get("text", "")
                 try:
                     return json.loads(text)
@@ -393,8 +496,8 @@ class ActiveMCPServer:
             return content
         return res
 
-    async def close(self):
-        """Gracefully close server connection."""
+    async def _close_unlocked(self):
+        """Close server resources assuming self._lock is already held."""
         try:
             if self._stderr_task and not self._stderr_task.done():
                 self._stderr_task.cancel()
@@ -405,26 +508,42 @@ class ActiveMCPServer:
             self._stderr_task = None
 
             if self.process:
-                try:
-                    self.process.terminate()
-                    await asyncio.wait_for(self.process.wait(), timeout=2.0)
-                except Exception:
-                    try:
-                        self.process.kill()
-                        await asyncio.wait_for(self.process.wait(), timeout=1.0)
-                    except Exception:
-                        pass
+                proc = self.process
                 self.process = None
-
-            if self.http_client:
                 try:
-                    await self.http_client.aclose()
+                    if proc.returncode is None:
+                        try:
+                            pgid = os.getpgid(proc.pid)
+                            os.killpg(pgid, signal.SIGTERM)
+                        except (ProcessLookupError, PermissionError, OSError):
+                            proc.terminate()
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            try:
+                                pgid = os.getpgid(proc.pid)
+                                os.killpg(pgid, signal.SIGKILL)
+                            except (ProcessLookupError, PermissionError, OSError):
+                                proc.kill()
+                            await asyncio.wait_for(proc.wait(), timeout=1.0)
                 except Exception:
                     pass
+
+            if self.http_client:
+                client = self.http_client
                 self.http_client = None
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
         finally:
             self.mcp_session_id = None
             self.initialized = False
+
+    async def close(self):
+        """Gracefully close server connection under shared lock."""
+        async with self._lock:
+            await self._close_unlocked()
 
 
 class MCPGateway:
@@ -436,6 +555,8 @@ class MCPGateway:
     def __init__(self):
         self._configs: Dict[str, MCPServerConfig] = {}
         self._active_servers: Dict[str, ActiveMCPServer] = {}
+        self._retired_servers: List[ActiveMCPServer] = []
+        self._close_tasks: Set[asyncio.Task] = set()
         self._lock = asyncio.Lock()
 
     @staticmethod
@@ -474,12 +595,22 @@ class MCPGateway:
                 headers=config.get("headers", {}),
                 idle_timeout=config.get("idle_timeout", 300.0),
                 call_timeout=config.get("call_timeout", 30.0),
+                allow_loopback=bool(config.get("allow_loopback", False)),
             )
         else:
             self._validate_server_name(config.name)
             cfg = config
 
         self._configs[cfg.name] = cfg
+        old_server = self._active_servers.pop(cfg.name, None)
+        if old_server is not None:
+            try:
+                loop = asyncio.get_running_loop()
+                task = loop.create_task(old_server.close())
+                self._close_tasks.add(task)
+                task.add_done_callback(self._close_tasks.discard)
+            except RuntimeError:
+                self._retired_servers.append(old_server)
         return cfg
 
     def list_servers(self) -> List[str]:
@@ -534,10 +665,10 @@ class MCPGateway:
         output_dir.mkdir(parents=True, exist_ok=True)
         clean_server = self._validate_server_name(server_name, output_dir=output_dir)
 
-        # Ensure __init__.py exists in stubs directory
+        # Ensure __init__.py exists in stubs directory (atomic write)
         init_file = output_dir / "__init__.py"
         if not init_file.exists():
-            init_file.write_text('"""Auto-generated typed MCP stubs for Sovereign Council."""\n', encoding="utf-8")
+            self._atomic_write_text(init_file, '"""Auto-generated typed MCP stubs for Sovereign Council."""\n')
 
         stub_path = (output_dir / f"{clean_server}.py").resolve()
         safe_server_doc = self._safe_docstring_text(clean_server)
@@ -644,8 +775,33 @@ class MCPGateway:
         code_lines.append(f"__all__ = {json.dumps(exported_functions)}")
         code_lines.append("")
 
-        stub_path.write_text("\n".join(code_lines), encoding="utf-8")
+        self._atomic_write_text(stub_path, "\n".join(code_lines))
         return stub_path
+
+    @staticmethod
+    def _atomic_write_text(dest_path: Path, content: str) -> None:
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(dest_path.parent),
+                prefix=f".{dest_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(content)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, dest_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     async def compile_all_stubs(self, output_dir: Path) -> List[Path]:
         """Compile typed stubs for all registered servers into output_dir."""
@@ -653,7 +809,7 @@ class MCPGateway:
         output_dir.mkdir(parents=True, exist_ok=True)
         compiled_paths = []
 
-        for server_name in self._configs:
+        for server_name in list(self._configs.keys()):
             try:
                 tools = await self.list_tools(server_name)
                 stub_file = self.compile_server_stubs(server_name, tools, output_dir)
@@ -723,6 +879,9 @@ class MCPGateway:
         now = time.time()
         to_close = []
         async with self._lock:
+            if self._retired_servers:
+                to_close.extend(self._retired_servers)
+                self._retired_servers.clear()
             for name, server in list(self._active_servers.items()):
                 threshold = getattr(server.config, "idle_timeout", max_idle_seconds) or max_idle_seconds
                 if now - server.last_used > threshold:
@@ -739,13 +898,17 @@ class MCPGateway:
     async def close_all(self):
         """Terminate all active MCP servers."""
         async with self._lock:
-            servers = list(self._active_servers.values())
+            servers = list(self._active_servers.values()) + list(self._retired_servers)
             self._active_servers.clear()
+            self._retired_servers.clear()
+            pending_tasks = list(self._close_tasks)
         for server in servers:
             try:
                 await server.close()
             except Exception as e:
                 logger.warning(f"Error closing server '{server.config.name}': {e}")
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
 
 
 # Default singleton gateway

@@ -14,7 +14,9 @@ import asyncio
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 import datetime
+import inspect
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -43,6 +45,7 @@ from pydantic import BaseModel, Field
 
 # Base directories
 BASE_DIR = Path(__file__).resolve().parent.parent
+logger = logging.getLogger("council.main")
 WORKSPACES_DIR = BASE_DIR / "workspaces"
 ARENAS_DIR = BASE_DIR / "arenas"
 WEB_UI_DIR = BASE_DIR / "web_ui"
@@ -75,8 +78,8 @@ class SeatConfig(BaseModel):
 
 
 class CreateSessionRequest(BaseModel):
-    title: str = "New Sovereign Council"
-    objective: str = "Collaborate and solve objectives autonomously."
+    title: Optional[str] = None
+    objective: Optional[str] = None
     arena_id: Optional[str] = None
     budget_limit_usd: float = 10.0
     thinking_level: Optional[str] = None
@@ -104,6 +107,7 @@ class UpdateSessionConfigRequest(BaseModel):
     max_waves: Optional[int] = Field(default=None, ge=1)
     max_waves_per_cycle: Optional[int] = Field(default=None, ge=1)
     cycle_budget_usd: Optional[float] = Field(default=None, gt=0.0)
+    clear_cycle_caps: bool = False
     verification_freeze: Optional[Union[bool, Dict[str, Any]]] = None
 
 
@@ -213,14 +217,19 @@ def get_db_path(session_id: str, create: bool = False) -> Path:
     return get_session_dir(session_id, create=create) / "council.db"
 
 
-def open_db_conn(db_path: Path) -> sqlite3.Connection:
-    """Open a WAL-configured ManagedConnection that auto-closes on context exit."""
+def open_db_conn(db_path: Path, *, immediate: bool = False) -> sqlite3.Connection:
+    """Open a WAL-configured ManagedConnection that auto-closes on context exit.
+
+    When immediate=True, opens with isolation_level=None and begins an immediate write
+    transaction so WAL busy_timeout is honored instead of deferred read->write upgrade errors.
+    """
     from orchestrator.storage import ManagedConnection
 
     conn = sqlite3.connect(
         str(db_path),
         timeout=10.0,
         check_same_thread=False,
+        isolation_level=None if immediate else "",
         factory=ManagedConnection,
     )
     try:
@@ -229,6 +238,8 @@ def open_db_conn(db_path: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE;")
         return conn
     except Exception:
         conn.close()
@@ -1311,20 +1322,26 @@ async def create_session(req: CreateSessionRequest) -> Dict[str, Any]:
                 lambda: json.loads(arena_file.read_text(encoding="utf-8"))
             )
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Failed to parse arena config: {e}")
+            logger.exception("Failed to parse arena config '%s': %s", clean_arena_id, e)
+            raise HTTPException(status_code=500, detail="Failed to parse arena config.")
 
         if not seats_to_insert:
             seats_to_insert = [SeatConfig(**s) for s in arena_data.get("seats", [])]
             if not os.environ.get("PYTEST_CURRENT_TEST"):
                 seats_to_insert = _adapt_arena_seats_to_configured_providers(seats_to_insert)
-        if not req.title or req.title == "New Sovereign Council":
+        if "title" not in req.model_fields_set or req.title is None or not str(req.title).strip():
             req.title = arena_data.get("title", req.title)
-        if not req.objective or req.objective == "Collaborate and solve objectives autonomously.":
+        if "objective" not in req.model_fields_set or req.objective is None or not str(req.objective).strip():
             req.objective = arena_data.get("objective", req.objective)
         if isinstance(arena_data.get("initial_files"), dict):
             arena_initial_files = arena_data["initial_files"]
         if isinstance(arena_data.get("config"), dict):
             arena_config = arena_data["config"]
+
+    if req.title is None or not str(req.title).strip():
+        req.title = "New Sovereign Council"
+    if req.objective is None or not str(req.objective).strip():
+        req.objective = "Collaborate and solve objectives autonomously."
 
     # Fallback default seats if still empty
     if not seats_to_insert:
@@ -1418,7 +1435,7 @@ async def create_session(req: CreateSessionRequest) -> Dict[str, Any]:
             except Exception as e:
                 print(f"[Warning] Git auto_commit for initial files skipped in {session_id}: {e}")
 
-        with open_db_conn(db_path) as conn:
+        with open_db_conn(db_path, immediate=True) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT INTO sessions (
@@ -1499,7 +1516,7 @@ async def pause_session(session_id: str) -> Dict[str, Any]:
         await mgr.pause_council(session_id)
     else:
         def _mark_paused() -> None:
-            with open_db_conn(db_path) as conn:
+            with open_db_conn(db_path, immediate=True) as conn:
                 conn.execute("UPDATE sessions SET status = 'PAUSED' WHERE id = ?", (session_id,))
                 conn.commit()
         await asyncio.to_thread(_mark_paused)
@@ -1563,7 +1580,7 @@ async def resume_session(session_id: str) -> Dict[str, Any]:
             })
     else:
         def _mark_running() -> None:
-            with open_db_conn(db_path) as conn:
+            with open_db_conn(db_path, immediate=True) as conn:
                 conn.execute("UPDATE sessions SET status = 'RUNNING' WHERE id = ?", (session_id,))
                 conn.commit()
         await asyncio.to_thread(_mark_running)
@@ -1704,17 +1721,24 @@ async def generate_handoff_endpoint(
     mark_awaiting_review: bool = Query(False),
 ) -> Dict[str, Any]:
     """Generate a read-only Executive Handoff / Synthesis Card on demand (works from QUIET_PARKED)."""
+    clean_session_id = _validate_safe_id(session_id, "session_id")
     mgr = get_council_manager()
-    runtime = await mgr.ensure_runtime(session_id)
+    runtime = await mgr.ensure_runtime(clean_session_id)
     if not runtime:
         raise HTTPException(status_code=404, detail="Session not found")
     _ensure_runtime_event_wiring(mgr, runtime)
-    card = await mgr.generate_handoff_now(
-        session_id,
-        mark_awaiting_review=mark_awaiting_review,
-        reason="observer_requested",
-    )
-    return {"status": "ok", "handoff": card}
+    try:
+        card = await mgr.generate_handoff_now(
+            clean_session_id,
+            mark_awaiting_review=mark_awaiting_review,
+            reason="observer_requested",
+        )
+        return {"status": "ok", "handoff": card}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.exception("Failed to generate handoff for session '%s': %s", clean_session_id, e)
+        raise HTTPException(status_code=500, detail="Failed to generate handoff card.")
 
 
 @app.post("/api/sessions/{session_id}/seats/hot-add")
@@ -1742,7 +1766,8 @@ async def hot_add_seat(session_id: str, req: HotAddSeatRequest) -> Dict[str, Any
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to hot-add seat: {e}")
+        logger.exception("Failed to hot-add seat to session '%s': %s", session_id, e)
+        raise HTTPException(status_code=500, detail="Failed to hot-add seat.")
 
 
 @app.post("/api/sessions/{session_id}/thinking")
@@ -1766,7 +1791,8 @@ async def set_session_thinking_level(session_id: str, req: SetThinkingLevelReque
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to update thinking level: {e}")
+        logger.exception("Failed to update thinking level for session '%s': %s", session_id, e)
+        raise HTTPException(status_code=500, detail="Failed to update thinking level.")
 
 
 @app.post("/api/sessions/{session_id}/config")
@@ -1787,7 +1813,8 @@ async def update_session_config_endpoint(session_id: str, req: UpdateSessionConf
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to update session config: {e}")
+        logger.exception("Failed to update session config for session '%s': %s", session_id, e)
+        raise HTTPException(status_code=500, detail="Failed to update session config.")
 
 
 @app.post("/api/sessions/{session_id}/seats/{seat_id}/hot-remove")
@@ -1806,7 +1833,8 @@ async def hot_remove_seat(session_id: str, seat_id: str, req: HotRemoveSeatReque
         status_code = 404 if "not found" in str(ve).lower() else 400
         raise HTTPException(status_code=status_code, detail=str(ve))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to remove seat: {e}")
+        logger.exception("Failed to remove seat '%s' from session '%s': %s", clean_seat_id, session_id, e)
+        raise HTTPException(status_code=500, detail="Failed to remove seat.")
 
 
 # ==============================================================================
@@ -2070,7 +2098,8 @@ async def get_arena(arena_id: str) -> Dict[str, Any]:
             data["seats"] = [s.model_dump() for s in seat_models]
         return data
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to parse arena config: {e}")
+        logger.exception("Failed to parse arena config '%s': %s", clean_arena_id, e)
+        raise HTTPException(status_code=500, detail="Failed to parse arena config.")
 
 
 @app.get("/api/models")
@@ -2131,7 +2160,8 @@ async def openai_oauth_complete(req: OpenAIOAuthCompleteRequest) -> Dict[str, An
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"OpenAI OAuth completion failed: {exc}")
+        logger.exception("OpenAI OAuth completion failed: %s", exc)
+        raise HTTPException(status_code=502, detail="OpenAI OAuth completion failed.")
 
 
 @app.post("/api/auth/openai/import-codex")
@@ -2145,7 +2175,8 @@ async def openai_oauth_import_codex() -> Dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to import Codex auth: {exc}")
+        logger.exception("Failed to import Codex auth: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to import Codex auth.")
 
 
 @app.post("/api/auth/openai/refresh")
@@ -2159,7 +2190,8 @@ async def openai_oauth_refresh() -> Dict[str, Any]:
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"OpenAI OAuth refresh failed: {exc}")
+        logger.exception("OpenAI OAuth refresh failed: %s", exc)
+        raise HTTPException(status_code=502, detail="OpenAI OAuth refresh failed.")
 
 
 @app.post("/api/auth/openai/disconnect")
@@ -2188,7 +2220,7 @@ async def launch_arena(
     seats = [SeatConfig(**s) for s in arena.get("seats", [])]
     if adapt and not os.environ.get("PYTEST_CURRENT_TEST"):
         seats = _adapt_arena_seats_to_configured_providers(seats)
-    eff_mode = (req_body.lifecycle_mode if req_body and req_body.lifecycle_mode else None) or lifecycle_mode or arena.get("lifecycle_mode")
+    eff_mode = (req_body.lifecycle_mode if req_body and req_body.lifecycle_mode else None) or lifecycle_mode
     req = CreateSessionRequest(
         title=arena.get("title", f"Arena {arena_id}"),
         objective=arena.get("objective", ""),
@@ -2261,18 +2293,41 @@ async def get_events(
 
 
 async def _unpark_quiet_session_if_needed(runtime: Any, session_id: str) -> None:
-    """Transition QUIET_PARKED session back to RUNNING when Observer sends new input."""
+    """Transition QUIET_PARKED session back to RUNNING and reset cycle window counters."""
     current_status = await runtime.get_status()
-    if current_status == "QUIET_PARKED":
-        await runtime.storage.update_session(session_id=session_id, status="RUNNING")
-        runtime.metadata["status"] = "RUNNING"
-        pause_ev = runtime.engine._pause_events.setdefault(session_id, asyncio.Event())
-        pause_ev.set()
-        await hub.broadcast_to_session(session_id, {
-            "type": "SESSION_STATE",
-            "session_id": session_id,
-            "status": "RUNNING",
-        })
+    if current_status != "QUIET_PARKED":
+        return
+
+    unpark_fn = getattr(runtime.engine, "_unpark_quiet_session", None)
+    if callable(unpark_fn) and inspect.iscoroutinefunction(unpark_fn):
+        sess = await runtime.storage.get_session(session_id)
+        ok = await unpark_fn(session_id, session=sess, transition_to_running=True)
+        if ok:
+            runtime.metadata["status"] = "RUNNING"
+            await hub.broadcast_to_session(session_id, {
+                "type": "SESSION_STATE",
+                "session_id": session_id,
+                "status": "RUNNING",
+            })
+        return
+
+    sess = await runtime.storage.get_session(session_id)
+    cur_w = int(getattr(runtime.engine, "_current_wave_ids", {}).get(session_id, 0) or 0)
+    cur_cost = float(getattr(sess, "total_cost_usd", 0.0) or 0.0) if sess else 0.0
+    await runtime.storage.update_session(
+        session_id=session_id,
+        status="RUNNING",
+        cycle_start_wave=cur_w,
+        cycle_start_cost_usd=cur_cost,
+    )
+    runtime.metadata["status"] = "RUNNING"
+    pause_ev = runtime.engine._pause_events.setdefault(session_id, asyncio.Event())
+    pause_ev.set()
+    await hub.broadcast_to_session(session_id, {
+        "type": "SESSION_STATE",
+        "session_id": session_id,
+        "status": "RUNNING",
+    })
 
 
 @app.post("/api/sessions/{session_id}/broadcast")
@@ -2494,7 +2549,8 @@ async def read_seat_private_file(session_id: str, seat_id: str, file_path: str) 
         data = await asyncio.to_thread(target_path.read_bytes)
         return Response(content=data, media_type=content_type)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read file: {e}")
+        logger.exception("Failed to read private file '%s' in session '%s': %s", path, session_id, e)
+        raise HTTPException(status_code=500, detail="Failed to read file.")
 
 
 # ==============================================================================
@@ -2514,6 +2570,8 @@ async def list_shared_tree(session_id: str) -> List[Dict[str, Any]]:
             if ".git" in dirs:
                 dirs.remove(".git")  # Skip git internal metadata
             for fn in files:
+                if fn.startswith((".upload_", ".drop_")):
+                    continue
                 full_p = Path(root) / fn
                 rel_p = str(full_p.relative_to(shared_dir))
                 st = full_p.stat()
@@ -2548,7 +2606,98 @@ async def read_shared_file(session_id: str, path: str = Query(...)) -> Response:
         data = await asyncio.to_thread(target_path.read_bytes)
         return Response(content=data, media_type=content_type)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read file: {e}")
+        logger.exception("Failed to read shared file '%s' in session '%s': %s", path, session_id, e)
+        raise HTTPException(status_code=500, detail="Failed to read file.")
+
+
+@app.post("/api/sessions/{session_id}/uploads")
+async def upload_session_file(
+    session_id: str,
+    request: Request,
+    filename: str = Query(..., min_length=1, max_length=255),
+    overwrite: bool = Query(False),
+) -> Dict[str, Any]:
+    """Stream an Observer file upload (raw binary body, <= 25 MiB) into /shared/uploads/."""
+    import hashlib as _hashlib
+    import tempfile as _tempfile
+    from orchestrator.manager import MAX_UPLOAD_FILE_BYTES, sanitize_upload_filename
+
+    clean_sid = _validate_safe_id(session_id, "session_id")
+    db_path = get_db_path(clean_sid)
+    if not db_path.exists():
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    try:
+        sanitize_upload_filename(filename)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    content_length_hdr = request.headers.get("content-length")
+    if content_length_hdr:
+        try:
+            if int(content_length_hdr) > MAX_UPLOAD_FILE_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"File exceeds maximum allowed size ({MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MiB).",
+                )
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+
+    mgr = get_council_manager()
+    runtime = await mgr.ensure_runtime(clean_sid)
+    if not runtime:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _ensure_runtime_event_wiring(mgr, runtime)
+
+    uploads_dir = runtime.shared_dir / "uploads"
+    if uploads_dir.is_symlink():
+        raise HTTPException(status_code=400, detail="Refusing to write into symlinked uploads directory.")
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+
+    fd, tmp_name = _tempfile.mkstemp(prefix=".upload_", dir=str(uploads_dir.resolve()))
+    tmp_path = Path(tmp_name)
+    hasher = _hashlib.sha256()
+    total_bytes = 0
+    moved = False
+    try:
+        with os.fdopen(fd, "wb") as f:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_FILE_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds maximum allowed size ({MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MiB).",
+                    )
+                hasher.update(chunk)
+                f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+
+        result = await mgr.save_uploaded_file_from_temp(
+            session_id=clean_sid,
+            raw_filename=filename,
+            temp_path=tmp_path,
+            size_bytes=total_bytes,
+            sha256_hex=hasher.hexdigest(),
+            overwrite=overwrite,
+        )
+        moved = True
+        return result
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("Failed to upload file '%s' to session '%s': %s", filename, clean_sid, e)
+        raise HTTPException(status_code=500, detail="Failed to store uploaded file.")
+    finally:
+        if not moved:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 @app.get("/api/sessions/{session_id}/tools")
@@ -2726,7 +2875,7 @@ async def resolve_firewall_decision(session_id: str, call_id: int, req: Firewall
         raise HTTPException(status_code=404, detail="Session not found")
 
     def _update_db() -> Optional[Dict[str, Any]]:
-        with open_db_conn(db_path) as conn:
+        with open_db_conn(db_path, immediate=True) as conn:
             cur = conn.cursor()
             row = cur.execute("SELECT * FROM ipc_audit_log WHERE session_id = ? AND id = ?", (session_id, call_id)).fetchone()
             if not row:

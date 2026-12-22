@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sovereign Council</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0c0f'/%3E%3Cpath d='M32 10 L51 21 V43 L32 54 L13 43 V21 Z' fill='none' stroke='%230a84ff' stroke-width='4.5'/%3E%3Ccircle cx='32' cy='32' r='7' fill='%2330d158'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/ui/css/tokens.css?v=7" />
-  <link rel="stylesheet" href="/ui/style.css?v=7" />
-  <link rel="stylesheet" href="/ui/css/chrome.css?v=7" />
-  <link rel="stylesheet" href="/ui/css/studio.css?v=7" />
-  <link rel="stylesheet" href="/ui/css/deck.css?v=7" />
-  <link rel="stylesheet" href="/ui/css/views.css?v=7" />
+  <link rel="stylesheet" href="/ui/css/tokens.css?v=8" />
+  <link rel="stylesheet" href="/ui/style.css?v=8" />
+  <link rel="stylesheet" href="/ui/css/chrome.css?v=10" />
+  <link rel="stylesheet" href="/ui/css/studio.css?v=8" />
+  <link rel="stylesheet" href="/ui/css/deck.css?v=10" />
+  <link rel="stylesheet" href="/ui/css/views.css?v=8" />
 </head>
 <body>
   <!-- ========================================================================= -->
@@ -36,6 +36,8 @@
             <div id="switcher-active-list" class="switcher-items"></div>
             <div class="switcher-section-title">Awaiting Review</div>
             <div id="switcher-review-list" class="switcher-items"></div>
+            <div class="switcher-section-title">Idle &amp; Synced</div>
+            <div id="switcher-quiet-list" class="switcher-items"></div>
             <div class="switcher-section-title">Paused</div>
             <div id="switcher-paused-list" class="switcher-items"></div>
             <div class="switcher-section-title">Archived</div>
@@ -73,7 +75,7 @@
         </div>
 
         <div class="more-menu-wrap">
-          <button id="btn-more-menu" class="btn btn-icon btn-ghost" type="button" aria-haspopup="true" aria-expanded="false" title="More Council Actions">⋯</button>
+          <button id="btn-more-menu" class="btn btn-icon btn-ghost" type="button" aria-haspopup="true" aria-expanded="false" aria-label="More Council Actions" title="More Council Actions">⋯</button>
           <div id="council-more-menu" class="glass-popover action-popover" hidden>
             <button id="btn-fork-modal" class="popover-menu-item" type="button">Fork Timeline…</button>
             <button id="btn-more-hot-add" class="popover-menu-item" type="button">Hot-Add Seat…</button>
@@ -123,6 +125,31 @@
             <div class="telemetry-pop-row">
               <label for="telemetry-tool-steps-input" class="telemetry-pop-label">Max Tool Steps / Turn</label>
               <input id="telemetry-tool-steps-input" class="form-input telemetry-steps-input mono-num" type="number" min="4" max="64" step="1" value="32" title="Max tool steps a seat may run per wave turn (4–64)" />
+            </div>
+            <div class="telemetry-config-group">
+              <div class="telemetry-pop-row">
+                <label for="telemetry-lifecycle-select" class="telemetry-pop-label">Lifecycle Mode</label>
+                <select id="telemetry-lifecycle-select" class="form-input telemetry-select" aria-label="Lifecycle Mode">
+                  <option value="">Unspecified</option>
+                  <option value="mission">Mission</option>
+                  <option value="continuous">Continuous</option>
+                  <option value="bounded">Bounded</option>
+                </select>
+              </div>
+              <div id="telemetry-caps-row" class="telemetry-caps-row" hidden>
+                <div class="telemetry-cap-field">
+                  <label id="telemetry-max-waves-label" for="telemetry-max-waves-input" class="telemetry-cap-label">Max waves</label>
+                  <input id="telemetry-max-waves-input" class="form-input telemetry-cap-input mono-num" type="number" min="1" step="1" placeholder="e.g. 6" aria-label="Max waves or waves per cycle" />
+                </div>
+                <div class="telemetry-cap-field">
+                  <label for="telemetry-cycle-budget-input" class="telemetry-cap-label">Cycle $</label>
+                  <input id="telemetry-cycle-budget-input" class="form-input telemetry-cap-input mono-num" type="number" min="0.1" step="0.5" placeholder="e.g. 2.50" aria-label="Cycle budget USD" />
+                </div>
+              </div>
+              <div class="telemetry-lifecycle-actions">
+                <button id="btn-telemetry-clear-caps" class="btn btn-xs btn-ghost" type="button" title="Clear wave and cycle budget caps">Clear Caps</button>
+                <button id="btn-telemetry-apply-lifecycle" class="btn btn-xs btn-outline" type="button">Apply Mode</button>
+              </div>
             </div>
             <button id="firewall-pill" class="telemetry-fw-link" type="button">
               <span>Risk Firewall Approvals</span>
@@ -201,6 +228,17 @@
             </div>
           </div>
 
+          <div id="studio-caps-row" class="studio-caps-row" hidden>
+            <div class="studio-thinking-control">
+              <label for="studio-max-waves-input" id="studio-max-waves-label">Wave Cap (optional)</label>
+              <input id="studio-max-waves-input" type="number" class="form-input studio-cap-input mono-num" min="1" step="1" placeholder="e.g. 6" />
+            </div>
+            <div class="studio-thinking-control">
+              <label for="studio-cycle-budget-input">Cycle Budget ($ USD, optional)</label>
+              <input id="studio-cycle-budget-input" type="number" class="form-input studio-cap-input mono-num" min="0.1" step="0.5" placeholder="e.g. 2.50" />
+            </div>
+          </div>
+
           <textarea
             id="studio-prompt-input"
             class="studio-textarea"
@@ -210,10 +248,10 @@
 
           <div class="studio-examples-row">
             <span class="examples-label">Blueprints</span>
-            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat council to design, build, and browser-verify an interactive orbital physics sandbox web app in /shared/web/.">Interactive Web App</button>
-            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat adversarial security council to design a zero-trust API gateway, write threat tests, and audit all edge cases in /shared/.">Adversarial Security Audit</button>
-            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat quantitative research council to prototype and backtest a mean-reversion statistical arbitrage model with strict tail-risk invariants.">Quant &amp; Risk Model</button>
-            <button type="button" class="studio-example-chip" data-prompt="Assemble a 3-seat formal engineering council to implement and benchmark a lock-free rate limiter with rigorous unit and stress tests in /shared/.">Systems &amp; Benchmarks</button>
+            <button type="button" class="studio-example-chip" data-prompt="Assemble a council to design, build, and browser-verify an interactive orbital physics sandbox web app in /shared/web/.">Interactive Web App</button>
+            <button type="button" class="studio-example-chip" data-prompt="Assemble an adversarial security council to design a zero-trust API gateway, write threat tests, and audit all edge cases in /shared/.">Adversarial Security Audit</button>
+            <button type="button" class="studio-example-chip" data-prompt="Assemble a quantitative research council to prototype and backtest a mean-reversion statistical arbitrage model with strict tail-risk invariants.">Quant &amp; Risk Model</button>
+            <button type="button" class="studio-example-chip" data-prompt="Assemble a formal engineering council to implement and benchmark a lock-free rate limiter with rigorous unit and stress tests in /shared/.">Systems &amp; Benchmarks</button>
           </div>
 
           <div class="studio-composer-actions">
@@ -259,7 +297,7 @@
         </div>
         <div class="panel-header-actions">
           <button id="btn-hot-add-seat-trigger" class="btn btn-xs btn-outline" type="button" title="Hot-add seat">+ Seat</button>
-          <button id="btn-refresh-roster" class="btn btn-xs btn-ghost" type="button" title="Refresh roster">↻</button>
+          <button id="btn-refresh-roster" class="btn btn-xs btn-ghost" type="button" aria-label="Refresh roster" title="Refresh roster">↻</button>
         </div>
       </div>
 
@@ -312,16 +350,16 @@
         </div>
       </div>
 
-      <!-- Closing Ticket & Unanimous Consensus Banner -->
+      <!-- Lifecycle Status, Quiet-Parked & Observer Review Banner -->
       <div id="closing-banner" class="closing-window-banner" hidden>
         <div class="banner-main">
-          <div class="banner-badge-icon" id="closing-banner-icon">⏳</div>
+          <div class="banner-badge-icon" id="closing-banner-icon">💤</div>
           <div class="banner-body">
             <div class="banner-title-row">
-              <span class="banner-title" id="closing-banner-title">Closing Ticket Active</span>
-              <span id="closing-banner-counter" class="agreement-counter-badge" hidden>0/0 Agreed</span>
+              <span class="banner-title" id="closing-banner-title">Idle &amp; Synced · $0</span>
+              <span id="closing-banner-counter" class="agreement-counter-badge" hidden></span>
             </div>
-            <div class="banner-subtitle" id="closing-banner-desc">Seat signaled objective completion.</div>
+            <div class="banner-subtitle" id="closing-banner-desc">Waiting for observer action.</div>
           </div>
         </div>
         <div class="banner-actions" id="closing-banner-actions">
@@ -346,11 +384,24 @@
             </select>
           </div>
         </div>
+        <div id="broadcast-attachments" class="composer-attachments" hidden aria-label="Pending file uploads"></div>
         <div class="composer-body">
+          <input id="broadcast-file-input" type="file" multiple hidden />
+          <button
+            id="btn-attach-file"
+            class="btn btn-secondary btn-attach"
+            type="button"
+            aria-label="Attach files to upload"
+            title="Attach files (uploads to /shared/uploads/ on Send)"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+            </svg>
+          </button>
           <textarea
             id="broadcast-input"
             rows="2"
-            placeholder="Message the council board (⌘/Ctrl + Enter to send)…"
+            placeholder="Message the council or drop files here (⌘/Ctrl + Enter to send)…"
           ></textarea>
           <button id="btn-send-broadcast" class="btn btn-primary btn-send" type="button">Send</button>
         </div>
@@ -368,8 +419,8 @@
           <button class="stage-tab" data-tab="files" type="button">Shared Files</button>
         </div>
         <div class="stage-quick-actions" id="stage-actions-bar">
-          <button id="btn-stage-reload" class="btn btn-xs btn-ghost" type="button" title="Reload Live Stage">↻</button>
-          <button id="btn-stage-popout" class="btn btn-xs btn-ghost" type="button" title="Open in New Window">↗</button>
+          <button id="btn-stage-reload" class="btn btn-xs btn-ghost" type="button" aria-label="Reload Live Stage" title="Reload Live Stage">↻</button>
+          <button id="btn-stage-popout" class="btn btn-xs btn-ghost" type="button" aria-label="Open Live Stage in New Window" title="Open in New Window">↗</button>
         </div>
       </div>
 
@@ -389,7 +440,11 @@
           <div class="files-tree-panel">
             <div class="tree-header">
               <span>/shared/</span>
-              <button id="btn-refresh-tree" class="btn btn-xs btn-ghost" type="button" title="Refresh files">↻</button>
+              <div class="tree-header-actions">
+                <input id="shared-file-input" type="file" multiple hidden />
+                <button id="btn-upload-shared-file" class="btn btn-xs btn-ghost" type="button" aria-label="Upload files to /shared/uploads/" title="Upload files to /shared/uploads/ (without waking seats)">↑</button>
+                <button id="btn-refresh-tree" class="btn btn-xs btn-ghost" type="button" aria-label="Refresh shared files" title="Refresh files">↻</button>
+              </div>
             </div>
             <ul id="shared-tree-list" class="file-tree-list">
               <li class="file-item dim">Loading files…</li>
@@ -429,7 +484,7 @@
       <div class="timeline-replay-bar">
         <div class="replay-controls">
           <button id="btn-replay-play" class="btn btn-sm btn-outline" type="button">▶ Play Replay</button>
-          <span class="replay-seq-display mono-num">Event <strong id="replay-curr-seq">0</strong> of <strong id="replay-max-seq">0</strong></span>
+          <span class="replay-seq-display mono-num">Seq #<strong id="replay-curr-seq">0</strong> of #<strong id="replay-max-seq">0</strong></span>
         </div>
         <input type="range" id="replay-slider" min="0" max="0" value="0" class="replay-range" />
       </div>
@@ -444,7 +499,7 @@
       <div class="git-sidebar">
         <div class="git-sidebar-header">
           <h3>Git Commits (/shared/)</h3>
-          <button id="btn-refresh-git" class="btn btn-xs btn-ghost" type="button" title="Refresh commits">↻</button>
+          <button id="btn-refresh-git" class="btn btn-xs btn-ghost" type="button" aria-label="Refresh commits" title="Refresh commits">↻</button>
         </div>
         <div id="git-commits-list" class="git-commits-stream">
           <div class="empty-state">Loading commits…</div>
@@ -515,7 +570,7 @@
   <!-- Slide-Over Drawer: Seat Mind Inspector & 1-on-1 DM                        -->
   <!-- ========================================================================= -->
   <div id="mind-drawer-overlay" class="drawer-overlay"></div>
-  <aside id="mind-drawer" class="slide-drawer glass-sheet">
+  <aside id="mind-drawer" class="slide-drawer glass-sheet" role="dialog" aria-modal="true" aria-label="Seat Mind Inspector">
     <div class="drawer-header">
       <div class="drawer-seat-meta">
         <span class="drawer-avatar" id="drawer-seat-avatar">🤖</span>
@@ -543,7 +598,7 @@
       <div class="private-files-wrapper">
         <div class="private-tree-header">
           <span>/private/</span>
-          <button id="btn-refresh-private-files" class="btn btn-xs btn-ghost" type="button" title="Refresh private files">↻</button>
+          <button id="btn-refresh-private-files" class="btn btn-xs btn-ghost" type="button" aria-label="Refresh private files" title="Refresh private files">↻</button>
         </div>
         <ul id="private-files-list" class="file-tree-list">
           <li class="file-item dim">Loading private files…</li>
@@ -576,7 +631,7 @@
   <!-- Slide-Over Drawer: Coordinator Control Plane                              -->
   <!-- ========================================================================= -->
   <div id="coordinator-drawer-overlay" class="drawer-overlay"></div>
-  <aside id="coordinator-drawer" class="slide-drawer coordinator-drawer glass-sheet">
+  <aside id="coordinator-drawer" class="slide-drawer coordinator-drawer glass-sheet" role="dialog" aria-modal="true" aria-label="Coordinator Control Plane">
     <div class="drawer-header coordinator-drawer-header">
       <div class="coordinator-meta">
         <span class="coord-avatar-badge" aria-hidden="true">⬡</span>
@@ -590,7 +645,7 @@
           <span id="coord-oauth-dot" class="status-dot paused"></span>
           <span id="coord-oauth-label">OpenAI</span>
         </button>
-        <button id="btn-coord-history-refresh" class="btn btn-icon btn-ghost" type="button" title="Reload History">↻</button>
+        <button id="btn-coord-history-refresh" class="btn btn-icon btn-ghost" type="button" aria-label="Reload Coordinator History" title="Reload History">↻</button>
         <button id="btn-close-coordinator" class="btn btn-icon btn-ghost" type="button" aria-label="Close Coordinator">✕</button>
       </div>
     </div>
@@ -618,7 +673,7 @@
         <h4>Control-Plane Architect</h4>
         <p>Design councils, add or retire seats dynamically, and review executive handoffs.</p>
         <div class="quick-prompts">
-          <button class="quick-prompt-btn" type="button" data-prompt="Create a 3-seat council to optimize our database performance with a $10 budget.">Create DB optimization council</button>
+          <button class="quick-prompt-btn" type="button" data-prompt="Create a council to optimize our database performance with a $10 budget.">Create DB optimization council</button>
           <button class="quick-prompt-btn" type="button" data-prompt="Inspect the current active council status and seat activities.">Inspect active council</button>
           <button class="quick-prompt-btn" type="button" data-prompt="Add an adversarial security auditor seat to the current council.">Hot-add auditor seat</button>
         </div>
@@ -643,10 +698,10 @@
   <!-- ========================================================================= -->
   <!-- Modals                                                                    -->
   <!-- ========================================================================= -->
-  <div id="arenas-modal" class="modal-backdrop">
+  <div id="arenas-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="arenas-modal-title">
     <div class="modal-box modal-lg">
       <div class="modal-header">
-        <h3>Starter Arenas</h3>
+        <h3 id="arenas-modal-title">Starter Arenas</h3>
         <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="arenas-modal" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
@@ -659,10 +714,10 @@
     </div>
   </div>
 
-  <div id="new-session-modal" class="modal-backdrop">
+  <div id="new-session-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="new-session-modal-title">
     <div class="modal-box">
       <div class="modal-header">
-        <h3>New Blank Council</h3>
+        <h3 id="new-session-modal-title">New Blank Council</h3>
         <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="new-session-modal" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
@@ -685,7 +740,7 @@
         </div>
         <div class="form-group" id="new-session-caps-row" hidden>
           <label for="new-session-max-waves">Max Waves / Per-Cycle Waves &amp; Cycle Budget ($ USD)</label>
-          <div style="display:flex; gap:8px;">
+          <div class="form-row-split">
             <input type="number" id="new-session-max-waves" class="form-input mono-num" placeholder="Max waves (e.g. 6)" min="1" step="1" />
             <input type="number" id="new-session-cycle-budget" class="form-input mono-num" placeholder="Cycle $ cap" min="0.1" step="0.5" />
           </div>
@@ -702,10 +757,10 @@
     </div>
   </div>
 
-  <div id="fork-modal" class="modal-backdrop">
+  <div id="fork-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="fork-modal-title">
     <div class="modal-box">
       <div class="modal-header">
-        <h3>Time-Travel Fork</h3>
+        <h3 id="fork-modal-title">Time-Travel Fork</h3>
         <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="fork-modal" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
@@ -726,10 +781,10 @@
     </div>
   </div>
 
-  <div id="hot-add-seat-modal" class="modal-backdrop">
+  <div id="hot-add-seat-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="hot-add-seat-modal-title">
     <div class="modal-box">
       <div class="modal-header">
-        <h3>Hot-Add Seat</h3>
+        <h3 id="hot-add-seat-modal-title">Hot-Add Seat</h3>
         <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="hot-add-seat-modal" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
@@ -778,15 +833,15 @@
     </div>
   </div>
 
-  <div id="reopen-council-modal" class="modal-backdrop">
+  <div id="reopen-council-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="reopen-modal-title">
     <div class="modal-box">
       <div class="modal-header">
-        <h3>Reopen Council</h3>
+        <h3 id="reopen-modal-title">Reopen Council</h3>
         <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="reopen-council-modal" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
         <div class="form-group">
-          <label for="reopen-note-input">Feedback / Reopening Note</label>
+          <label id="reopen-note-label" for="reopen-note-input">Feedback / Reopening Note</label>
           <textarea id="reopen-note-input" class="form-input" rows="3" placeholder="Describe what the council should revisit…"></textarea>
         </div>
       </div>
@@ -857,6 +912,6 @@
   <!-- Non-blocking Apple Toast Stack -->
   <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
 
-  <script type="module" src="/ui/js/main.js?v=7"></script>
+  <script type="module" src="/ui/js/main.js?v=10"></script>
 </body>
 </html>

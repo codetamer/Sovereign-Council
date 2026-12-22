@@ -40,6 +40,7 @@ import logging
 import asyncio
 import hashlib
 import datetime
+import tempfile
 import ipaddress
 import posixpath
 import threading
@@ -63,12 +64,119 @@ _SEAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _SHELL_METACHARS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r")
 _PREVIEW_ALLOWED_STATIC_BINS = frozenset({"http-server", "serve", "vite", "live-server", "caddy"})
 _PREVIEW_ALLOWED_NPX_PKGS = frozenset({"http-server", "serve", "vite", "live-server"})
+_PREVIEW_ALLOWED_NPX_FLAGS = frozenset({"--no-install", "--prefer-offline", "--offline", "--quiet", "-q"})
+_PREVIEW_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 _PREVIEW_PYTHON_RE = re.compile(r"^python(\d+(\.\d+)?)?$")
 _PREVIEW_SYSTEM_BIN_PREFIXES = ("/usr/", "/bin/", "/opt/", "/home/linuxbrew/")
 _MUTATING_MCP_TOOL_RE = re.compile(
-    r"(create|write|edit|update|upsert|delete|remove|drop|truncate|exec|execute|run|shell|cmd|send|post|put|patch|deploy|publish|transfer|pay|buy|sell|cancel|modify|set_)",
+    r"(create|write|edit|append|replace|update|upsert|delete|remove|drop|truncate|exec|execute|eval|sql|run|shell|cmd|send|post|put|patch|deploy|publish|push|commit|chmod|chown|upload|rename|move|rmdir|unlink|install|uninstall|revoke|grant|reset|clear|transfer|pay|buy|sell|cancel|modify|set_)",
     re.IGNORECASE,
 )
+
+
+def _extract_host_port_from_listen(raw: str) -> Tuple[Optional[str], Optional[int]]:
+    """Parse a host/port token like '127.0.0.1:8080', 'tcp://127.0.0.1:8080', ':8080', or '8080'."""
+    val = (raw or "").strip()
+    if "://" in val:
+        val = val.split("://", 1)[1]
+    if not val:
+        return None, None
+    if val.isdigit():
+        return None, int(val)
+    if val.startswith("[") and "]" in val:
+        host, rest = val.split("]", 1)
+        host = host + "]"
+        if rest.startswith(":") and rest[1:].isdigit():
+            return host, int(rest[1:])
+        return host, None
+    if ":" in val:
+        host, port_str = val.rsplit(":", 1)
+        host_out = host if host else None
+        port_out = int(port_str) if port_str.isdigit() else None
+        return host_out, port_out
+    return val, None
+
+
+def _validate_preview_bind_and_port(
+    tokens: List[str],
+    port: int,
+    port_range: Optional[Tuple[int, int]] = None,
+) -> Optional[str]:
+    """Ensure preview command binds only to loopback and any embedded port matches `port` in `port_range`."""
+    if port_range is not None:
+        port_min, port_max = int(port_range[0]), int(port_range[1])
+        if not (port_min <= port <= port_max):
+            return f"Requested port {port} outside allowed range [{port_min}, {port_max}]."
+    elif not (1 <= port <= 65535):
+        return f"Requested port {port} is outside valid TCP port range [1, 65535]."
+
+    if not tokens:
+        return "Preview server command must contain an executable."
+
+    exe_name = Path(tokens[0]).name.lower()
+    is_python_http = bool(
+        _PREVIEW_PYTHON_RE.fullmatch(exe_name)
+        and len(tokens) >= 3
+        and tokens[1] == "-m"
+        and tokens[2] == "http.server"
+    )
+    is_caddy = exe_name == "caddy"
+
+    bind_flags = {"--bind", "-b", "--host", "-H", "-a", "--address"}
+    port_flags = {"--port", "-p"}
+    listen_flags = {"--listen", "-l"}
+    flags_taking_value = bind_flags | port_flags | listen_flags | {
+        "--directory", "-d", "--protocol", "--root", "--config", "--entry-file", "--mount", "--wait", "--browser",
+    }
+
+    idx = 1
+    if is_python_http:
+        idx = 3
+    elif is_caddy and len(tokens) >= 2 and tokens[1] == "file-server":
+        idx = 2
+
+    while idx < len(tokens):
+        tok = tokens[idx]
+        flag: Optional[str] = None
+        val: Optional[str] = None
+        if tok.startswith("-") and "=" in tok:
+            flag, val = tok.split("=", 1)
+        elif tok in flags_taking_value:
+            flag = tok
+            if idx + 1 < len(tokens):
+                idx += 1
+                val = tokens[idx]
+        elif tok.startswith("-"):
+            idx += 1
+            continue
+        else:
+            # Positional token: for python -m http.server, trailing integer is the port
+            if is_python_http and tok.isdigit():
+                cmd_port = int(tok)
+                if cmd_port != port:
+                    return f"Preview command port {cmd_port} does not match requested port {port}."
+            idx += 1
+            continue
+
+        if flag in bind_flags:
+            host = (val or "").strip().lower()
+            if host not in _PREVIEW_LOOPBACK_HOSTS:
+                return f"Preview server bind host '{val}' is not permitted; only loopback (127.0.0.1/localhost/::1) is allowed."
+        elif flag in port_flags:
+            if val is None or not val.strip().isdigit():
+                return f"Invalid preview port flag value '{val}'."
+            cmd_port = int(val.strip())
+            if cmd_port != port:
+                return f"Preview command port {cmd_port} does not match requested port {port}."
+        elif flag in listen_flags:
+            host, cmd_port = _extract_host_port_from_listen(val or "")
+            if host is None or host.lower() not in _PREVIEW_LOOPBACK_HOSTS:
+                return f"Preview listen address '{val}' must explicitly bind a loopback host (127.0.0.1/localhost/::1)."
+            if cmd_port is not None and cmd_port != port:
+                return f"Preview command port {cmd_port} does not match requested port {port}."
+        idx += 1
+
+    return None
 
 
 def _validate_preview_command_tokens(tokens: List[str]) -> Optional[str]:
@@ -92,6 +200,15 @@ def _validate_preview_command_tokens(tokens: List[str]) -> Optional[str]:
     if exe_name == "npx":
         idx = 1
         while idx < len(tokens) and tokens[idx].startswith("-"):
+            flag = tokens[idx]
+            if flag == "--":
+                idx += 1
+                break
+            if flag not in _PREVIEW_ALLOWED_NPX_FLAGS:
+                return (
+                    f"npx flag '{flag}' is not permitted for preview servers. "
+                    f"Allowed flags: {', '.join(sorted(_PREVIEW_ALLOWED_NPX_FLAGS))}."
+                )
             idx += 1
         if idx >= len(tokens):
             return "npx preview command must specify an allowlisted static server package."
@@ -116,6 +233,40 @@ def _validate_preview_command_tokens(tokens: List[str]) -> Optional[str]:
         f"Allowed: python3 -m http.server, {', '.join(sorted(_PREVIEW_ALLOWED_STATIC_BINS))}, "
         "npx <http-server|live-server|serve|vite>."
     )
+
+
+def _open_confined_log_file(
+    base_root: Path,
+    filename: str,
+    flags: int,
+    mode: int = 0o644,
+) -> Tuple[int, Path]:
+    """Open a log file under base_root/.logs strictly confined without following symlinks."""
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        raise ValueError(f"Invalid log filename: {filename!r}")
+    base_res = base_root.resolve()
+    logs_dir = base_root / ".logs"
+    if logs_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked logs directory: {logs_dir}")
+    logs_res = logs_dir.resolve()
+    try:
+        logs_res.relative_to(base_res)
+    except ValueError as err:
+        raise ValueError(f"Logs directory {logs_res} escapes allowed root {base_res}") from err
+    if not logs_res.exists():
+        os.mkdir(logs_res, 0o755)
+    if logs_res.is_symlink():
+        raise ValueError(f"Refusing symlinked logs directory: {logs_res}")
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | no_follow
+    dir_fd = os.open(str(logs_res), dir_flags)
+    try:
+        fd = os.open(filename, flags | no_follow, mode, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    final_path = logs_res / filename
+    final_path.resolve().relative_to(base_res)
+    return fd, final_path
 
 FIREWALL_POLICY_PRESETS: Dict[str, Dict[str, Any]] = {
     "observer_gated": {
@@ -245,7 +396,7 @@ async def _validate_public_url(
     try:
         infos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
     except socket.gaierror:
-        if skip_dns_on_failure or os.environ.get("PYTEST_CURRENT_TEST"):
+        if skip_dns_on_failure:
             return None
         return f"DNS resolution failed for host '{host}'."
     except Exception as e:
@@ -338,6 +489,7 @@ class ExecutionRiskFirewall:
         args: Dict[str, Any],
         session_config: Optional[Dict[str, Any]] = None,
         market_handler: Optional[Any] = None,
+        live_price_override: Optional[float] = None,
     ) -> Tuple[FirewallDecision, str]:
         """
         Evaluate an incoming IPC request against firewall policies.
@@ -383,9 +535,13 @@ class ExecutionRiskFirewall:
                     port = int(args.get("port", 8765))
                 except (ValueError, TypeError):
                     return FirewallDecision.BLOCKED, "Invalid preview port specification."
-                port_min, port_max = policy.get("preview_port_range", [8000, 9500])
+                port_range_raw = policy.get("preview_port_range", [8000, 9500])
+                port_min, port_max = int(port_range_raw[0]), int(port_range_raw[1])
                 if not (port_min <= port <= port_max):
                     return FirewallDecision.BLOCKED, f"Requested port {port} outside allowed range [{port_min}, {port_max}]."
+                bind_port_err = _validate_preview_bind_and_port(tokens, port, (port_min, port_max))
+                if bind_port_err:
+                    return FirewallDecision.BLOCKED, f"Command rejected by Execution Risk Firewall: {bind_port_err}"
                 if policy.get("require_observer_approval_preview", True):
                     return FirewallDecision.PENDING_OBSERVER, "Preview server start requires Observer approval."
                 return FirewallDecision.ALLOWED, "Preview start allowed."
@@ -430,13 +586,17 @@ class ExecutionRiskFirewall:
                 if allowed_norm and symbol not in allowed_norm:
                     return FirewallDecision.BLOCKED, f"Symbol '{symbol}' is not in allowed symbols list: {allowed_symbols}."
 
-                # Max position size check using explicit price, live/cached quote, or reference price
-                cached_live_price = None
-                if price <= 0 and market_handler is not None and hasattr(market_handler, "get_cached_or_live_price"):
-                    try:
-                        cached_live_price = market_handler.get_cached_or_live_price(symbol)
-                    except Exception:
-                        cached_live_price = None
+                # Max position size check using explicit price, prefetched live quote, cache-only quote, or reference price
+                # (Never perform blocking sync HTTP calls inside evaluate() on the event loop.)
+                cached_live_price: Optional[float] = None
+                if price <= 0:
+                    if live_price_override is not None and live_price_override > 0:
+                        cached_live_price = float(live_price_override)
+                    elif market_handler is not None and hasattr(market_handler, "get_cached_price"):
+                        try:
+                            cached_live_price = market_handler.get_cached_price(symbol)
+                        except Exception:
+                            cached_live_price = None
                 ref_price = (
                     price
                     if price > 0
@@ -662,14 +822,14 @@ class SearchHandler:
 
     @staticmethod
     def _rank_zero_key_sources(query: str) -> List[str]:
-        """Order zero-key sources by query intent while retaining broad multi-source coverage."""
+        """Order zero-key sources by query intent using word boundaries while retaining broad coverage."""
         q = query.lower()
-        dev_terms = ("python", "rust", "typescript", "javascript", "code", "api", "sdk", "library", "framework", "bug", "error", "git", "docker", "sql", "react", "fastapi", "playwright")
-        academic_terms = ("paper", "arxiv", "theorem", "proof", "survey", "benchmark", "algorithm", "consensus", "journal", "study", "research", "Citation")
+        dev_re = re.compile(r"\b(python|rust|typescript|javascript|code|api|sdk|library|framework|bug|error|git|docker|sql|react|fastapi|playwright)\b")
+        academic_re = re.compile(r"\b(paper|arxiv|theorem|proof|survey|benchmark|algorithm|consensus|journal|study|research|citation)\b")
 
-        if any(t.lower() in q for t in dev_terms):
+        if dev_re.search(q):
             return ["github", "stackexchange", "hackernews", "wikipedia", "ddg_ia", "google_news", "openalex"]
-        if any(t.lower() in q for t in academic_terms):
+        if academic_re.search(q):
             return ["openalex", "wikipedia", "hackernews", "google_news", "github", "ddg_ia", "stackexchange"]
         return ["google_news", "wikipedia", "ddg_ia", "hackernews", "github", "stackexchange", "openalex"]
 
@@ -1103,6 +1263,62 @@ class SearchHandler:
         return results
 
 
+def _check_connected_peer_ssrf(
+    resp: httpx.Response,
+    *,
+    allow_loopback: bool,
+    allowed_loopback_ports: Optional[Set[int]] = None,
+) -> Optional[str]:
+    """Verify the actual connected peer IP/port after connect to defeat TTL=0 DNS rebinding."""
+    try:
+        net_stream = resp.extensions.get("network_stream")
+        if net_stream is None:
+            return None
+        peer = net_stream.get_extra_info("peername")
+        if not peer or not isinstance(peer, tuple) or len(peer) < 2:
+            return None
+        peer_ip_raw = str(peer[0]).split("%", 1)[0]
+        peer_port = int(peer[1])
+        ip = _unwrap_ip(ipaddress.ip_address(peer_ip_raw))
+        err = _check_ip_ssrf(ip, allow_loopback=allow_loopback)
+        if err:
+            return f"Connected peer IP blocked (DNS rebinding guard): {err}"
+        if ip.is_loopback and allowed_loopback_ports is not None and peer_port not in allowed_loopback_ports:
+            return f"Connected loopback port {peer_port} is not an active permitted preview port."
+    except Exception:
+        return None
+    return None
+
+
+async def _safe_get_bounded(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    max_bytes: int = MAX_HTTP_RESPONSE_BYTES,
+) -> Tuple[int, bytes]:
+    """Perform a GET request enforcing a hard response byte cap (for search/papers APIs)."""
+    async with client.stream("GET", url, params=params, headers=headers) as resp:
+        resp.raise_for_status()
+        content_len_hdr = resp.headers.get("content-length")
+        if content_len_hdr:
+            try:
+                if int(content_len_hdr) > max_bytes:
+                    raise ValueError(f"Response Content-Length ({content_len_hdr} bytes) exceeds {max_bytes} byte limit.")
+            except ValueError as ve:
+                if "exceeds" in str(ve):
+                    raise
+        chunks: List[bytes] = []
+        total = 0
+        async for chunk in resp.aiter_bytes(chunk_size=65536):
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Response body exceeded {max_bytes} byte limit.")
+            chunks.append(chunk)
+        return resp.status_code, b"".join(chunks)
+
+
 async def _http_get_with_ssrf_guard(
     client: httpx.AsyncClient,
     url: str,
@@ -1114,7 +1330,7 @@ async def _http_get_with_ssrf_guard(
     skip_dns_on_failure: bool = False,
     max_redirects: int = 5,
 ) -> Tuple[int, Dict[str, str], bytes, str]:
-    """Perform an HTTP GET with SSRF IP validation on initial URL and every redirect hop, plus size cap."""
+    """Perform an HTTP GET with SSRF IP validation on initial URL, every redirect hop, connected peer IP, plus size cap."""
     current_url = url
     for _ in range(max_redirects + 1):
         ssrf_err = await _validate_public_url(
@@ -1132,6 +1348,14 @@ async def _http_get_with_ssrf_guard(
             headers=headers,
             follow_redirects=False,
         ) as resp:
+            peer_err = _check_connected_peer_ssrf(
+                resp,
+                allow_loopback=allow_loopback,
+                allowed_loopback_ports=allowed_loopback_ports,
+            )
+            if peer_err:
+                raise ValueError(f"SSRF blocked: {peer_err}")
+
             if resp.is_redirect and resp.headers.get("location"):
                 loc = resp.headers["location"]
                 current_url = urljoin(str(resp.url), loc)
@@ -1240,10 +1464,10 @@ class FetchHandler:
             url = rendered.get("url", url)
             rendered_with = "playwright"
         else:
-            allowed_ports = (
+            allowed_ports: Set[int] = (
                 self.browser_handler.preview_handler.active_ports()
                 if (allow_local_preview and self.browser_handler and self.browser_handler.preview_handler)
-                else None
+                else set()
             )
             ssrf_err = await _validate_public_url(
                 url,
@@ -1323,32 +1547,52 @@ class FetchHandler:
 
         saved_path = None
         workspace_path = None
-        # Handle spillover if content exceeds max_chars
+        # Handle spillover if content exceeds max_chars (strictly confined with O_NOFOLLOW)
         if len(clean_text) > max_chars and workspace_dir:
             ws_res = Path(workspace_dir).resolve()
             clean_seat = seat_id.lstrip("@") if seat_id else None
-            if clean_seat and _is_valid_seat_id(clean_seat):
-                logs_dir = (ws_res / "private" / clean_seat / ".logs").resolve()
-                ws_prefix = f"/workspace/private/{clean_seat}/.logs"
+            if clean_seat:
+                if not _is_valid_seat_id(clean_seat):
+                    logger.warning("Refusing fetch spillover for invalid seat_id: %r", seat_id)
+                    base_root = None
+                    ws_prefix = ""
+                else:
+                    base_root = (ws_res / "private" / clean_seat).resolve()
+                    try:
+                        base_root.relative_to(ws_res / "private")
+                        ws_prefix = f"/workspace/private/{clean_seat}/.logs"
+                    except ValueError:
+                        logger.warning("Fetch spillover root escaped private dir for seat %r", clean_seat)
+                        base_root = None
+                        ws_prefix = ""
             else:
-                logs_dir = (ws_res / "shared" / ".logs").resolve()
+                base_root = (ws_res / "shared").resolve()
                 ws_prefix = "/workspace/shared/.logs"
-            try:
-                logs_dir.relative_to(ws_res)
-            except ValueError:
-                logs_dir = (ws_res / "shared" / ".logs").resolve()
-                ws_prefix = "/workspace/shared/.logs"
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            url_hash = hashlib.sha256(url.encode()).hexdigest()[:12]
-            fname = f"fetch_{url_hash}.txt"
-            dump_file = logs_dir / fname
-            dump_file.write_text(clean_text, encoding="utf-8")
-            saved_path = str(dump_file)
-            workspace_path = f"{ws_prefix}/{fname}"
-            clean_text = (
-                clean_text[:max_chars]
-                + f"\n\n[TRUNCATED: Full content ({len(clean_text):,} chars) saved to {workspace_path} (host: {saved_path})]"
-            )
+
+            if base_root is not None:
+                base_root.mkdir(parents=True, exist_ok=True)
+                url_hash = hashlib.sha256(url.encode()).hexdigest()[:12]
+                fname = f"fetch_{url_hash}.txt"
+                try:
+                    fd, dump_file = _open_confined_log_file(
+                        base_root,
+                        fname,
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                        0o644,
+                    )
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(clean_text)
+                    saved_path = str(dump_file)
+                    workspace_path = f"{ws_prefix}/{fname}"
+                    clean_text = (
+                        clean_text[:max_chars]
+                        + f"\n\n[TRUNCATED: Full content ({len(clean_text):,} chars) saved to {workspace_path} (host: {saved_path})]"
+                    )
+                except Exception as e:
+                    logger.warning("Failed to write confined fetch spillover log: %s", e)
+                    clean_text = clean_text[:max_chars] + "\n\n[TRUNCATED: Full content spillover refused/failed.]"
+            else:
+                clean_text = clean_text[:max_chars] + "\n\n[TRUNCATED: Full content spillover refused.]"
 
         return {
             "url": url,
@@ -1860,7 +2104,29 @@ class PapersHandler:
                         ctype = (resp_headers.get("content-type") or "").lower()
                         is_pdf = content_bytes.lstrip()[:4] == b"%PDF" or "application/pdf" in ctype
                         if status_code == 200 and len(content_bytes) > 512 and is_pdf:
-                            dest_path.write_bytes(content_bytes)
+                            if dest_path.is_symlink():
+                                raise ValueError(f"Refusing to overwrite symlinked PDF path: {dest_path}")
+                            tmp_path: Optional[Path] = None
+                            try:
+                                with tempfile.NamedTemporaryFile(
+                                    mode="wb",
+                                    dir=str(papers_dir_resolved),
+                                    prefix=f".{dest_path.name}.",
+                                    suffix=".tmp",
+                                    delete=False,
+                                ) as tmp_fh:
+                                    tmp_path = Path(tmp_fh.name)
+                                    tmp_fh.write(content_bytes)
+                                    tmp_fh.flush()
+                                    os.fsync(tmp_fh.fileno())
+                                os.replace(tmp_path, dest_path)
+                                tmp_path = None
+                            finally:
+                                if tmp_path is not None:
+                                    try:
+                                        tmp_path.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
                             rel_name = dest_path.relative_to(papers_dir_resolved).as_posix()
                             return {
                                 "paper_id": paper_id,
@@ -2238,6 +2504,39 @@ class BrowserHandler:
             return
         await route.continue_()
 
+    async def _route_ws_ssrf_guard(self, ws: Any) -> None:
+        """Playwright WebSocket route interceptor blocking SSRF WS connections."""
+        ws_url = getattr(ws, "url", "") or ""
+        parsed = urlparse(ws_url)
+        scheme = parsed.scheme.lower()
+        http_equiv = ("https" if scheme == "wss" else "http") if scheme in ("ws", "wss") else scheme
+        check_url = urlunparse(parsed._replace(scheme=http_equiv))
+        if http_equiv not in ("http", "https"):
+            logger.warning("Playwright WS SSRF guard blocked %s", ws_url)
+            try:
+                await ws.close()
+            except Exception:
+                pass
+            return
+        allow_loopback, allowed_ports, stage_sid = self._loopback_policy()
+        err = await _validate_public_url(
+            check_url,
+            allow_loopback=allow_loopback,
+            allowed_loopback_ports=allowed_ports,
+            allowed_loopback_stage_session=stage_sid,
+        )
+        if err:
+            logger.warning("Playwright WS SSRF guard blocked %s: %s", ws_url, err)
+            try:
+                await ws.close()
+            except Exception:
+                pass
+            return
+        try:
+            ws.connect_to_server()
+        except Exception:
+            pass
+
     @staticmethod
     def _find_chromium_executable(playwright_default_exe: Optional[str] = None) -> Optional[str]:
         """Locate an available Chromium / Google Chrome binary cleanly."""
@@ -2303,6 +2602,11 @@ class BrowserHandler:
                 ignore_https_errors=ignore_https_errors,
             )
             await self._context.route("**/*", self._route_ssrf_guard)
+            if hasattr(self._context, "route_web_socket"):
+                try:
+                    await self._context.route_web_socket(re.compile(r".*"), self._route_ws_ssrf_guard)
+                except Exception as ws_route_err:
+                    logger.debug("Playwright route_web_socket registration skipped: %s", ws_route_err)
             self._page = await self._context.new_page()
             self._attach_page_listeners(self._page)
             self._initialized = True
@@ -2324,6 +2628,7 @@ class BrowserHandler:
             return {"url": url, "status": 0, "title": "", "error": err}
 
         async with self._lock:
+            self._allow_local_override = None
             self._console_errors.clear()
             self._page_errors.clear()
             await self._ensure_browser()
@@ -2369,7 +2674,8 @@ class BrowserHandler:
             return {"url": url, "status": 0, "title": "", "html": "", "error": err}
 
         async with self._lock:
-            prev_override = self._allow_local_override
+            # Keep override scoped to this loaded page (until the next navigate/fetch_rendered_html)
+            # so delayed JS timers/subresources cannot revert to session allow_local_preview=True.
             self._allow_local_override = effective_allow_local
             try:
                 await self._ensure_browser()
@@ -2391,8 +2697,6 @@ class BrowserHandler:
                 }
             except Exception as e:
                 return {"url": url, "status": 0, "title": "", "html": "", "error": str(e)}
-            finally:
-                self._allow_local_override = prev_override
 
     async def accessibility_tree(self) -> Dict[str, Any]:
         async with self._lock:
@@ -2741,12 +3045,20 @@ class MarketHandler:
         with self._lock:
             self._get_portfolio(None)["order_counter"] = int(value)
 
-    def get_cached_or_live_price(self, symbol: str) -> Optional[float]:
-        """Return cached live quote (non-blocking if live disabled/cached) for firewall sizing."""
+    def get_cached_price(self, symbol: str) -> Optional[float]:
+        """Return cached live quote only (never performs network I/O)."""
         sym = symbol.upper().strip()
         cached = self._cache_get(f"quote:{sym}", ttl_sec=30.0)
         if isinstance(cached, dict) and cached.get("price"):
             return float(cached["price"])
+        return None
+
+    def get_cached_or_live_price(self, symbol: str) -> Optional[float]:
+        """Return cached live quote, or fetch live quote synchronously if enabled (call via to_thread on event loops)."""
+        cached_price = self.get_cached_price(symbol)
+        if cached_price is not None:
+            return cached_price
+        sym = symbol.upper().strip()
         if self._should_fetch_live():
             live = self._fetch_live_quote_meta(sym)
             if live and live.get("price"):
@@ -3299,17 +3611,143 @@ class MarketHandler:
         }
 
 
+_SAFE_STATIC_SERVER_SCRIPT = r"""
+import functools, html, http.server, io, os, sys, urllib.parse
+from pathlib import Path
+
+shared_root = Path(sys.argv[1]).resolve()
+serve_dir = Path(sys.argv[2]).resolve()
+port = int(sys.argv[3])
+bind_host = sys.argv[4]
+
+try:
+    serve_dir.relative_to(shared_root)
+except ValueError:
+    sys.stderr.write("serve_dir escapes shared_root\n")
+    sys.exit(2)
+
+class NoSymlinkEscapeHandler(http.server.SimpleHTTPRequestHandler):
+    def _is_confined(self, path_str):
+        try:
+            resolved = Path(path_str).resolve()
+            resolved.relative_to(shared_root)
+            return True
+        except Exception:
+            return False
+
+    def send_head(self):
+        path = self.translate_path(self.path)
+        if not self._is_confined(path):
+            self.send_error(403, "Forbidden: symlink escapes shared workspace")
+            return None
+        return super().send_head()
+
+    def list_directory(self, path):
+        if not self._is_confined(path):
+            self.send_error(403, "Forbidden: symlink escapes shared workspace")
+            return None
+        try:
+            raw_list = os.listdir(path)
+        except OSError:
+            self.send_error(404, "No permission to list directory")
+            return None
+        safe_entries = [name for name in sorted(raw_list, key=str.lower) if self._is_confined(os.path.join(path, name))]
+        r = []
+        displaypath = html.escape(urllib.parse.unquote(self.path, errors="surrogatepass"), quote=False)
+        r.append(f"<!DOCTYPE HTML><html><head><title>Directory listing for {displaypath}</title></head>")
+        r.append(f"<body><h1>Directory listing for {displaypath}</h1><hr><ul>")
+        for name in safe_entries:
+            fullname = os.path.join(path, name)
+            displayname = linkname = name
+            if os.path.isdir(fullname):
+                displayname = name + "/"
+                linkname = name + "/"
+            r.append(f'<li><a href="{urllib.parse.quote(linkname, errors="surrogatepass")}">{html.escape(displayname, quote=False)}</a></li>')
+        r.append("</ul><hr></body></html>")
+        encoded = "\n".join(r).encode("utf-8", "surrogateescape")
+        f = io.BytesIO(encoded)
+        self.send_response(200)
+        self.send_header("Content-type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        return f
+
+    def log_message(self, format, *args):
+        sys.stderr.write("%s - - [%s] %s\n" % (self.address_string(), self.log_date_time_string(), format % args))
+
+handler = functools.partial(NoSymlinkEscapeHandler, directory=str(serve_dir))
+server = http.server.ThreadingHTTPServer((bind_host, port), handler)
+server.serve_forever()
+"""
+
+
+def _extract_python_http_server_dir(tokens: List[str], default_dir: Path) -> Path:
+    """Extract --directory/-d path from python -m http.server tokens."""
+    idx = 3
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in ("--directory", "-d") and idx + 1 < len(tokens):
+            return Path(tokens[idx + 1])
+        if tok.startswith("--directory="):
+            return Path(tok.split("=", 1)[1])
+        idx += 1
+    return default_dir
+
+
+def _force_loopback_flag_for_non_python(tokens: List[str], port: int) -> List[str]:
+    """Ensure non-Python preview servers bind strictly to loopback 127.0.0.1."""
+    if not tokens:
+        return tokens
+    exe_name = Path(tokens[0]).name.lower()
+    if exe_name == "npx":
+        idx = 1
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            idx += 1
+            if idx < len(tokens) and tokens[idx - 1] == "--":
+                break
+        target_name = tokens[idx].split("@", 1)[0].lower() if idx < len(tokens) else ""
+    else:
+        target_name = exe_name
+
+    def _has_any(*flags: str) -> bool:
+        return any(t in flags or any(t.startswith(f + "=") for f in flags) for t in tokens)
+
+    out = list(tokens)
+    if target_name in ("vite", "live-server") and not _has_any("--host", "-H", "--bind"):
+        out.extend(["--host", "127.0.0.1"])
+    elif target_name == "http-server" and not _has_any("-a", "--address", "--host"):
+        out.extend(["-a", "127.0.0.1"])
+    elif target_name == "serve" and not _has_any("-l", "--listen"):
+        out.extend(["-l", f"tcp://127.0.0.1:{port}"])
+    elif target_name == "caddy" and not _has_any("--listen"):
+        out.extend(["--listen", f"127.0.0.1:{port}"])
+    return out
+
+
 class PreviewHandler:
     """Managed local preview server manager (per-seat tracking, sterile env, shared cwd)."""
 
-    def __init__(self, workspace_dir: Optional[Path] = None, session_id: Optional[str] = None):
+    def __init__(
+        self,
+        workspace_dir: Optional[Path] = None,
+        session_id: Optional[str] = None,
+        port_range: Tuple[int, int] = (8000, 9500),
+    ):
         self.workspace_dir = Path(workspace_dir) if workspace_dir else None
         self.session_id = session_id
+        self.port_range: Tuple[int, int] = (int(port_range[0]), int(port_range[1]))
         self.process: Optional[asyncio.subprocess.Process] = None
         self.cmd: str = ""
         self.port: int = 8765
         self.start_time: float = 0.0
         self._seat_processes: Dict[str, Dict[str, Any]] = {}
+        self._lock: Optional[asyncio.Lock] = None
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
 
     def _build_sterile_env(self, seat_id: str, port: int) -> Dict[str, str]:
         """Build a clean environment without host API keys or secrets."""
@@ -3342,6 +3780,10 @@ class PreviewHandler:
         return ports
 
     async def start(self, cmd: str, port: int = 8765, seat_id: str = "default") -> Dict[str, Any]:
+        async with self.lock:
+            return await self._start_unlocked(cmd=cmd, port=port, seat_id=seat_id)
+
+    async def _start_unlocked(self, cmd: str, port: int = 8765, seat_id: str = "default") -> Dict[str, Any]:
         clean_seat = (seat_id or "default").strip().lstrip("@") or "default"
         if not _is_valid_seat_id(clean_seat):
             return {"status": "ERROR", "error": f"Invalid seat_id '{seat_id}'."}
@@ -3360,14 +3802,21 @@ class PreviewHandler:
         if allowlist_err:
             return {"status": "ERROR", "error": allowlist_err}
 
-        port = int(port)
+        try:
+            port = int(port)
+        except (ValueError, TypeError):
+            return {"status": "ERROR", "error": "Invalid preview port specification."}
+        bind_port_err = _validate_preview_bind_and_port(tokens, port, self.port_range)
+        if bind_port_err:
+            return {"status": "ERROR", "error": bind_port_err}
+
         # Prevent another seat from colliding on the same port
         for other_seat, info in list(self._seat_processes.items()):
             proc = info.get("process")
             if other_seat != clean_seat and proc is not None and proc.returncode is None and int(info.get("port", -1)) == port:
                 return {"status": "ERROR", "error": f"Port {port} is already in use by seat '{other_seat}'."}
 
-        await self.stop(seat_id=clean_seat)
+        await self._stop_unlocked(seat_id=clean_seat)
 
         cwd_path: Optional[str] = None
         shared_dir: Optional[Path] = None
@@ -3436,30 +3885,68 @@ class PreviewHandler:
             return {"status": "ERROR", "error": str(ve)}
         tokens = translated_tokens
 
-        # Safe default loopback bind for stdlib `python -m http.server` (even when workspace_dir is None)
-        if (
+        is_python_http = (
             len(tokens) >= 3
-            and Path(tokens[0]).name.lower().startswith("python")
-            and "-m" in tokens
-            and "http.server" in tokens
-            and "--bind" not in tokens
-            and "-b" not in tokens
-            and not any(t.startswith("--bind=") for t in tokens)
-        ):
-            tokens.extend(["--bind", "127.0.0.1"])
+            and bool(_PREVIEW_PYTHON_RE.fullmatch(Path(tokens[0]).name.lower()))
+            and tokens[1] == "-m"
+            and tokens[2] == "http.server"
+        )
 
-        if self.workspace_dir and shared_dir is not None:
-            if clean_seat != "default":
-                logs_dir = (self.workspace_dir / "private" / clean_seat / ".logs").resolve()
-            else:
-                logs_dir = (shared_dir / ".logs").resolve()
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            log_path = logs_dir / f"preview_{port}.log"
+        # Safe default loopback bind & symlink-escape protection for stdlib `python -m http.server`
+        if is_python_http:
+            if shared_dir is not None:
+                serve_dir = _extract_python_http_server_dir(tokens, shared_dir).resolve()
+                try:
+                    serve_dir.relative_to(shared_dir)
+                except ValueError:
+                    return {"status": "ERROR", "error": f"Preview directory '{serve_dir}' escapes /shared/ workspace."}
+                python_bin = shutil.which(tokens[0]) or sys.executable
+                tokens = [python_bin, "-c", _SAFE_STATIC_SERVER_SCRIPT, str(shared_dir), str(serve_dir), str(port), "127.0.0.1"]
+            elif (
+                "--bind" not in tokens
+                and "-b" not in tokens
+                and not any(t.startswith("--bind=") for t in tokens)
+            ):
+                tokens.extend(["--bind", "127.0.0.1"])
+        else:
+            tokens = _force_loopback_flag_for_non_python(tokens, port)
+            if shared_dir is not None:
+                # Defense-in-depth: reject top-level symlinks escaping shared_dir before running non-Python static servers
+                for entry in shared_dir.iterdir():
+                    if entry.is_symlink():
+                        try:
+                            entry.resolve().relative_to(shared_dir)
+                        except ValueError:
+                            return {
+                                "status": "ERROR",
+                                "error": f"Preview refused: symlink '{entry.name}' in /shared/ escapes workspace.",
+                            }
 
         log_fh = None
+        if self.workspace_dir and shared_dir is not None:
+            if clean_seat != "default":
+                log_root = (self.workspace_dir / "private" / clean_seat).resolve()
+                try:
+                    log_root.relative_to((self.workspace_dir / "private").resolve())
+                except ValueError:
+                    return {"status": "ERROR", "error": f"Invalid private log root for seat '{clean_seat}'."}
+                log_root.mkdir(parents=True, exist_ok=True)
+            else:
+                log_root = shared_dir
+            try:
+                log_fd, log_path = _open_confined_log_file(
+                    log_root,
+                    f"preview_{port}.log",
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                    0o644,
+                )
+                log_fh = os.fdopen(log_fd, "ab")
+            except Exception as log_err:
+                return {"status": "ERROR", "error": f"Refused preview log path: {log_err}"}
+
+        proc: Optional[asyncio.subprocess.Process] = None
         try:
-            if log_path is not None:
-                log_fh = open(log_path, "ab")
+            if log_fh is not None:
                 stdout_target: Any = log_fh
                 stderr_target: Any = subprocess.STDOUT
             else:
@@ -3475,11 +3962,35 @@ class PreviewHandler:
                 cwd=cwd_path,
                 env=sterile_env,
             )
-            # Verify process stays alive briefly before reporting RUNNING
-            await asyncio.sleep(0.15)
+            now = time.time()
+            # Register immediately so concurrent callers/stop/cancellation never orphan the process
+            self._seat_processes[clean_seat] = {
+                "process": proc,
+                "cmd": cmd,
+                "port": port,
+                "start_time": now,
+                "log_path": str(log_path) if log_path else None,
+            }
+            self.process = proc
+            self.cmd = cmd
+            self.port = port
+            self.start_time = now
+
+            try:
+                await asyncio.sleep(0.15)
+            except BaseException:
+                self._seat_processes.pop(clean_seat, None)
+                if self.process is proc:
+                    self.process = None
+                await self._terminate_proc(proc)
+                raise
+
             if proc.returncode is not None:
+                self._seat_processes.pop(clean_seat, None)
+                if self.process is proc:
+                    self.process = None
                 err_tail = ""
-                if log_path is not None and log_path.exists():
+                if log_path is not None and log_path.exists() and not log_path.is_symlink():
                     try:
                         err_tail = log_path.read_text(encoding="utf-8", errors="replace")[-500:].strip()
                     except Exception:
@@ -3493,18 +4004,6 @@ class PreviewHandler:
                     "log_path": str(log_path) if log_path else None,
                 }
 
-            now = time.time()
-            self._seat_processes[clean_seat] = {
-                "process": proc,
-                "cmd": cmd,
-                "port": port,
-                "start_time": now,
-                "log_path": str(log_path) if log_path else None,
-            }
-            self.process = proc
-            self.cmd = cmd
-            self.port = port
-            self.start_time = now
             res_payload: Dict[str, Any] = {
                 "status": "RUNNING",
                 "seat_id": clean_seat,
@@ -3517,7 +4016,14 @@ class PreviewHandler:
             if self.session_id:
                 res_payload["stage_url"] = f"/stage/{self.session_id}/"
             return res_payload
-        except Exception as e:
+        except BaseException as e:
+            if proc is not None and proc.returncode is None:
+                self._seat_processes.pop(clean_seat, None)
+                if self.process is proc:
+                    self.process = None
+                await self._terminate_proc(proc)
+            if not isinstance(e, Exception):
+                raise
             return {"status": "ERROR", "error": str(e)}
         finally:
             if log_fh is not None:
@@ -3543,6 +4049,10 @@ class PreviewHandler:
             logger.debug(f"Process cleanup notice: {e}")
 
     async def stop(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        async with self.lock:
+            return await self._stop_unlocked(seat_id=seat_id)
+
+    async def _stop_unlocked(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
         if seat_id is not None:
             clean_seat = seat_id.strip().lstrip("@")
             info = self._seat_processes.pop(clean_seat, None)
@@ -3633,6 +4143,7 @@ class IPCBroker:
         firewall_policy: Union[Dict[str, Any], str, None] = None,
         event_callback: Optional[Callable[[Dict[str, Any]], Any]] = None,
         session_config: Optional[Dict[str, Any]] = None,
+        request_timeout_sec: float = 120.0,
     ):
         self.session_id = session_id
         self.workspace_dir = Path(workspace_dir)
@@ -3641,11 +4152,18 @@ class IPCBroker:
         self.papers_dir = self.workspace_dir / "shared" / "papers"
         self.event_callback = event_callback
         self.session_config: Dict[str, Any] = dict(session_config) if isinstance(session_config, dict) else {}
+        self.request_timeout_sec = max(5.0, float(request_timeout_sec))
 
         self.firewall = ExecutionRiskFirewall(firewall_policy)
+        pr = self.firewall.policy.get("preview_port_range", [8000, 9500])
+        preview_port_range = (int(pr[0]), int(pr[1]))
 
         # Handlers
-        self.preview_handler = PreviewHandler(self.workspace_dir, session_id=self.session_id)
+        self.preview_handler = PreviewHandler(
+            self.workspace_dir,
+            session_id=self.session_id,
+            port_range=preview_port_range,
+        )
         self.browser_handler = BrowserHandler(
             self.workspace_dir,
             preview_handler=self.preview_handler,
@@ -3839,7 +4357,7 @@ class IPCBroker:
             self.run_dir.mkdir(parents=True, exist_ok=True)
             sock_path = self.run_dir / f"seat_{target_seat_id}.sock"
 
-            if sock_path.exists():
+            if sock_path.exists() or sock_path.is_symlink():
                 try:
                     sock_path.unlink()
                 except Exception:
@@ -3881,10 +4399,15 @@ class IPCBroker:
             raise ValueError(f"Invalid seat_id: {target_seat_id!r}")
 
         async with self.lock:
-            return await self._unregister_seat_socket_locked(target_seat_id)
+            had = await self._unregister_seat_socket_locked(target_seat_id)
+        try:
+            await self.preview_handler.stop(seat_id=target_seat_id)
+        except Exception as e:
+            logger.warning(f"Error stopping preview server for {target_seat_id}: {e}")
+        return had
 
     async def _unregister_seat_socket_locked(self, seat_id: str) -> bool:
-        """Internal lock-guarded unregistration logic."""
+        """Internal lock-guarded unregistration logic (caller stops preview_handler outside lock)."""
         clean_seat_id = seat_id.lstrip("@")
         # Mark closing under _conn_lock so late _handle_client callbacks exit immediately
         with self._conn_lock:
@@ -3915,12 +4438,6 @@ class IPCBroker:
                 except Exception:
                     pass
 
-        # 2b. Stop any preview server owned by this seat
-        try:
-            await self.preview_handler.stop(seat_id=clean_seat_id)
-        except Exception as e:
-            logger.warning(f"Error stopping preview server for {clean_seat_id}: {e}")
-
         # 3. Close open client streams & snapshot active tasks atomically under _conn_lock
         current = asyncio.current_task()
         with self._conn_lock:
@@ -3946,7 +4463,7 @@ class IPCBroker:
             except Exception as e:
                 logger.warning(f"Error waiting for server closed on {clean_seat_id}: {e}")
 
-        # 6. Safely unlink socket files across naming variants
+        # 6. Safely unlink socket files (including dangling symlinks) across naming variants
         candidates = [
             self.run_dir / f"seat_{clean_seat_id}.sock",
             self.run_dir / f"{clean_seat_id}.sock",
@@ -3954,7 +4471,7 @@ class IPCBroker:
         ]
         had_file = False
         for sock_path in candidates:
-            if sock_path.exists():
+            if sock_path.exists() or sock_path.is_symlink():
                 had_file = True
                 try:
                     sock_path.unlink()
@@ -3972,26 +4489,26 @@ class IPCBroker:
                 sock_name,
             )
             return ""
-        self.run_dir.mkdir(parents=True, exist_ok=True)
-        sock_path = self.run_dir / sock_name
-
-        if sock_path.exists():
-            try:
-                sock_path.unlink()
-            except Exception:
-                pass
-
-        with self._conn_lock:
-            self._closing_seats.discard("__general__")
-        server = await asyncio.start_unix_server(
-            lambda r, w: self._handle_client(r, w, None),
-            path=str(sock_path),
-            limit=16 * 1024 * 1024
-        )
-        os.chmod(sock_path, 0o600)
         async with self.lock:
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            sock_path = self.run_dir / sock_name
+
+            if sock_path.exists() or sock_path.is_symlink():
+                try:
+                    sock_path.unlink()
+                except Exception:
+                    pass
+
+            with self._conn_lock:
+                self._closing_seats.discard("__general__")
+            server = await asyncio.start_unix_server(
+                lambda r, w: self._handle_client(r, w, None),
+                path=str(sock_path),
+                limit=16 * 1024 * 1024
+            )
+            os.chmod(sock_path, 0o600)
             self._socket_servers[sock_name] = server
-        return str(sock_path)
+            return str(sock_path)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, socket_seat_id: Optional[str]):
         """Handle incoming line-delimited JSON-RPC requests from the sandbox."""
@@ -4027,6 +4544,12 @@ class IPCBroker:
                     req = json.loads(raw_line)
                 except Exception as e:
                     resp = {"status": "error", "error": f"Invalid JSON payload: {e}"}
+                    writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    await writer.drain()
+                    continue
+
+                if not isinstance(req, dict):
+                    resp = {"status": "error", "error": "Invalid JSON payload: expected an object."}
                     writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                     await writer.drain()
                     continue
@@ -4074,6 +4597,29 @@ class IPCBroker:
                         continue
                     effective_seat = claimed_seat
 
+                # Prefetch live market quote off the event loop before synchronous firewall.evaluate()
+                prefetched_live_price: Optional[float] = None
+                if module == "market" and action == "place_order":
+                    price_arg = args.get("price")
+                    need_quote = False
+                    if price_arg is None:
+                        need_quote = True
+                    else:
+                        try:
+                            need_quote = float(price_arg) <= 0.0
+                        except (ValueError, TypeError):
+                            need_quote = False
+                    if need_quote:
+                        symbol_arg = str(args.get("symbol", "")).strip().upper()
+                        if symbol_arg:
+                            try:
+                                prefetched_live_price = await asyncio.to_thread(
+                                    self.market_handler.get_cached_or_live_price,
+                                    symbol_arg,
+                                )
+                            except Exception:
+                                prefetched_live_price = None
+
                 # Evaluate against Execution Risk Firewall (with session_config overrides & market exposure)
                 decision, reason = self.firewall.evaluate(
                     effective_seat,
@@ -4082,6 +4628,7 @@ class IPCBroker:
                     args,
                     session_config=self.session_config,
                     market_handler=self.market_handler,
+                    live_price_override=prefetched_live_price,
                 )
 
                 if decision == FirewallDecision.BLOCKED:
@@ -4099,7 +4646,9 @@ class IPCBroker:
 
                 pending_audit_id: Optional[int] = None
                 if decision == FirewallDecision.PENDING_OBSERVER:
-                    pending_summary = {**args, "request_id": req_id}
+                    # Use a server-generated UUID so caller-supplied req["id"] collisions cannot orphan futures
+                    pending_id = str(uuid.uuid4())
+                    pending_summary = {**args, "request_id": pending_id, "client_request_id": req_id}
                     pending_audit_id = await asyncio.to_thread(
                         self.log_audit,
                         effective_seat,
@@ -4114,7 +4663,8 @@ class IPCBroker:
                         "type": "FIREWALL_PENDING",
                         "session_id": self.session_id,
                         "call_id": pending_audit_id,
-                        "request_id": req_id,
+                        "request_id": pending_id,
+                        "client_request_id": req_id,
                         "seat_id": effective_seat,
                         "bridge_module": module,
                         "action": action,
@@ -4123,7 +4673,7 @@ class IPCBroker:
                     })
                     # Wait for Observer approval
                     approved, obs_reason = await self.firewall.register_pending(
-                        req_id, req, seat_id=effective_seat, timeout_sec=60.0
+                        pending_id, req, seat_id=effective_seat, timeout_sec=60.0
                     )
                     if not approved:
                         resp = {
@@ -4157,9 +4707,12 @@ class IPCBroker:
                     else:
                         decision = FirewallDecision.APPROVED
 
-                # Execute handler
+                # Execute handler with per-request timeout
                 try:
-                    result = await self._route_request(module, action, args, effective_seat)
+                    result = await asyncio.wait_for(
+                        self._route_request(module, action, args, effective_seat),
+                        timeout=self.request_timeout_sec,
+                    )
                     if module == "market" and action == "place_order" and isinstance(result, dict):
                         realized_pnl = float(result.get("realized_pnl", 0.0) or 0.0)
                         if realized_pnl < 0.0:

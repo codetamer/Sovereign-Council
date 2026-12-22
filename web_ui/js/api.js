@@ -218,6 +218,24 @@ export const getSharedFilePreview = (sid, filePath) =>
   fetchFilePreview(
     `/api/sessions/${encodeURIComponent(sid)}/shared/file?path=${encodeURIComponent(filePath)}`
   );
+export async function uploadSessionFile(sid, file, { overwrite = false } = {}) {
+  const params = new URLSearchParams({
+    filename: String(file?.name || "upload.bin"),
+    overwrite: overwrite ? "true" : "false",
+  });
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/uploads?${params.toString()}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": file?.type || "application/octet-stream",
+    },
+    body: file,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Upload failed (${res.status})`);
+  }
+  return await res.json();
+}
 export const getSharedTools = (sid) =>
   api(`/api/sessions/${encodeURIComponent(sid)}/tools`);
 
