@@ -7,8 +7,8 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0c0f'/%3E%3Cpath d='M32 10 L51 21 V43 L32 54 L13 43 V21 Z' fill='none' stroke='%230a84ff' stroke-width='4.5'/%3E%3Ccircle cx='32' cy='32' r='7' fill='%2330d158'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/ui/css/tokens.css?v=8" />
   <link rel="stylesheet" href="/ui/style.css?v=8" />
-  <link rel="stylesheet" href="/ui/css/chrome.css?v=10" />
-  <link rel="stylesheet" href="/ui/css/studio.css?v=8" />
+  <link rel="stylesheet" href="/ui/css/chrome.css?v=13" />
+  <link rel="stylesheet" href="/ui/css/studio.css?v=11" />
   <link rel="stylesheet" href="/ui/css/deck.css?v=10" />
   <link rel="stylesheet" href="/ui/css/views.css?v=8" />
 </head>
@@ -80,6 +80,10 @@
             <button id="btn-fork-modal" class="popover-menu-item" type="button">Fork Timeline…</button>
             <button id="btn-more-hot-add" class="popover-menu-item" type="button">Hot-Add Seat…</button>
             <button id="btn-more-stage-popout" class="popover-menu-item" type="button">Open Live Stage ↗</button>
+            <button id="btn-more-browser" class="popover-menu-item" type="button">Browser Profile…</button>
+            <button id="btn-more-vault" class="popover-menu-item" type="button">Secrets Vault…</button>
+            <div class="popover-divider" role="separator"></div>
+            <button id="btn-more-delete" class="popover-menu-item is-danger" type="button">Delete Council…</button>
           </div>
         </div>
 
@@ -909,9 +913,106 @@
     </div>
   </div>
 
+  <!-- Browser Profile & Human Handoff Modal -->
+  <div id="browser-profile-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="browser-profile-modal-title">
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <h3 id="browser-profile-modal-title">Browser Profile &amp; Sign-In</h3>
+        <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="browser-profile-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="browser-profile-status-box" class="browser-status-box dim">Checking browser profile…</div>
+        <label class="form-label" for="browser-handoff-url" style="margin-top:12px;">URL to open (optional)</label>
+        <input id="browser-handoff-url" class="form-input" type="url" placeholder="https://example.com/login" />
+        <p class="dim" style="font-size:11.5px; margin-top:8px; line-height:1.45;">
+          Opens a visible Chromium window on this machine so you can sign in, finish 2FA, or clear a CAPTCHA yourself.
+          Click <strong>Save &amp; Close</strong> to store cookies/localStorage privately (<code>.auth/browser_state.json</code>, <code>0600</code>) for headless seats.
+        </p>
+      </div>
+      <div class="modal-footer" style="flex-wrap:wrap; gap:8px;">
+        <button id="btn-browser-clear-profile" class="btn btn-ghost" type="button">Clear Profile</button>
+        <span style="flex:1"></span>
+        <button id="btn-browser-cancel-handoff" class="btn btn-secondary" type="button" hidden>Cancel Window</button>
+        <button id="btn-browser-save-handoff" class="btn btn-primary" type="button" hidden>Save &amp; Close</button>
+        <button id="btn-browser-open-handoff" class="btn btn-primary" type="button">Open Visible Browser</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Host-Side Secrets Vault Modal -->
+  <div id="secrets-vault-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="secrets-vault-modal-title">
+    <div class="modal-box" style="max-width:560px;">
+      <div class="modal-header">
+        <h3 id="secrets-vault-modal-title">Host Secrets Vault</h3>
+        <button class="btn btn-icon btn-ghost modal-close-btn" type="button" data-modal="secrets-vault-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="dim" style="font-size:11.5px; margin-bottom:12px; line-height:1.45;">
+          Stored privately at <code>.auth/secrets.json</code> (<code>0600</code>), completely outside <code>/shared/</code> and sandboxes.
+          Seats reference secrets by name via <code>bridge.fetch(..., secret_ref="NAME")</code>. Values are write-only, redacted from logs, and never shown to LLMs.
+          Also supports search keys: <code>BRAVE_API_KEY</code>, <code>TAVILY_API_KEY</code>, <code>EXA_API_KEY</code>, <code>SEARXNG_URL</code>.
+        </p>
+        <div id="vault-secrets-list" class="vault-secrets-list">
+          <div class="dim" style="font-size:12px;">No secrets stored yet.</div>
+        </div>
+        <div class="vault-form-divider"></div>
+        <div class="vault-form-grid">
+          <div>
+            <label class="form-label" for="vault-secret-name">Secret Name</label>
+            <input id="vault-secret-name" class="form-input mono-num" type="text" placeholder="GUMROAD_TOKEN" />
+          </div>
+          <div>
+            <label class="form-label" for="vault-secret-value">Value (write-only)</label>
+            <input id="vault-secret-value" class="form-input mono-num" type="password" placeholder="Paste token or API key…" autocomplete="off" />
+          </div>
+          <div>
+            <label class="form-label" for="vault-secret-domains">Allowed Domains (comma-separated)</label>
+            <input id="vault-secret-domains" class="form-input mono-num" type="text" placeholder="api.gumroad.com" />
+          </div>
+          <div>
+            <label class="form-label" for="vault-secret-methods">Allowed Methods (comma-separated)</label>
+            <input id="vault-secret-methods" class="form-input mono-num" type="text" value="GET, POST, PUT" />
+          </div>
+          <div>
+            <label class="form-label" for="vault-secret-injection">Injection</label>
+            <select id="vault-secret-injection" class="form-input">
+              <option value="header_bearer">Authorization: Bearer</option>
+              <option value="query_param">Query parameter</option>
+              <option value="header_custom">Custom header</option>
+              <option value="basic_x_access_token">Basic (x-access-token)</option>
+            </select>
+          </div>
+          <div>
+            <label class="form-label" for="vault-secret-write-policy">Write Policy (POST/PUT/PATCH/DELETE)</label>
+            <select id="vault-secret-write-policy" class="form-input">
+              <option value="approve">Require Firewall Approval</option>
+              <option value="allow">Allow Automatically</option>
+            </select>
+          </div>
+          <div id="vault-custom-header-wrap" hidden>
+            <label class="form-label" for="vault-secret-header-name">Header Name</label>
+            <input id="vault-secret-header-name" class="form-input mono-num" type="text" placeholder="X-Subscription-Token" />
+          </div>
+          <div id="vault-param-name-wrap" hidden>
+            <label class="form-label" for="vault-secret-param-name">Query Param Name</label>
+            <input id="vault-secret-param-name" class="form-input mono-num" type="text" placeholder="access_token" />
+          </div>
+          <div style="grid-column: 1 / -1;">
+            <label class="form-label" for="vault-secret-seats">Restrict to Seats (optional, comma-separated)</label>
+            <input id="vault-secret-seats" class="form-input mono-num" type="text" placeholder="Leave blank for all seats, or e.g. seat_auditor" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary modal-close-btn" type="button" data-modal="secrets-vault-modal">Close</button>
+        <button id="btn-vault-save-secret" class="btn btn-primary" type="button">Save Secret</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Non-blocking Apple Toast Stack -->
   <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
 
-  <script type="module" src="/ui/js/main.js?v=10"></script>
+  <script type="module" src="/ui/js/main.js?v=13"></script>
 </body>
 </html>

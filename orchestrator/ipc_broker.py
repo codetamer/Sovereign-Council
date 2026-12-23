@@ -499,9 +499,40 @@ class ExecutionRiskFirewall:
         policy = {**self.policy, **_resolve_policy_dict(cfg.get("firewall_policy"))}
         clean_seat = seat_id.lstrip("@") if seat_id else "unknown_seat"
 
-        # 1. Read-only actions are always ALLOWED
-        if module in ("search", "fetch", "papers"):
+        # 1. Read-only research actions are always ALLOWED
+        if module in ("search", "papers"):
             return FirewallDecision.ALLOWED, "Read-only research action allowed."
+
+        if module == "fetch":
+            if action == "list_secrets":
+                return FirewallDecision.ALLOWED, "Secret metadata list allowed (values never exposed)."
+            method = str(args.get("method") or "GET").strip().upper()
+            url = str(args.get("url") or "").strip()
+            secret_ref = str(args.get("secret_ref") or "").strip()
+            if method not in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"):
+                return FirewallDecision.BLOCKED, f"Unsupported HTTP method '{method}'."
+
+            is_write = method in ("POST", "PUT", "PATCH", "DELETE")
+            vault = getattr(self, "secrets_vault", None)
+            if secret_ref:
+                if vault is None:
+                    return FirewallDecision.BLOCKED, "Host Secrets Vault is not available."
+                ok, err, entry = vault.check_access(secret_ref, url, method, seat_id=clean_seat)
+                if not ok:
+                    return FirewallDecision.BLOCKED, str(err or f"Secret '{secret_ref}' denied.")
+                if is_write and (entry or {}).get("write_policy", "approve") != "allow":
+                    return (
+                        FirewallDecision.PENDING_OBSERVER,
+                        f"Authenticated HTTP {method} using '{secret_ref}' requires Observer approval.",
+                    )
+                return FirewallDecision.ALLOWED, f"Vault-authorized HTTP {method} using '{secret_ref}'."
+
+            if is_write and not policy.get("allow_unauthenticated_http_writes", False):
+                return (
+                    FirewallDecision.PENDING_OBSERVER,
+                    f"Outbound HTTP {method} requires Observer approval.",
+                )
+            return FirewallDecision.ALLOWED, "Read-only fetch action allowed."
 
         if module == "browser":
             return FirewallDecision.ALLOWED, "Browser action allowed."
@@ -808,8 +839,24 @@ class SearchHandler:
         "openalex",
     )
 
-    def __init__(self, client_factory: Optional[Callable[[], httpx.AsyncClient]] = None):
+    def __init__(
+        self,
+        client_factory: Optional[Callable[[], httpx.AsyncClient]] = None,
+        secrets_vault: Optional[Any] = None,
+    ):
         self._client_factory = client_factory
+        self.secrets_vault = secrets_vault
+
+    def _get_api_key(self, env_name: str) -> str:
+        """Read search key from Host Secrets Vault first, then process env."""
+        if self.secrets_vault is not None:
+            try:
+                val = self.secrets_vault.get_raw_value(env_name)
+                if val:
+                    return val.strip()
+            except Exception:
+                pass
+        return os.environ.get(env_name, "").strip()
 
     def _new_client(self, timeout: float = 8.0) -> httpx.AsyncClient:
         if self._client_factory is not None:
@@ -849,11 +896,11 @@ class SearchHandler:
         if engine_norm == "simulated":
             return self._simulated_search(query, num_results)
 
-        # Check for optional paid API keys
-        brave_key = os.environ.get("BRAVE_API_KEY", "").strip()
-        tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
-        searxng_url = os.environ.get("SEARXNG_URL", "").strip()
-        exa_key = os.environ.get("EXA_API_KEY", "").strip()
+        # Check for optional paid API keys (Host Secrets Vault first, then env)
+        brave_key = self._get_api_key("BRAVE_API_KEY")
+        tavily_key = self._get_api_key("TAVILY_API_KEY")
+        searxng_url = self._get_api_key("SEARXNG_URL")
+        exa_key = self._get_api_key("EXA_API_KEY")
 
         if engine_norm == "brave" and brave_key:
             return await self._search_brave(query, num_results, brave_key)
@@ -895,7 +942,17 @@ class SearchHandler:
 
             return await self._search_zero_key_meta(query, num_results)
 
-        return self._simulated_search(query, num_results)
+        return [{
+            "title": f"Search engine '{engine_norm}' is not configured",
+            "url": "",
+            "snippet": (
+                f"Engine '{engine_norm}' requires a configured key in the Host Secrets Vault "
+                "(BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, or SEARXNG_URL). "
+                f"Use engine='auto' or one of the zero-key engines: {', '.join(self.ZERO_KEY_ENGINES)}."
+            ),
+            "source": "error",
+            "error": f"Engine '{engine_norm}' is not configured.",
+        }]
 
     async def _search_zero_key_meta(self, query: str, num_results: int) -> List[Dict[str, Any]]:
         """Query zero-key public APIs/feeds concurrently, deduplicate URLs, and interleave results."""
@@ -1319,20 +1376,27 @@ async def _safe_get_bounded(
         return resp.status_code, b"".join(chunks)
 
 
-async def _http_get_with_ssrf_guard(
+async def _http_request_with_ssrf_guard(
     client: httpx.AsyncClient,
     url: str,
     *,
+    method: str = "GET",
     headers: Optional[Dict[str, str]] = None,
+    params: Optional[Dict[str, Any]] = None,
+    json_body: Any = None,
+    raw_body: Optional[bytes] = None,
     max_bytes: int = MAX_HTTP_RESPONSE_BYTES,
     allow_loopback: bool = False,
     allowed_loopback_ports: Optional[Set[int]] = None,
     skip_dns_on_failure: bool = False,
     max_redirects: int = 5,
+    follow_redirects: bool = True,
 ) -> Tuple[int, Dict[str, str], bytes, str]:
-    """Perform an HTTP GET with SSRF IP validation on initial URL, every redirect hop, connected peer IP, plus size cap."""
+    """Perform an HTTP request with SSRF IP validation on initial URL, redirect hops (when enabled), connected peer IP, plus size cap."""
+    mu = str(method or "GET").strip().upper()
     current_url = url
-    for _ in range(max_redirects + 1):
+    hops = (max_redirects + 1) if (follow_redirects and mu in ("GET", "HEAD")) else 1
+    for _ in range(hops):
         ssrf_err = await _validate_public_url(
             current_url,
             allow_loopback=allow_loopback,
@@ -1342,12 +1406,17 @@ async def _http_get_with_ssrf_guard(
         if ssrf_err:
             raise ValueError(f"SSRF blocked: {ssrf_err}")
 
-        async with client.stream(
-            "GET",
-            current_url,
-            headers=headers,
-            follow_redirects=False,
-        ) as resp:
+        req_kwargs: Dict[str, Any] = {
+            "headers": headers,
+            "params": params,
+            "follow_redirects": False,
+        }
+        if json_body is not None:
+            req_kwargs["json"] = json_body
+        elif raw_body is not None:
+            req_kwargs["content"] = raw_body
+
+        async with client.stream(mu, current_url, **req_kwargs) as resp:
             peer_err = _check_connected_peer_ssrf(
                 resp,
                 allow_loopback=allow_loopback,
@@ -1356,9 +1425,10 @@ async def _http_get_with_ssrf_guard(
             if peer_err:
                 raise ValueError(f"SSRF blocked: {peer_err}")
 
-            if resp.is_redirect and resp.headers.get("location"):
+            if follow_redirects and mu in ("GET", "HEAD") and resp.is_redirect and resp.headers.get("location"):
                 loc = resp.headers["location"]
                 current_url = urljoin(str(resp.url), loc)
+                params = None
                 continue
 
             content_len_hdr = resp.headers.get("content-length")
@@ -1386,6 +1456,32 @@ async def _http_get_with_ssrf_guard(
     raise ValueError(f"Exceeded maximum redirects ({max_redirects}) fetching {url}.")
 
 
+async def _http_get_with_ssrf_guard(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    max_bytes: int = MAX_HTTP_RESPONSE_BYTES,
+    allow_loopback: bool = False,
+    allowed_loopback_ports: Optional[Set[int]] = None,
+    skip_dns_on_failure: bool = False,
+    max_redirects: int = 5,
+) -> Tuple[int, Dict[str, str], bytes, str]:
+    """Perform an HTTP GET with SSRF IP validation on initial URL, every redirect hop, connected peer IP, plus size cap."""
+    return await _http_request_with_ssrf_guard(
+        client,
+        url,
+        method="GET",
+        headers=headers,
+        max_bytes=max_bytes,
+        allow_loopback=allow_loopback,
+        allowed_loopback_ports=allowed_loopback_ports,
+        skip_dns_on_failure=skip_dns_on_failure,
+        max_redirects=max_redirects,
+        follow_redirects=True,
+    )
+
+
 class FetchHandler:
     """Clean readable web page extraction with optional headless Chrome JS rendering."""
 
@@ -1393,9 +1489,11 @@ class FetchHandler:
         self,
         browser_handler: Optional["BrowserHandler"] = None,
         client_factory: Optional[Callable[[], httpx.AsyncClient]] = None,
+        secrets_vault: Optional[Any] = None,
     ):
         self.browser_handler = browser_handler
         self._client_factory = client_factory
+        self.secrets_vault = secrets_vault
 
     def _new_client(self, timeout: float = 15.0) -> httpx.AsyncClient:
         if self._client_factory is not None:
@@ -1420,8 +1518,25 @@ class FetchHandler:
         render_js: bool = False,
         force_live: bool = False,
         allow_local_preview: bool = False,
+        method: str = "GET",
+        headers: Optional[Dict[str, str]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Any = None,
+        body: Optional[str] = None,
+        secret_ref: Optional[str] = None,
     ) -> Dict[str, Any]:
         url = (url or "").strip()
+        mu = str(method or "GET").strip().upper()
+        if mu not in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"):
+            return {
+                "url": url,
+                "status_code": 0,
+                "title": "Unsupported Method",
+                "text": "",
+                "word_count": 0,
+                "saved_path": None,
+                "error": f"Unsupported HTTP method '{mu}'.",
+            }
         parsed = urlparse(url)
         if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
             return {
@@ -1434,17 +1549,61 @@ class FetchHandler:
                 "error": "Only http:// and https:// URLs with a valid host are permitted.",
             }
 
+        req_headers: Dict[str, str] = {}
+        _blocked_caller_headers = {"host", "content-length", "transfer-encoding", "connection"}
+        if isinstance(headers, dict):
+            for hk, hv in headers.items():
+                ks, vs = str(hk or "").strip(), str(hv if hv is not None else "")
+                if ks and ks.lower() not in _blocked_caller_headers and not any(c in ks + vs for c in ("\r", "\n", "\x00")):
+                    req_headers[ks] = vs
+        req_params: Dict[str, Any] = dict(params) if isinstance(params, dict) else {}
+        clean_secret = str(secret_ref or "").strip() or None
+        if clean_secret:
+            if render_js:
+                return {
+                    "url": url,
+                    "status_code": 0,
+                    "title": "Refused",
+                    "text": "",
+                    "word_count": 0,
+                    "saved_path": None,
+                    "error": "secret_ref cannot be combined with render_js=True (prevents leaking credentials to third-party scripts).",
+                }
+            if self.secrets_vault is None:
+                return {
+                    "url": url,
+                    "status_code": 0,
+                    "title": "Vault Unavailable",
+                    "text": "",
+                    "word_count": 0,
+                    "saved_path": None,
+                    "error": "Host Secrets Vault is not configured.",
+                }
+            ok, err, entry = self.secrets_vault.check_access(clean_secret, url, mu, seat_id=seat_id)
+            if not ok or entry is None:
+                return {
+                    "url": url,
+                    "status_code": 0,
+                    "title": "Secret Access Denied",
+                    "text": "",
+                    "word_count": 0,
+                    "saved_path": None,
+                    "error": err or f"Secret '{clean_secret}' access denied.",
+                }
+            req_headers, req_params = self.secrets_vault.inject_credentials(entry, req_headers, req_params)
+
         status_code = 200
         content_type = "text/html"
         raw_html = ""
         title_override: Optional[str] = None
         rendered_with = "httpx"
 
-        if render_js and self.browser_handler is not None:
+        if render_js and mu == "GET" and self.browser_handler is not None:
             rendered = await self.browser_handler.fetch_rendered_html(
                 url,
                 force_live=force_live,
                 allow_local_preview=allow_local_preview,
+                seat_id=seat_id,
             )
             if rendered.get("error"):
                 return {
@@ -1486,20 +1645,34 @@ class FetchHandler:
                     "error": f"SSRF blocked: {ssrf_err}",
                 }
 
+            raw_bytes_body = body.encode("utf-8") if isinstance(body, str) else None
             try:
-                async with self._new_client(timeout=15.0) as client:
-                    status_code, resp_headers, body_bytes, final_url = await _http_get_with_ssrf_guard(
+                async with self._new_client(timeout=20.0) as client:
+                    status_code, resp_headers, body_bytes, final_url = await _http_request_with_ssrf_guard(
                         client,
                         url,
+                        method=mu,
+                        headers=req_headers or None,
+                        params=req_params or None,
+                        json_body=json_body,
+                        raw_body=raw_bytes_body,
                         max_bytes=MAX_HTTP_RESPONSE_BYTES,
                         allow_loopback=allow_local_preview,
                         allowed_loopback_ports=allowed_ports,
                         skip_dns_on_failure=self._client_factory is not None,
+                        # Never follow redirects when injecting host-side secrets!
+                        follow_redirects=(clean_secret is None and mu in ("GET", "HEAD")),
                     )
                     content_type = resp_headers.get("content-type", "")
                     raw_html = body_bytes.decode("utf-8", errors="replace")
                     url = final_url
+                    if self.secrets_vault is not None and clean_secret:
+                        raw_html = self.secrets_vault.redact(raw_html)
+                        url = self.secrets_vault.redact(url)
             except ValueError as ssrf_or_size_err:
+                msg = str(ssrf_or_size_err)
+                if self.secrets_vault is not None and clean_secret:
+                    msg = self.secrets_vault.redact(msg)
                 return {
                     "url": url,
                     "status_code": 0,
@@ -1507,10 +1680,16 @@ class FetchHandler:
                     "text": "",
                     "word_count": 0,
                     "saved_path": None,
-                    "error": str(ssrf_or_size_err),
+                    "error": msg,
                 }
             except Exception as e:
-                if os.environ.get("PYTEST_CURRENT_TEST") and not force_live and self._client_factory is None:
+                if (
+                    os.environ.get("PYTEST_CURRENT_TEST")
+                    and not force_live
+                    and self._client_factory is None
+                    and clean_secret is None
+                    and mu == "GET"
+                ):
                     logger.info(f"Direct fetch for {url} failed in pytest ({e}); providing test fallback extract.")
                     return {
                         "url": url,
@@ -1520,18 +1699,23 @@ class FetchHandler:
                         "word_count": 35,
                         "saved_path": None,
                     }
-                logger.warning(f"Direct fetch for {url} failed: {e}")
+                err_txt = str(e)
+                if self.secrets_vault is not None and clean_secret:
+                    err_txt = self.secrets_vault.redact(err_txt)
+                logger.warning(f"Direct fetch ({mu}) for {url} failed: {err_txt}")
                 return {
                     "url": url,
                     "status_code": 0,
                     "title": "Fetch Failed",
-                    "text": f"Network error fetching {url}: {e}",
+                    "text": f"Network error ({mu}) fetching {url}: {err_txt}",
                     "word_count": 0,
                     "saved_path": None,
-                    "error": str(e),
+                    "error": err_txt,
                 }
 
         title = title_override or self._extract_title(raw_html)
+        if self.secrets_vault is not None and clean_secret:
+            title = self.secrets_vault.redact(title)
         lower_ct = content_type.lower()
         looks_html = "html" in lower_ct or "<html" in raw_html[:500].lower() or "<!doctype html" in raw_html[:500].lower()
 
@@ -2376,8 +2560,35 @@ def _parse_aria_snapshot_yaml(yaml_text: str, max_nodes: int = 80) -> List[Dict[
     return nodes
 
 
+class _SeatBrowserState:
+    """Isolated per-seat Playwright BrowserContext, tabs, and console error buffers."""
+
+    def __init__(self, seat_key: str, context: Any = None):
+        self.seat_key = seat_key
+        self.context = context
+        self.tabs: Dict[str, Any] = {}
+        self.active_tab_id: Optional[str] = None
+        self.tab_counter: int = 0
+        self.console_errors: List[Dict[str, str]] = []
+        self.page_errors: List[str] = []
+        self.allow_local_override: Optional[bool] = None
+
+    @property
+    def active_page(self) -> Any:
+        if self.active_tab_id and self.active_tab_id in self.tabs:
+            p = self.tabs[self.active_tab_id]
+            if not (hasattr(p, "is_closed") and p.is_closed()):
+                return p
+        for tid, p in list(self.tabs.items()):
+            if not (hasattr(p, "is_closed") and p.is_closed()):
+                self.active_tab_id = tid
+                return p
+        self.active_tab_id = None
+        return None
+
+
 class BrowserHandler:
-    """Real headless Chrome / Playwright browser controller with ARIA tree, DOM inspection & screenshots."""
+    """Real Playwright browser controller with persistent auth profile, visible human handoff, per-seat isolation, multi-tab & full native ergonomics."""
 
     def __init__(
         self,
@@ -2385,13 +2596,19 @@ class BrowserHandler:
         preview_handler: Optional["PreviewHandler"] = None,
         allow_local_preview: bool = True,
         session_id: Optional[str] = None,
+        handoff_callback: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ):
         self.workspace_dir = Path(workspace_dir)
         self.preview_handler = preview_handler
         self.allow_local_preview = allow_local_preview
         self.session_id = session_id
+        self.handoff_callback = handoff_callback
+        # Stored strictly outside /shared/ and /private/<seat_id>/ so seats cannot read auth cookies.
+        self.profile_path = self.workspace_dir / ".auth" / "browser_state.json"
+
         self._playwright = None
         self._browser = None
+        self._seat_states: Dict[str, _SeatBrowserState] = {}
         self._context = None
         self._page = None
         self._initialized = False
@@ -2400,26 +2617,133 @@ class BrowserHandler:
         self._console_errors: List[Dict[str, str]] = []
         self._page_errors: List[str] = []
 
-    def _attach_page_listeners(self, page: Any) -> None:
-        """Capture browser console errors/warnings and uncaught page exceptions."""
+        # Separate visible browser state for human-in-the-loop login / 2FA / CAPTCHA handoff
+        self._handoff_playwright = None
+        self._handoff_browser = None
+        self._handoff_context = None
+        self._handoff_page = None
+        self._handoff_url: Optional[str] = None
+        self._handoff_reason: Optional[str] = None
+        self._handoff_started_at: Optional[str] = None
+
+    def _normalize_seat_key(self, seat_id: Optional[str]) -> str:
+        if seat_id and _is_valid_seat_id(seat_id):
+            return seat_id.lstrip("@")
+        return "default"
+
+    def _sync_default_refs(self) -> None:
+        st = self._seat_states.get("default")
+        if st:
+            self._context = st.context
+            self._page = st.active_page
+            self._console_errors = st.console_errors
+            self._page_errors = st.page_errors
+            self._allow_local_override = st.allow_local_override
+        else:
+            self._context = None
+            self._page = None
+
+    @staticmethod
+    def _has_display() -> bool:
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+    def _read_profile_path_safe(self) -> Optional[Path]:
+        if self.profile_path.is_symlink() or not self.profile_path.is_file():
+            return None
+        try:
+            self.profile_path.resolve().relative_to(self.workspace_dir.resolve())
+        except ValueError:
+            return None
+        return self.profile_path
+
+    def _write_profile_atomic(self, state_dict: Dict[str, Any]) -> None:
+        auth_dir = self.profile_path.parent
+        if auth_dir.is_symlink():
+            raise ValueError("Refusing to write browser profile inside symlinked .auth directory.")
+        auth_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(auth_dir, 0o700)
+        except OSError:
+            pass
+        if self.profile_path.is_symlink():
+            raise ValueError("Refusing to overwrite symlinked browser_state.json.")
+        raw = json.dumps(state_dict, indent=2).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".browser_state_", dir=str(auth_dir))
+        try:
+            os.chmod(tmp_name, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, str(self.profile_path))
+            os.chmod(self.profile_path, 0o600)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def profile_status(self) -> Dict[str, Any]:
+        """Return safe metadata about the saved browser auth profile and any active visible handoff."""
+        prof = self._read_profile_path_safe()
+        has_profile = prof is not None
+        updated_at = None
+        size_bytes = 0
+        if prof is not None:
+            try:
+                st = prof.stat()
+                size_bytes = int(st.st_size)
+                updated_at = datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc).isoformat()
+            except OSError:
+                has_profile = False
+        handoff_open = bool(
+            self._handoff_browser is not None
+            and self._handoff_page is not None
+            and not (hasattr(self._handoff_page, "is_closed") and self._handoff_page.is_closed())
+        )
+        total_tabs = sum(
+            len([p for p in s.tabs.values() if not (hasattr(p, "is_closed") and p.is_closed())])
+            for s in self._seat_states.values()
+        )
+        return {
+            "session_id": self.session_id,
+            "has_profile": has_profile,
+            "updated_at": updated_at,
+            "size_bytes": size_bytes,
+            "handoff_open": handoff_open,
+            "handoff_url": self._handoff_url if handoff_open else None,
+            "handoff_reason": self._handoff_reason if handoff_open else None,
+            "handoff_started_at": self._handoff_started_at if handoff_open else None,
+            "display_available": self._has_display(),
+            "seat_contexts": len(self._seat_states),
+            "total_tabs": total_tabs,
+        }
+
+    def _attach_page_listeners(self, page: Any, seat_state: Optional[_SeatBrowserState] = None) -> None:
+        """Capture browser console errors/warnings and uncaught page exceptions per seat."""
+        target = seat_state
+
         def _on_console(msg: Any) -> None:
             try:
                 mtype = str(getattr(msg, "type", "") or "").lower()
                 if mtype in ("error", "warning"):
-                    self._console_errors.append({
+                    buf = target.console_errors if target is not None else self._console_errors
+                    buf.append({
                         "type": mtype,
                         "text": str(getattr(msg, "text", "") or "")[:500],
                     })
-                    if len(self._console_errors) > 50:
-                        self._console_errors = self._console_errors[-50:]
+                    if len(buf) > 50:
+                        del buf[:-50]
             except Exception:
                 pass
 
         def _on_pageerror(err: Any) -> None:
             try:
-                self._page_errors.append(str(err)[:500])
-                if len(self._page_errors) > 50:
-                    self._page_errors = self._page_errors[-50:]
+                buf = target.page_errors if target is not None else self._page_errors
+                buf.append(str(err)[:500])
+                if len(buf) > 50:
+                    del buf[:-50]
             except Exception:
                 pass
 
@@ -2450,9 +2774,11 @@ class BrowserHandler:
     def _loopback_policy(
         self,
         allow_local_override: Optional[bool] = None,
+        seat_state: Optional[_SeatBrowserState] = None,
     ) -> Tuple[bool, Optional[Set[int]], Optional[str]]:
         """Determine whether loopback URLs are permitted and on which ports / self-stage path."""
-        effective_override = self._allow_local_override if allow_local_override is None else allow_local_override
+        state_override = seat_state.allow_local_override if seat_state is not None else self._allow_local_override
+        effective_override = state_override if allow_local_override is None else allow_local_override
         if effective_override is False:
             return False, None, None
         if os.environ.get("PYTEST_CURRENT_TEST"):
@@ -2468,11 +2794,15 @@ class BrowserHandler:
         self,
         url: str,
         allow_local_preview: Optional[bool] = None,
+        seat_state: Optional[_SeatBrowserState] = None,
     ) -> Optional[str]:
         err = self._validate_browser_url(url)
         if err:
             return err
-        allow_loopback, allowed_ports, stage_sid = self._loopback_policy(allow_local_override=allow_local_preview)
+        allow_loopback, allowed_ports, stage_sid = self._loopback_policy(
+            allow_local_override=allow_local_preview,
+            seat_state=seat_state,
+        )
         return await _validate_public_url(
             url,
             allow_loopback=allow_loopback,
@@ -2480,62 +2810,72 @@ class BrowserHandler:
             allowed_loopback_stage_session=stage_sid,
         )
 
-    async def _route_ssrf_guard(self, route: Any) -> None:
-        """Playwright route interceptor blocking SSRF subresources and redirects."""
-        req_url = route.request.url
-        parsed = urlparse(req_url)
-        scheme = parsed.scheme.lower()
-        if scheme in ("data", "blob", "about"):
+    def _make_route_ssrf_guard(
+        self,
+        seat_state: Optional[_SeatBrowserState] = None,
+        *,
+        allow_local_override: Optional[bool] = None,
+    ):
+        async def _guard(route: Any) -> None:
+            req_url = route.request.url
+            parsed = urlparse(req_url)
+            scheme = parsed.scheme.lower()
+            if scheme in ("data", "blob", "about"):
+                await route.continue_()
+                return
+            if scheme not in ("http", "https"):
+                await route.abort("blockedbyclient")
+                return
+            allow_loopback, allowed_ports, stage_sid = self._loopback_policy(
+                allow_local_override=allow_local_override,
+                seat_state=seat_state,
+            )
+            err = await _validate_public_url(
+                req_url,
+                allow_loopback=allow_loopback,
+                allowed_loopback_ports=allowed_ports,
+                allowed_loopback_stage_session=stage_sid,
+            )
+            if err:
+                logger.warning("Playwright SSRF guard blocked %s: %s", req_url, err)
+                await route.abort("blockedbyclient")
+                return
             await route.continue_()
-            return
-        if scheme not in ("http", "https"):
-            await route.abort("blockedbyclient")
-            return
-        allow_loopback, allowed_ports, stage_sid = self._loopback_policy()
-        err = await _validate_public_url(
-            req_url,
-            allow_loopback=allow_loopback,
-            allowed_loopback_ports=allowed_ports,
-            allowed_loopback_stage_session=stage_sid,
-        )
-        if err:
-            logger.warning("Playwright SSRF guard blocked %s: %s", req_url, err)
-            await route.abort("blockedbyclient")
-            return
-        await route.continue_()
+        return _guard
 
-    async def _route_ws_ssrf_guard(self, ws: Any) -> None:
-        """Playwright WebSocket route interceptor blocking SSRF WS connections."""
-        ws_url = getattr(ws, "url", "") or ""
-        parsed = urlparse(ws_url)
-        scheme = parsed.scheme.lower()
-        http_equiv = ("https" if scheme == "wss" else "http") if scheme in ("ws", "wss") else scheme
-        check_url = urlunparse(parsed._replace(scheme=http_equiv))
-        if http_equiv not in ("http", "https"):
-            logger.warning("Playwright WS SSRF guard blocked %s", ws_url)
+    def _make_route_ws_ssrf_guard(self, seat_state: Optional[_SeatBrowserState] = None):
+        async def _ws_guard(ws: Any) -> None:
+            ws_url = getattr(ws, "url", "") or ""
+            parsed = urlparse(ws_url)
+            scheme = parsed.scheme.lower()
+            http_equiv = ("https" if scheme == "wss" else "http") if scheme in ("ws", "wss") else scheme
+            check_url = urlunparse(parsed._replace(scheme=http_equiv))
+            if http_equiv not in ("http", "https"):
+                logger.warning("Playwright WS SSRF guard blocked %s", ws_url)
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+                return
+            allow_loopback, allowed_ports, stage_sid = self._loopback_policy(seat_state=seat_state)
+            err = await _validate_public_url(
+                check_url,
+                allow_loopback=allow_loopback,
+                allowed_loopback_ports=allowed_ports,
+                allowed_loopback_stage_session=stage_sid,
+            )
+            if err:
+                logger.warning("Playwright WS SSRF guard blocked %s: %s", ws_url, err)
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+                return
             try:
-                await ws.close()
+                ws.connect_to_server()
             except Exception:
                 pass
-            return
-        allow_loopback, allowed_ports, stage_sid = self._loopback_policy()
-        err = await _validate_public_url(
-            check_url,
-            allow_loopback=allow_loopback,
-            allowed_loopback_ports=allowed_ports,
-            allowed_loopback_stage_session=stage_sid,
-        )
-        if err:
-            logger.warning("Playwright WS SSRF guard blocked %s: %s", ws_url, err)
-            try:
-                await ws.close()
-            except Exception:
-                pass
-            return
-        try:
-            ws.connect_to_server()
-        except Exception:
-            pass
+        return _ws_guard
 
     @staticmethod
     def _find_chromium_executable(playwright_default_exe: Optional[str] = None) -> Optional[str]:
@@ -2564,55 +2904,266 @@ class BrowserHandler:
             return "/usr/bin/google-chrome"
         return None
 
-    async def _ensure_browser(self):
-        if self._initialized and self._browser:
-            if self._page is None or (hasattr(self._page, "is_closed") and self._page.is_closed()):
+    async def _create_tab(self, seat_state: _SeatBrowserState) -> Tuple[str, Any]:
+        seat_state.tab_counter += 1
+        tab_id = f"tab_{seat_state.tab_counter}"
+        page = await seat_state.context.new_page()
+        self._attach_page_listeners(page, seat_state)
+        seat_state.tabs[tab_id] = page
+        seat_state.active_tab_id = tab_id
+        self._sync_default_refs()
+        return tab_id, page
+
+    async def _ensure_browser(self, seat_id: Optional[str] = None) -> Optional[_SeatBrowserState]:
+        seat_key = self._normalize_seat_key(seat_id)
+        if not self._initialized or not self._browser:
+            try:
+                from playwright.async_api import async_playwright
+                self._playwright = await async_playwright().start()
+                exe_override = self._find_chromium_executable(self._playwright.chromium.executable_path)
+                launch_kwargs: Dict[str, Any] = {
+                    "headless": True,
+                    "args": [
+                        "--no-sandbox",
+                        "--disable-setuid-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
+                }
+                if exe_override:
+                    launch_kwargs["executable_path"] = exe_override
+                self._browser = await self._playwright.chromium.launch(**launch_kwargs)
+                self._initialized = True
+            except Exception as e:
+                logger.warning(f"Playwright browser initialization failed: {e}")
+                self._initialized = False
+                return None
+
+        st = self._seat_states.get(seat_key)
+        if st is None or st.context is None:
+            try:
+                ignore_https_errors = os.environ.get("PLAYWRIGHT_IGNORE_HTTPS_ERRORS", "").strip().lower() in ("1", "true", "yes")
+                ctx_kwargs: Dict[str, Any] = {
+                    "viewport": {"width": 1280, "height": 800},
+                    "user_agent": DEFAULT_USER_AGENT,
+                    "ignore_https_errors": ignore_https_errors,
+                }
+                prof = self._read_profile_path_safe()
+                if prof is not None:
+                    ctx_kwargs["storage_state"] = str(prof)
+                context = await self._browser.new_context(**ctx_kwargs)
+                st = _SeatBrowserState(seat_key=seat_key, context=context)
+                await context.route("**/*", self._make_route_ssrf_guard(st))
+                if hasattr(context, "route_web_socket"):
+                    try:
+                        await context.route_web_socket(re.compile(r".*"), self._make_route_ws_ssrf_guard(st))
+                    except Exception as ws_route_err:
+                        logger.debug("Playwright route_web_socket registration skipped: %s", ws_route_err)
+                self._seat_states[seat_key] = st
+                await self._create_tab(st)
+            except Exception as e:
+                logger.warning(f"Failed creating browser context for seat '{seat_key}': {e}")
+                return None
+        elif st.active_page is None:
+            try:
+                await self._create_tab(st)
+            except Exception as e:
+                logger.warning(f"Failed creating browser tab for seat '{seat_key}': {e}")
+                return None
+
+        self._sync_default_refs()
+        return st
+
+    async def _reset_seat_contexts(self) -> None:
+        """Close all headless seat contexts so next action reloads fresh storage_state."""
+        for st in list(self._seat_states.values()):
+            for p in list(st.tabs.values()):
                 try:
-                    if self._context:
-                        self._page = await self._context.new_page()
-                    else:
-                        self._page = await self._browser.new_page(viewport={"width": 1280, "height": 800})
-                    self._attach_page_listeners(self._page)
+                    await p.close()
                 except Exception:
-                    self._initialized = False
-            if self._initialized:
-                return
-        try:
-            from playwright.async_api import async_playwright
-            self._playwright = await async_playwright().start()
-            exe_override = self._find_chromium_executable(self._playwright.chromium.executable_path)
-            launch_kwargs: Dict[str, Any] = {
-                "headless": True,
-                "args": [
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-blink-features=AutomationControlled",
-                ],
-            }
-            if exe_override:
-                launch_kwargs["executable_path"] = exe_override
-            self._browser = await self._playwright.chromium.launch(**launch_kwargs)
-            # Gate TLS error bypass strictly on explicit PLAYWRIGHT_IGNORE_HTTPS_ERRORS opt-in
-            # (never auto-disable TLS verification merely because SSL_CERT_FILE/REQUESTS_CA_BUNDLE is set).
-            ignore_https_errors = os.environ.get("PLAYWRIGHT_IGNORE_HTTPS_ERRORS", "").strip().lower() in ("1", "true", "yes")
-            self._context = await self._browser.new_context(
-                viewport={"width": 1280, "height": 800},
-                user_agent=DEFAULT_USER_AGENT,
-                ignore_https_errors=ignore_https_errors,
-            )
-            await self._context.route("**/*", self._route_ssrf_guard)
-            if hasattr(self._context, "route_web_socket"):
+                    pass
+            if st.context:
                 try:
-                    await self._context.route_web_socket(re.compile(r".*"), self._route_ws_ssrf_guard)
-                except Exception as ws_route_err:
-                    logger.debug("Playwright route_web_socket registration skipped: %s", ws_route_err)
-            self._page = await self._context.new_page()
-            self._attach_page_listeners(self._page)
-            self._initialized = True
-        except Exception as e:
-            logger.warning(f"Playwright browser initialization failed: {e}")
-            self._initialized = False
+                    await st.context.close()
+                except Exception:
+                    pass
+        self._seat_states.clear()
+        self._sync_default_refs()
+
+    async def _close_handoff_locked(self) -> None:
+        if self._handoff_page:
+            try:
+                await self._handoff_page.close()
+            except Exception:
+                pass
+            self._handoff_page = None
+        if self._handoff_context:
+            try:
+                await self._handoff_context.close()
+            except Exception:
+                pass
+            self._handoff_context = None
+        if self._handoff_browser:
+            try:
+                await self._handoff_browser.close()
+            except Exception:
+                pass
+            self._handoff_browser = None
+        if self._handoff_playwright:
+            try:
+                await self._handoff_playwright.stop()
+            except Exception:
+                pass
+            self._handoff_playwright = None
+        self._handoff_url = None
+        self._handoff_reason = None
+        self._handoff_started_at = None
+
+    async def open_human_handoff(self, url: Optional[str] = None, reason: Optional[str] = None) -> Dict[str, Any]:
+        """Open a visible Chromium window on the host display for manual login / 2FA / CAPTCHA."""
+        clean_url = (url or "").strip() or None
+        if clean_url:
+            err = await self._validate_browser_url_async(clean_url, allow_local_preview=False)
+            if err:
+                return {"status": "error", "error": err}
+
+        async with self._lock:
+            if not self._has_display():
+                return {
+                    "status": "error",
+                    "error": "No graphical display (DISPLAY/WAYLAND_DISPLAY) available on this host to open a visible browser window.",
+                }
+
+            # If already open, optionally navigate and bring to front
+            if (
+                self._handoff_browser is not None
+                and self._handoff_page is not None
+                and not (hasattr(self._handoff_page, "is_closed") and self._handoff_page.is_closed())
+            ):
+                if clean_url:
+                    try:
+                        await self._handoff_page.goto(clean_url, wait_until="domcontentloaded", timeout=20000)
+                        self._handoff_url = self._handoff_page.url or clean_url
+                    except Exception as e:
+                        return {"status": "error", "error": f"Navigation failed: {e}"}
+                try:
+                    await self._handoff_page.bring_to_front()
+                except Exception:
+                    pass
+                return {"status": "open", **self.profile_status()}
+
+            await self._close_handoff_locked()
+            try:
+                from playwright.async_api import async_playwright
+                self._handoff_playwright = await async_playwright().start()
+                exe_override = self._find_chromium_executable(self._handoff_playwright.chromium.executable_path)
+                launch_kwargs: Dict[str, Any] = {
+                    "headless": False,
+                    "args": [
+                        "--no-sandbox",
+                        "--disable-setuid-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
+                }
+                if exe_override:
+                    launch_kwargs["executable_path"] = exe_override
+                self._handoff_browser = await self._handoff_playwright.chromium.launch(**launch_kwargs)
+                ctx_kwargs: Dict[str, Any] = {
+                    "viewport": {"width": 1280, "height": 860},
+                    "user_agent": DEFAULT_USER_AGENT,
+                }
+                prof = self._read_profile_path_safe()
+                if prof is not None:
+                    ctx_kwargs["storage_state"] = str(prof)
+                self._handoff_context = await self._handoff_browser.new_context(**ctx_kwargs)
+                # Keep SSRF guard on visible handoff window (blocks cloud metadata / private IPs)
+                await self._handoff_context.route("**/*", self._make_route_ssrf_guard(None, allow_local_override=False))
+                self._handoff_page = await self._handoff_context.new_page()
+                if clean_url:
+                    await self._handoff_page.goto(clean_url, wait_until="domcontentloaded", timeout=20000)
+                self._handoff_url = self._handoff_page.url if self._handoff_page else clean_url
+                self._handoff_reason = (reason or "").strip() or None
+                self._handoff_started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                return {"status": "open", **self.profile_status()}
+            except Exception as e:
+                await self._close_handoff_locked()
+                return {"status": "error", "error": f"Failed to open visible browser: {e}"}
+
+    async def save_human_handoff(self) -> Dict[str, Any]:
+        """Save cookies/localStorage from visible handoff browser to .auth/browser_state.json and reload headless contexts."""
+        async with self._lock:
+            if not self._handoff_context:
+                return {"status": "error", "error": "No visible handoff browser is currently open."}
+            try:
+                state_data = await self._handoff_context.storage_state()
+                await asyncio.to_thread(self._write_profile_atomic, state_data)
+            except Exception as e:
+                return {"status": "error", "error": f"Failed to save browser auth profile: {e}"}
+            finally:
+                await self._close_handoff_locked()
+            await self._reset_seat_contexts()
+            return {"status": "saved", **self.profile_status()}
+
+    async def cancel_human_handoff(self) -> Dict[str, Any]:
+        """Close the visible handoff browser without saving profile changes."""
+        async with self._lock:
+            await self._close_handoff_locked()
+            return {"status": "cancelled", **self.profile_status()}
+
+    async def clear_profile(self) -> Dict[str, Any]:
+        """Delete saved browser_state.json and reset all headless seat contexts."""
+        async with self._lock:
+            prof = self._read_profile_path_safe()
+            if prof is not None:
+                try:
+                    prof.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            await self._reset_seat_contexts()
+            return {"status": "cleared", **self.profile_status()}
+
+    async def request_human(
+        self,
+        reason: str,
+        url: Optional[str] = None,
+        seat_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Non-blocking petition asking the human Observer to open a visible browser for login / 2FA / CAPTCHA."""
+        clean_reason = str(reason or "").strip()[:500]
+        if not clean_reason:
+            return {"status": "error", "error": "reason is required when requesting human browser assistance."}
+        clean_url = (url or "").strip() or None
+        if clean_url:
+            err = self._validate_browser_url(clean_url)
+            if err:
+                return {"status": "error", "error": err}
+        clean_seat = self._normalize_seat_key(seat_id)
+        payload = {
+            "type": "BROWSER_HANDOFF_REQUESTED",
+            "session_id": self.session_id,
+            "seat_id": clean_seat,
+            "reason": clean_reason,
+            "url": clean_url,
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        if callable(self.handoff_callback):
+            try:
+                res = self.handoff_callback(payload)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as e:
+                logger.warning("browser handoff_callback failed: %s", e)
+        return {
+            "status": "requested",
+            "seat_id": clean_seat,
+            "reason": clean_reason,
+            "url": clean_url,
+            "message": (
+                "Observer notified to open a visible browser window for manual login / 2FA / challenge completion. "
+                "Do not attempt to bypass verification gates; wait or continue unrelated work until the Observer saves the browser profile."
+            ),
+        }
 
     @staticmethod
     def _validate_browser_url(url: str) -> Optional[str]:
@@ -2621,29 +3172,39 @@ class BrowserHandler:
             return "Only http:// and https:// URLs are permitted in the browser bridge."
         return None
 
-    async def navigate(self, url: str, wait_until: str = "load", force_live: bool = False) -> Dict[str, Any]:
+    async def navigate(
+        self,
+        url: str,
+        wait_until: str = "load",
+        force_live: bool = False,
+        seat_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         url = (url or "").strip()
-        err = await self._validate_browser_url_async(url)
-        if err:
-            return {"url": url, "status": 0, "title": "", "error": err}
-
         async with self._lock:
-            self._allow_local_override = None
-            self._console_errors.clear()
-            self._page_errors.clear()
-            await self._ensure_browser()
-            if self._page:
+            existing_st = self._seat_states.get(self._normalize_seat_key(seat_id))
+            err = await self._validate_browser_url_async(url, seat_state=existing_st)
+            if err:
+                return {"url": url, "status": 0, "title": "", "error": err}
+            st = await self._ensure_browser(seat_id=seat_id)
+            if st:
+                st.allow_local_override = None
+                st.console_errors.clear()
+                st.page_errors.clear()
+                self._sync_default_refs()
+            page = st.active_page if st else None
+            if page:
                 try:
-                    resp = await self._page.goto(url, wait_until=wait_until, timeout=20000)
+                    resp = await page.goto(url, wait_until=wait_until, timeout=20000)
                     status = resp.status if resp else 200
-                    title = await self._page.title()
+                    title = await page.title()
                     return {
-                        "url": self._page.url or url,
+                        "url": page.url or url,
                         "status": status,
                         "title": title,
+                        "tab_id": st.active_tab_id if st else None,
                         "engine": "playwright",
-                        "console_errors": list(self._console_errors[-20:]),
-                        "page_errors": list(self._page_errors[-20:]),
+                        "console_errors": list(st.console_errors[-20:]) if st else [],
+                        "page_errors": list(st.page_errors[-20:]) if st else [],
                     }
                 except Exception as e:
                     if os.environ.get("PYTEST_CURRENT_TEST") and not force_live:
@@ -2666,6 +3227,7 @@ class BrowserHandler:
         url: str,
         force_live: bool = False,
         allow_local_preview: bool = True,
+        seat_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Navigate headless Chrome to URL and return rendered outer HTML cleanly."""
         effective_allow_local = bool(self.allow_local_preview and allow_local_preview)
@@ -2674,23 +3236,23 @@ class BrowserHandler:
             return {"url": url, "status": 0, "title": "", "html": "", "error": err}
 
         async with self._lock:
-            # Keep override scoped to this loaded page (until the next navigate/fetch_rendered_html)
-            # so delayed JS timers/subresources cannot revert to session allow_local_preview=True.
-            self._allow_local_override = effective_allow_local
+            st = await self._ensure_browser(seat_id=seat_id)
+            if not st or not st.active_page:
+                return {"url": url, "status": 0, "title": "", "html": "", "error": "Playwright browser unavailable."}
+            st.allow_local_override = effective_allow_local
+            self._sync_default_refs()
+            page = st.active_page
             try:
-                await self._ensure_browser()
-                if not self._page:
-                    return {"url": url, "status": 0, "title": "", "html": "", "error": "Playwright browser unavailable."}
-                resp = await self._page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                resp = await page.goto(url, wait_until="domcontentloaded", timeout=20000)
                 try:
-                    await self._page.wait_for_load_state("networkidle", timeout=4000)
+                    await page.wait_for_load_state("networkidle", timeout=4000)
                 except Exception:
                     pass
                 status = resp.status if resp else 200
-                title = await self._page.title()
-                content = await self._page.content()
+                title = await page.title()
+                content = await page.content()
                 return {
-                    "url": self._page.url or url,
+                    "url": page.url or url,
                     "status": status,
                     "title": title,
                     "html": content,
@@ -2698,16 +3260,16 @@ class BrowserHandler:
             except Exception as e:
                 return {"url": url, "status": 0, "title": "", "html": "", "error": str(e)}
 
-    async def accessibility_tree(self) -> Dict[str, Any]:
+    async def accessibility_tree(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
         async with self._lock:
-            await self._ensure_browser()
-            if self._page:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if page:
                 try:
-                    title = await self._page.title()
-                    url = self._page.url
-                    # Playwright >=1.49 replaced page.accessibility.snapshot() with locator.aria_snapshot()
-                    aria_yaml = await self._page.locator("body").aria_snapshot()
-                    elements = await self._page.evaluate(
+                    title = await page.title()
+                    url = page.url
+                    aria_yaml = await page.locator("body").aria_snapshot()
+                    elements = await page.evaluate(
                         """() => {
                             const out = [];
                             const sel = 'a[href], button, input, select, textarea, h1, h2, h3';
@@ -2731,6 +3293,7 @@ class BrowserHandler:
                         "role": "WebArea",
                         "name": title or url,
                         "url": url,
+                        "tab_id": st.active_tab_id if st else None,
                         "aria_snapshot": aria_yaml,
                         "children": _parse_aria_snapshot_yaml(aria_yaml),
                         "interactive_elements": elements,
@@ -2753,57 +3316,69 @@ class BrowserHandler:
                 "engine": "simulated_fallback",
             }
 
-    async def get_text(self, selector: Optional[str] = None, max_chars: int = 30000) -> Dict[str, Any]:
+    async def get_text(
+        self,
+        selector: Optional[str] = None,
+        max_chars: int = 30000,
+        seat_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Extract rendered innerText of body or a specific selector."""
         async with self._lock:
-            await self._ensure_browser()
-            if not self._page:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
                 return {"url": "", "title": "", "text": "", "error": "Playwright browser unavailable."}
             try:
                 target = selector.strip() if selector else "body"
-                text = await self._page.locator(target).first.inner_text(timeout=5000)
-                title = await self._page.title()
+                text = await page.locator(target).first.inner_text(timeout=5000)
+                title = await page.title()
                 truncated = len(text) > max_chars
                 if truncated:
                     text = text[:max_chars] + "\n...[TRUNCATED]"
                 return {
-                    "url": self._page.url,
+                    "url": page.url,
                     "title": title,
                     "selector": target,
                     "text": text,
                     "char_count": len(text),
                     "truncated": truncated,
-                    "console_errors": list(self._console_errors[-20:]),
-                    "page_errors": list(self._page_errors[-20:]),
+                    "console_errors": list(st.console_errors[-20:]) if st else [],
+                    "page_errors": list(st.page_errors[-20:]) if st else [],
                 }
             except Exception as e:
-                return {"url": self._page.url if self._page else "", "selector": selector, "text": "", "error": str(e)}
+                return {"url": page.url if page else "", "selector": selector, "text": "", "error": str(e)}
 
-    async def get_console(self, clear: bool = False) -> Dict[str, Any]:
+    async def get_console(self, clear: bool = False, seat_id: Optional[str] = None) -> Dict[str, Any]:
         """Return captured browser console error/warning entries and uncaught page errors."""
         async with self._lock:
+            seat_key = self._normalize_seat_key(seat_id)
+            st = self._seat_states.get(seat_key)
+            page = st.active_page if st else None
+            c_errs = list(st.console_errors) if st else []
+            p_errs = list(st.page_errors) if st else []
             res = {
-                "url": self._page.url if self._page else "",
-                "console_errors": list(self._console_errors),
-                "page_errors": list(self._page_errors),
-                "error_count": len([c for c in self._console_errors if c.get("type") == "error"]) + len(self._page_errors),
+                "url": page.url if page else "",
+                "console_errors": c_errs,
+                "page_errors": p_errs,
+                "error_count": len([c for c in c_errs if c.get("type") == "error"]) + len(p_errs),
             }
-            if clear:
-                self._console_errors.clear()
-                self._page_errors.clear()
+            if clear and st:
+                st.console_errors.clear()
+                st.page_errors.clear()
             return res
 
-    async def evaluate(self, expression: str) -> Dict[str, Any]:
+    async def evaluate(self, expression: str, seat_id: Optional[str] = None) -> Dict[str, Any]:
         """Evaluate JavaScript expression on the currently loaded page."""
         async with self._lock:
-            await self._ensure_browser()
-            if not self._page:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
                 return {"error": "Playwright browser unavailable."}
             try:
-                result = await self._page.evaluate(expression)
-                return {"url": self._page.url, "result": result}
+                result = await page.evaluate(expression)
+                return {"url": page.url, "result": result}
             except Exception as e:
-                return {"url": self._page.url if self._page else "", "error": str(e)}
+                return {"url": page.url if page else "", "error": str(e)}
 
     async def screenshot(
         self,
@@ -2846,17 +3421,19 @@ class BrowserHandler:
             dest_path = (target_root / "screenshot.png").resolve()
 
         dest_path.parent.mkdir(parents=True, exist_ok=True)
+        if dest_path.is_symlink():
+            return {"status": "error", "error": "Refusing to overwrite symlinked output path."}
         rel_out = dest_path.relative_to(target_root).as_posix()
         sandbox_path = f"/workspace/{scope}/{rel_out}"
 
         async with self._lock:
-            await self._ensure_browser()
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
             git_head = await asyncio.to_thread(self._read_shared_git_head)
-            if self._page:
+            if page:
                 try:
-                    await self._page.screenshot(path=str(dest_path), full_page=full_page)
-                    page_url = self._page.url or ""
-                    # Embed Git/URL provenance cleanly into PNG tEXt metadata when Pillow is available
+                    await page.screenshot(path=str(dest_path), full_page=full_page)
+                    page_url = page.url or ""
                     try:
                         from PIL import Image, PngImagePlugin
                         meta = PngImagePlugin.PngInfo()
@@ -2877,14 +3454,13 @@ class BrowserHandler:
                         "sha256": hashlib.sha256(raw_bytes).hexdigest(),
                         "git_head": git_head,
                         "url": page_url,
-                        "console_errors": list(self._console_errors[-20:]),
-                        "page_errors": list(self._page_errors[-20:]),
+                        "console_errors": list(st.console_errors[-20:]) if st else [],
+                        "page_errors": list(st.page_errors[-20:]) if st else [],
                         "engine": "playwright",
                     }
                 except Exception as e:
                     logger.warning(f"Playwright screenshot error: {e}")
 
-        # Fallback only if headless Chrome could not be started
         png_1x1 = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\rIDATx\x9cc\xf8\xff\xff?\x03\x05\xfe\x02\xfe\x1c#\x00\x00\x00\x00IEND\xaeB`\x82"
         dest_path.write_bytes(png_1x1)
         return {
@@ -2895,47 +3471,372 @@ class BrowserHandler:
             "sha256": hashlib.sha256(png_1x1).hexdigest(),
             "git_head": git_head,
             "url": "",
-            "console_errors": list(self._console_errors[-20:]),
-            "page_errors": list(self._page_errors[-20:]),
+            "console_errors": list(st.console_errors[-20:]) if st else [],
+            "page_errors": list(st.page_errors[-20:]) if st else [],
             "engine": "simulated_png",
         }
 
-    async def click(self, selector: str) -> Dict[str, Any]:
+    async def click(self, selector: str, seat_id: Optional[str] = None) -> Dict[str, Any]:
         async with self._lock:
-            await self._ensure_browser()
-            if self._page:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if page:
                 try:
-                    await self._page.click(selector, timeout=5000)
-                    return {"selector": selector, "status": "clicked", "url": self._page.url}
+                    await page.click(selector, timeout=5000)
+                    return {"selector": selector, "status": "clicked", "url": page.url}
                 except Exception as e:
                     return {"selector": selector, "status": "error", "error": str(e)}
             return {"selector": selector, "status": "error", "error": "Playwright browser unavailable."}
 
-    async def type(self, selector: str, text: str) -> Dict[str, Any]:
+    async def type(self, selector: str, text: str, seat_id: Optional[str] = None) -> Dict[str, Any]:
         async with self._lock:
-            await self._ensure_browser()
-            if self._page:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if page:
                 try:
-                    await self._page.fill(selector, text, timeout=5000)
+                    await page.fill(selector, text, timeout=5000)
                     return {"selector": selector, "status": "typed", "length": len(text)}
                 except Exception as e:
                     return {"selector": selector, "status": "error", "error": str(e)}
             return {"selector": selector, "status": "error", "error": "Playwright browser unavailable."}
 
+    async def scroll(
+        self,
+        direction: str = "down",
+        amount: int = 600,
+        selector: Optional[str] = None,
+        seat_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        dir_low = str(direction or "down").strip().lower()
+        amt = max(1, min(int(amount or 600), 20000))
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            try:
+                pos = await page.evaluate(
+                    """({direction, amount, selector}) => {
+                        const target = selector ? document.querySelector(selector) : null;
+                        const el = target || document.scrollingElement || document.documentElement;
+                        if (direction === 'top') el.scrollTop = 0;
+                        else if (direction === 'bottom') el.scrollTop = el.scrollHeight;
+                        else if (direction === 'up') el.scrollTop = Math.max(0, el.scrollTop - amount);
+                        else if (direction === 'left') el.scrollLeft = Math.max(0, el.scrollLeft - amount);
+                        else if (direction === 'right') el.scrollLeft = el.scrollLeft + amount;
+                        else el.scrollTop = el.scrollTop + amount;
+                        return {scrollTop: el.scrollTop, scrollLeft: el.scrollLeft, scrollHeight: el.scrollHeight};
+                    }""",
+                    {"direction": dir_low, "amount": amt, "selector": selector},
+                )
+                return {"status": "scrolled", "direction": dir_low, "amount": amt, "url": page.url, **pos}
+            except Exception as e:
+                return {"status": "error", "error": str(e)}
+
+    async def press_key(
+        self,
+        key: str,
+        selector: Optional[str] = None,
+        seat_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not key:
+            return {"status": "error", "error": "key is required."}
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            try:
+                if selector:
+                    await page.locator(selector).first.press(key, timeout=5000)
+                else:
+                    await page.keyboard.press(key)
+                return {"status": "pressed", "key": key, "selector": selector, "url": page.url}
+            except Exception as e:
+                return {"status": "error", "error": str(e)}
+
+    async def select_option(
+        self,
+        selector: str,
+        value: Optional[str] = None,
+        label: Optional[str] = None,
+        index: Optional[int] = None,
+        seat_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            try:
+                kwargs: Dict[str, Any] = {"timeout": 5000}
+                if value is not None:
+                    kwargs["value"] = str(value)
+                elif label is not None:
+                    kwargs["label"] = str(label)
+                elif index is not None:
+                    kwargs["index"] = int(index)
+                else:
+                    return {"status": "error", "error": "Provide value, label, or index."}
+                selected = await page.locator(selector).first.select_option(**kwargs)
+                return {"status": "selected", "selector": selector, "selected": selected, "url": page.url}
+            except Exception as e:
+                return {"status": "error", "error": str(e)}
+
+    async def hover(self, selector: str, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            try:
+                await page.locator(selector).first.hover(timeout=5000)
+                return {"status": "hovered", "selector": selector, "url": page.url}
+            except Exception as e:
+                return {"status": "error", "error": str(e)}
+
+    async def wait_for(
+        self,
+        selector: Optional[str] = None,
+        state: str = "visible",
+        text: Optional[str] = None,
+        timeout_ms: int = 10000,
+        seat_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        timeout = max(100, min(int(timeout_ms or 10000), 30000))
+        wait_state = state if state in ("attached", "detached", "visible", "hidden") else "visible"
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            try:
+                if selector:
+                    await page.locator(selector).first.wait_for(state=wait_state, timeout=timeout)
+                    return {"status": "ready", "selector": selector, "state": wait_state, "url": page.url}
+                if text:
+                    await page.get_by_text(text).first.wait_for(state=wait_state, timeout=timeout)
+                    return {"status": "ready", "text": text, "state": wait_state, "url": page.url}
+                await page.wait_for_load_state("networkidle", timeout=timeout)
+                return {"status": "ready", "state": "networkidle", "url": page.url}
+            except Exception as e:
+                return {"status": "timeout", "selector": selector, "text": text, "error": str(e), "url": page.url}
+
+    async def go_back(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            try:
+                resp = await page.go_back(timeout=15000)
+                return {"status": resp.status if resp else 200, "url": page.url, "title": await page.title()}
+            except Exception as e:
+                return {"status": "error", "url": page.url, "error": str(e)}
+
+    async def go_forward(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            try:
+                resp = await page.go_forward(timeout=15000)
+                return {"status": resp.status if resp else 200, "url": page.url, "title": await page.title()}
+            except Exception as e:
+                return {"status": "error", "url": page.url, "error": str(e)}
+
+    async def reload(self, wait_until: str = "load", seat_id: Optional[str] = None) -> Dict[str, Any]:
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            try:
+                resp = await page.reload(wait_until=wait_until, timeout=20000)
+                return {"status": resp.status if resp else 200, "url": page.url, "title": await page.title()}
+            except Exception as e:
+                return {"status": "error", "url": page.url, "error": str(e)}
+
+    async def new_tab(self, url: Optional[str] = None, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            if not st:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            try:
+                open_tabs = [tid for tid, p in list(st.tabs.items()) if not (hasattr(p, "is_closed") and p.is_closed())]
+                if len(open_tabs) >= 12:
+                    return {"status": "error", "error": "Tab limit reached (12 open tabs per seat). Close a tab first."}
+                tab_id, page = await self._create_tab(st)
+                if url:
+                    clean_url = str(url).strip()
+                    err = await self._validate_browser_url_async(clean_url, seat_state=st)
+                    if err:
+                        return {"status": "error", "tab_id": tab_id, "error": err}
+                    await page.goto(clean_url, wait_until="load", timeout=20000)
+                return {
+                    "status": "opened",
+                    "tab_id": tab_id,
+                    "url": page.url,
+                    "title": await page.title(),
+                }
+            except Exception as e:
+                return {"status": "error", "error": str(e)}
+
+    async def list_tabs(self, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            if not st:
+                return {"status": "error", "tabs": [], "active_tab_id": None, "error": "Playwright browser unavailable."}
+            tabs_out: List[Dict[str, Any]] = []
+            for tid, p in list(st.tabs.items()):
+                if hasattr(p, "is_closed") and p.is_closed():
+                    st.tabs.pop(tid, None)
+                    continue
+                try:
+                    title = await p.title()
+                except Exception:
+                    title = ""
+                tabs_out.append({
+                    "tab_id": tid,
+                    "url": p.url,
+                    "title": title,
+                    "active": tid == st.active_tab_id,
+                })
+            return {"status": "ok", "active_tab_id": st.active_tab_id, "tabs": tabs_out}
+
+    async def switch_tab(self, tab_id: str, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            if not st:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            page = st.tabs.get(str(tab_id))
+            if page is None or (hasattr(page, "is_closed") and page.is_closed()):
+                return {"status": "error", "error": f"Tab '{tab_id}' not found."}
+            st.active_tab_id = str(tab_id)
+            self._sync_default_refs()
+            try:
+                await page.bring_to_front()
+            except Exception:
+                pass
+            return {"status": "switched", "tab_id": st.active_tab_id, "url": page.url, "title": await page.title()}
+
+    async def close_tab(self, tab_id: Optional[str] = None, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            if not st:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            target_id = str(tab_id or st.active_tab_id or "")
+            page = st.tabs.pop(target_id, None)
+            if page is None:
+                return {"status": "error", "error": f"Tab '{target_id}' not found."}
+            try:
+                await page.close()
+            except Exception:
+                pass
+            remaining = [tid for tid, p in list(st.tabs.items()) if not (hasattr(p, "is_closed") and p.is_closed())]
+            st.active_tab_id = remaining[-1] if remaining else None
+            self._sync_default_refs()
+            return {"status": "closed", "closed_tab_id": target_id, "active_tab_id": st.active_tab_id}
+
+    async def set_viewport(self, width: int, height: int, seat_id: Optional[str] = None) -> Dict[str, Any]:
+        w = max(320, min(int(width or 1280), 3840))
+        h = max(240, min(int(height or 800), 2160))
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            try:
+                await page.set_viewport_size({"width": w, "height": h})
+                return {"status": "ok", "width": w, "height": h, "url": page.url}
+            except Exception as e:
+                return {"status": "error", "error": str(e)}
+
+    async def emulate_media(self, media: Optional[str] = "print", seat_id: Optional[str] = None) -> Dict[str, Any]:
+        val = None if (media is None or str(media).strip().lower() in ("", "none", "null")) else str(media).strip().lower()
+        if val not in (None, "screen", "print"):
+            return {"status": "error", "error": "media must be 'screen', 'print', or null."}
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            try:
+                await page.emulate_media(media=val)
+                return {"status": "ok", "media": val, "url": page.url}
+            except Exception as e:
+                return {"status": "error", "error": str(e)}
+
+    async def pdf(
+        self,
+        path: str = "page.pdf",
+        format: str = "A4",
+        print_background: bool = True,
+        landscape: bool = False,
+        seat_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        raw_str = (path or "page.pdf").strip() or "page.pdf"
+        if not raw_str.lower().endswith(".pdf"):
+            raw_str = f"{raw_str}.pdf"
+        ws_resolved = self.workspace_dir.resolve()
+        clean_seat = seat_id.lstrip("@") if (seat_id and _is_valid_seat_id(seat_id)) else None
+        scope = "shared"
+        rel_str = raw_str
+        if clean_seat and raw_str.startswith((f"/workspace/private/{clean_seat}/", f"/private/{clean_seat}/", "/workspace/private/", "/private/")):
+            scope = "private"
+            for prefix in (f"/workspace/private/{clean_seat}/", f"/private/{clean_seat}/", "/workspace/private/", "/private/"):
+                if raw_str.startswith(prefix):
+                    rel_str = raw_str[len(prefix):] or "page.pdf"
+                    break
+            target_root = (ws_resolved / "private" / clean_seat).resolve()
+        else:
+            for prefix in ("/workspace/shared/", "/shared/"):
+                if raw_str.startswith(prefix):
+                    rel_str = raw_str[len(prefix):] or "page.pdf"
+                    break
+            target_root = (ws_resolved / "shared").resolve()
+        clean_path = Path(rel_str)
+        dest_path = (target_root / (clean_path.name if (clean_path.is_absolute() or ".." in clean_path.parts or ".git" in clean_path.parts) else clean_path)).resolve()
+        try:
+            dest_path.relative_to(target_root)
+        except ValueError:
+            dest_path = (target_root / (clean_path.name or "page.pdf")).resolve()
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        if dest_path.is_symlink():
+            return {"status": "error", "error": "Refusing to overwrite symlinked output path."}
+        rel_out = dest_path.relative_to(target_root).as_posix()
+        sandbox_path = f"/workspace/{scope}/{rel_out}"
+
+        async with self._lock:
+            st = await self._ensure_browser(seat_id=seat_id)
+            page = st.active_page if st else None
+            if not page:
+                return {"status": "error", "error": "Playwright browser unavailable."}
+            try:
+                await page.pdf(
+                    path=str(dest_path),
+                    format=format or "A4",
+                    print_background=bool(print_background),
+                    landscape=bool(landscape),
+                )
+                raw_bytes = dest_path.read_bytes()
+                return {
+                    "status": "ok",
+                    "path": str(dest_path),
+                    "workspace_path": sandbox_path,
+                    "scope": scope,
+                    "size_bytes": len(raw_bytes),
+                    "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    "url": page.url,
+                }
+            except Exception as e:
+                return {"status": "error", "error": str(e)}
+
     async def close(self):
         async with self._lock:
-            if self._page:
-                try:
-                    await self._page.close()
-                except Exception:
-                    pass
-                self._page = None
-            if self._context:
-                try:
-                    await self._context.close()
-                except Exception:
-                    pass
-                self._context = None
+            await self._close_handoff_locked()
+            await self._reset_seat_contexts()
             if self._browser:
                 try:
                     await self._browser.close()
@@ -4169,8 +5070,11 @@ class IPCBroker:
             preview_handler=self.preview_handler,
             session_id=self.session_id,
         )
-        self.search_handler = SearchHandler()
-        self.fetch_handler = FetchHandler(browser_handler=self.browser_handler)
+        from orchestrator.secrets_vault import SecretsVault
+        self.secrets_vault = SecretsVault(self.workspace_dir)
+        self.firewall.secrets_vault = self.secrets_vault
+        self.search_handler = SearchHandler(secrets_vault=self.secrets_vault)
+        self.fetch_handler = FetchHandler(browser_handler=self.browser_handler, secrets_vault=self.secrets_vault)
         self.papers_handler = PapersHandler(self.papers_dir)
         self.market_handler = MarketHandler()
 
@@ -4258,6 +5162,9 @@ class IPCBroker:
         """Insert entry into ipc_audit_log and notify subscribers."""
         from contextlib import closing
         raw_summary = json.dumps(request_summary, default=str)
+        vault = getattr(self, "secrets_vault", None)
+        if vault is not None:
+            raw_summary = vault.redact(raw_summary)
         if len(raw_summary) > MAX_AUDIT_SUMMARY_CHARS:
             summary_str = json.dumps({
                 "_truncated": True,
@@ -4783,6 +5690,8 @@ class IPCBroker:
             )
 
         elif module == "fetch":
+            if action == "list_secrets":
+                return {"secrets": self.secrets_vault.list_secrets()}
             return await self.fetch_handler.execute(
                 url=args.get("url", ""),
                 extract_text=args.get("extract_text", True),
@@ -4792,6 +5701,12 @@ class IPCBroker:
                 render_js=bool(args.get("render_js", False)),
                 force_live=bool(args.get("force_live", False)),
                 allow_local_preview=bool(args.get("allow_local_preview", False)),
+                method=str(args.get("method") or "GET"),
+                headers=args.get("headers") if isinstance(args.get("headers"), dict) else None,
+                params=args.get("params") if isinstance(args.get("params"), dict) else None,
+                json_body=args.get("json") if "json" in args else args.get("json_body"),
+                body=args.get("body"),
+                secret_ref=args.get("secret_ref"),
             )
 
         elif module == "papers":
@@ -4820,9 +5735,10 @@ class IPCBroker:
                     url=args.get("url", ""),
                     wait_until=args.get("wait_until", "load"),
                     force_live=bool(args.get("force_live", False)),
+                    seat_id=seat_id,
                 )
             elif action == "accessibility_tree":
-                return await self.browser_handler.accessibility_tree()
+                return await self.browser_handler.accessibility_tree(seat_id=seat_id)
             elif action == "screenshot":
                 return await self.browser_handler.screenshot(
                     path=args.get("path", "screenshot.png"),
@@ -4830,18 +5746,89 @@ class IPCBroker:
                     seat_id=seat_id,
                 )
             elif action == "click":
-                return await self.browser_handler.click(selector=args.get("selector", ""))
+                return await self.browser_handler.click(selector=args.get("selector", ""), seat_id=seat_id)
             elif action == "type":
-                return await self.browser_handler.type(selector=args.get("selector", ""), text=args.get("text", ""))
+                return await self.browser_handler.type(selector=args.get("selector", ""), text=args.get("text", ""), seat_id=seat_id)
             elif action == "get_text":
                 return await self.browser_handler.get_text(
                     selector=args.get("selector"),
                     max_chars=args.get("max_chars", 30000),
+                    seat_id=seat_id,
                 )
             elif action == "evaluate":
-                return await self.browser_handler.evaluate(expression=args.get("expression", "null"))
+                return await self.browser_handler.evaluate(expression=args.get("expression", "null"), seat_id=seat_id)
             elif action == "get_console":
-                return await self.browser_handler.get_console(clear=bool(args.get("clear", False)))
+                return await self.browser_handler.get_console(clear=bool(args.get("clear", False)), seat_id=seat_id)
+            elif action == "scroll":
+                return await self.browser_handler.scroll(
+                    direction=args.get("direction", "down"),
+                    amount=int(args.get("amount", 600) or 600),
+                    selector=args.get("selector"),
+                    seat_id=seat_id,
+                )
+            elif action == "press_key":
+                return await self.browser_handler.press_key(
+                    key=args.get("key", ""),
+                    selector=args.get("selector"),
+                    seat_id=seat_id,
+                )
+            elif action == "select_option":
+                return await self.browser_handler.select_option(
+                    selector=args.get("selector", ""),
+                    value=args.get("value"),
+                    label=args.get("label"),
+                    index=args.get("index"),
+                    seat_id=seat_id,
+                )
+            elif action == "hover":
+                return await self.browser_handler.hover(selector=args.get("selector", ""), seat_id=seat_id)
+            elif action == "wait_for":
+                return await self.browser_handler.wait_for(
+                    selector=args.get("selector"),
+                    state=args.get("state", "visible"),
+                    text=args.get("text"),
+                    timeout_ms=int(args.get("timeout_ms", 10000) or 10000),
+                    seat_id=seat_id,
+                )
+            elif action == "go_back":
+                return await self.browser_handler.go_back(seat_id=seat_id)
+            elif action == "go_forward":
+                return await self.browser_handler.go_forward(seat_id=seat_id)
+            elif action == "reload":
+                return await self.browser_handler.reload(wait_until=args.get("wait_until", "load"), seat_id=seat_id)
+            elif action == "new_tab":
+                return await self.browser_handler.new_tab(url=args.get("url"), seat_id=seat_id)
+            elif action == "list_tabs":
+                return await self.browser_handler.list_tabs(seat_id=seat_id)
+            elif action == "switch_tab":
+                return await self.browser_handler.switch_tab(tab_id=args.get("tab_id", ""), seat_id=seat_id)
+            elif action == "close_tab":
+                return await self.browser_handler.close_tab(tab_id=args.get("tab_id"), seat_id=seat_id)
+            elif action == "request_human":
+                return await self.browser_handler.request_human(
+                    reason=args.get("reason", ""),
+                    url=args.get("url"),
+                    seat_id=seat_id,
+                )
+            elif action == "set_viewport":
+                return await self.browser_handler.set_viewport(
+                    width=int(args.get("width", 1280) or 1280),
+                    height=int(args.get("height", 800) or 800),
+                    seat_id=seat_id,
+                )
+            elif action == "emulate_media":
+                return await self.browser_handler.emulate_media(
+                    media=args.get("media", "print"),
+                    seat_id=seat_id,
+                )
+            elif action == "pdf":
+                return await self.browser_handler.pdf(
+                    path=args.get("path", "page.pdf"),
+                    format=args.get("format", "A4"),
+                    print_background=bool(args.get("print_background", True)),
+                    landscape=bool(args.get("landscape", False)),
+                    seat_id=seat_id,
+                )
 
         elif module == "market":
             if action == "get_ohlcv":

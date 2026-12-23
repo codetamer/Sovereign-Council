@@ -133,6 +133,10 @@ export const forkSession = (sid, payload) =>
     method: "POST",
     body: JSON.stringify(payload),
   });
+export const deleteSession = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}`, {
+    method: "DELETE",
+  });
 export const resolveHandoff = (sid, payload) =>
   api(`/api/sessions/${encodeURIComponent(sid)}/handoff/resolve`, {
     method: "POST",
@@ -238,6 +242,40 @@ export async function uploadSessionFile(sid, file, { overwrite = false } = {}) {
 }
 export const getSharedTools = (sid) =>
   api(`/api/sessions/${encodeURIComponent(sid)}/tools`);
+
+// Browser Auth Profile & Human Handoff
+export const getBrowserStatus = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/browser/status`);
+export const openBrowserHandoff = (sid, payload = {}) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/browser/handoff/open`, {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  });
+export const saveBrowserHandoff = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/browser/handoff/save`, {
+    method: "POST",
+  });
+export const cancelBrowserHandoff = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/browser/handoff/cancel`, {
+    method: "POST",
+  });
+export const clearBrowserProfile = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/browser/profile`, {
+    method: "DELETE",
+  });
+
+// Host-Side Secrets Vault (values are write-only, never returned)
+export const listSessionSecrets = (sid) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/secrets`);
+export const saveSessionSecret = (sid, payload) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/secrets`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+export const deleteSessionSecret = (sid, name) =>
+  api(`/api/sessions/${encodeURIComponent(sid)}/secrets/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  });
 
 // Git Ledger
 export const getGitLog = (sid, limit = 30) =>

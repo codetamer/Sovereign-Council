@@ -474,6 +474,117 @@
   cursor: not-allowed;
 }
 
+.popover-menu-item.is-danger {
+  color: #ff453a;
+}
+
+.popover-menu-item.is-danger:hover:not(:disabled) {
+  background: rgba(255, 69, 58, 0.14);
+}
+
+.popover-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border-subtle);
+}
+
+.switcher-item-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.switcher-item-row .switcher-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.switcher-item-delete {
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  opacity: 0.65;
+  transition: color 120ms ease, background 120ms ease, opacity 120ms ease;
+}
+
+.switcher-item-delete:hover,
+.switcher-item-delete:focus-visible {
+  opacity: 1;
+  color: #ff453a;
+  background: rgba(255, 69, 58, 0.14);
+}
+
+.browser-status-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
+.vault-secrets-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+.vault-secret-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+}
+
+.vault-secret-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vault-secret-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.vault-secret-scope {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vault-form-divider {
+  height: 1px;
+  margin: 14px 0;
+  background: var(--border-subtle);
+}
+
+.vault-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
 /* Telemetry Popover */
 .telemetry-popover {
   right: 0;

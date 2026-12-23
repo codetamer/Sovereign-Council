@@ -656,6 +656,28 @@ export function handleCoordinatorWsMessage(msg) {
       chrome.renderMilestoneCard(msg);
       break;
 
+    case "BROWSER_HANDOFF_REQUESTED":
+      chrome.renderBrowserHandoffRequest(msg);
+      showToast(`${msg.seat_id || "Seat"} needs browser sign-in / verification`, "warning");
+      break;
+
+    case "COUNCIL_DELETED": {
+      const deletedId = msg.session_id;
+      if (!deletedId) break;
+      state.sessions = (state.sessions || []).filter((s) => s.id !== deletedId);
+      if (state.currentSessionId === deletedId) {
+        api.disconnectSessionWs();
+        resetSessionScopedState();
+        state.currentSessionId = null;
+        state.currentSession = null;
+        chrome.closeMindDrawer();
+        openStudioView(false);
+      }
+      chrome.renderCouncilSwitcher();
+      studio.renderStudioSessions();
+      break;
+    }
+
     case "ERROR":
       showToast(msg.message || "Coordinator WebSocket error", "error");
       break;
@@ -669,6 +691,45 @@ export function handleCoordinatorWsMessage(msg) {
 // Register Shared Actions & Boot Application
 // ============================================================================
 
+async function deleteSessionWithConfirm(sessionId, meta = {}) {
+  const sid = sessionId || state.currentSessionId;
+  if (!sid) return false;
+  const existing = (state.sessions || []).find((s) => s.id === sid);
+  const title = meta.title || existing?.title || sid;
+  const status = String(meta.status || existing?.status || "").toUpperCase();
+  const isTerminal = ["COMPLETED", "TERMINATED", "ARCHIVED", "FAILED"].includes(status);
+
+  const ok = await confirmDialog({
+    title: "Delete Council?",
+    message: isTerminal
+      ? `Permanently delete "${title}" (${sid}) and all its history, files, and Git commits from disk? This cannot be undone.`
+      : `Immediately stop "${title}" (${sid}) and permanently delete all its history, files, and Git commits from disk? This cannot be undone.`,
+    confirmLabel: "Delete Permanently",
+    tone: "danger",
+  });
+  if (!ok) return false;
+
+  try {
+    await api.deleteSession(sid);
+    state.sessions = (state.sessions || []).filter((s) => s.id !== sid);
+    if (state.currentSessionId === sid) {
+      api.disconnectSessionWs();
+      resetSessionScopedState();
+      state.currentSessionId = null;
+      state.currentSession = null;
+      chrome.closeMindDrawer();
+      openStudioView(false);
+    }
+    chrome.renderCouncilSwitcher();
+    studio.renderStudioSessions();
+    showToast(`Deleted "${title}".`, "success");
+    return true;
+  } catch (err) {
+    showToast(`Failed to delete council: ${err.message}`, "error");
+    return false;
+  }
+}
+
 registerActions({
   switchView,
   openStudioView,
@@ -676,6 +737,7 @@ registerActions({
   loadModelsCatalog,
   loadArenas,
   selectSession,
+  deleteSession: deleteSessionWithConfirm,
   loadSeats,
   loadEvents,
   loadSessionStats,
@@ -699,6 +761,7 @@ registerActions({
   renderAssistancePetition: chrome.renderAssistancePetition,
   renderHandoffCard: chrome.renderHandoffCard,
   renderMilestoneCard: chrome.renderMilestoneCard,
+  renderBrowserHandoffRequest: chrome.renderBrowserHandoffRequest,
   syncHandoffCardsStatus: chrome.syncHandoffCardsStatus,
   openMindDrawer: chrome.openMindDrawer,
   closeMindDrawer: chrome.closeMindDrawer,

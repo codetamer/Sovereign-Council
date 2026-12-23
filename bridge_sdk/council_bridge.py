@@ -88,24 +88,72 @@ class FetchClient:
     def __call__(self, url: str, extract_text: bool = True, max_chars: int = 50000, render_js: bool = False, allow_local_preview: bool = False) -> Dict[str, Any]:
         return self.fetch(url=url, extract_text=extract_text, max_chars=max_chars, render_js=render_js, allow_local_preview=allow_local_preview)
 
-    def fetch(self, url: str, extract_text: bool = True, max_chars: int = 50000, render_js: bool = False, allow_local_preview: bool = False) -> Dict[str, Any]:
+    def fetch(
+        self,
+        url: str,
+        extract_text: bool = True,
+        max_chars: int = 50000,
+        render_js: bool = False,
+        allow_local_preview: bool = False,
+        method: str = "GET",
+        headers: Optional[Dict[str, str]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        json: Any = None,
+        body: Optional[str] = None,
+        secret_ref: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
-        Fetch a URL and extract clean readable markdown/text.
-        
-        :param url: Web page URL to fetch.
-        :param extract_text: Convert HTML to clean readable text/markdown.
-        :param max_chars: Maximum characters to return before disk spillover.
-        :param render_js: Use headless Chrome/Playwright to render SPAs before extracting text.
-        :param allow_local_preview: Allow fetching active local preview server URLs on loopback.
-        :return: Dict containing url, status_code, title, text, word_count, saved_path, workspace_path.
+        Fetch or send an HTTP request (writes & host-vault secrets are firewall-gated).
         """
-        return self._bridge.send_request("fetch", "fetch", {
+        payload: Dict[str, Any] = {
             "url": url,
             "extract_text": extract_text,
             "max_chars": max_chars,
             "render_js": render_js,
             "allow_local_preview": bool(allow_local_preview),
-        })
+            "method": str(method or "GET").upper(),
+        }
+        if headers is not None:
+            payload["headers"] = headers
+        if params is not None:
+            payload["params"] = params
+        if json is not None:
+            payload["json"] = json
+        if body is not None:
+            payload["body"] = body
+        if secret_ref:
+            payload["secret_ref"] = secret_ref
+        return self._bridge.send_request("fetch", "fetch", payload)
+
+    def request(
+        self,
+        url: str,
+        method: str = "GET",
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        json: Any = None,
+        body: Optional[str] = None,
+        secret_ref: Optional[str] = None,
+        extract_text: bool = False,
+        max_chars: int = 50000,
+    ) -> Dict[str, Any]:
+        """Alias for authenticated / write HTTP requests via host-side Secrets Vault & Firewall."""
+        return self.fetch(
+            url=url,
+            method=method,
+            headers=headers,
+            params=params,
+            json=json,
+            body=body,
+            secret_ref=secret_ref,
+            extract_text=extract_text,
+            max_chars=max_chars,
+        )
+
+    def list_secrets(self) -> Dict[str, Any]:
+        """List available Host Secrets Vault reference names and scopes (values never exposed)."""
+        return self._bridge.send_request("fetch", "list_secrets", {})
 
     async def async_fetch(self, url: str, extract_text: bool = True, max_chars: int = 50000, render_js: bool = False, allow_local_preview: bool = False) -> Dict[str, Any]:
         """Asynchronously fetch a web page."""
@@ -259,6 +307,118 @@ class BrowserClient:
         """Retrieve captured browser console errors and uncaught page errors."""
         return self._bridge.send_request("browser", "get_console", {
             "clear": bool(clear),
+        })
+
+    def scroll(
+        self,
+        direction: str = "down",
+        amount: int = 600,
+        selector: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Scroll page or element ('down', 'up', 'top', 'bottom', 'left', 'right')."""
+        return self._bridge.send_request("browser", "scroll", {
+            "direction": direction,
+            "amount": int(amount),
+            "selector": selector,
+        })
+
+    def press_key(self, key: str, selector: Optional[str] = None) -> Dict[str, Any]:
+        """Press a keyboard key (e.g. 'Enter', 'Escape', 'ArrowDown', 'Tab')."""
+        return self._bridge.send_request("browser", "press_key", {
+            "key": key,
+            "selector": selector,
+        })
+
+    def select_option(
+        self,
+        selector: str,
+        value: Optional[str] = None,
+        label: Optional[str] = None,
+        index: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Select an option from a <select> element by value, label, or index."""
+        return self._bridge.send_request("browser", "select_option", {
+            "selector": selector,
+            "value": value,
+            "label": label,
+            "index": index,
+        })
+
+    def hover(self, selector: str) -> Dict[str, Any]:
+        """Hover over an element matching the selector."""
+        return self._bridge.send_request("browser", "hover", {"selector": selector})
+
+    def wait_for(
+        self,
+        selector: Optional[str] = None,
+        state: str = "visible",
+        text: Optional[str] = None,
+        timeout_ms: int = 10000,
+    ) -> Dict[str, Any]:
+        """Wait for a selector, text, or network idle state."""
+        return self._bridge.send_request("browser", "wait_for", {
+            "selector": selector,
+            "state": state,
+            "text": text,
+            "timeout_ms": int(timeout_ms),
+        })
+
+    def go_back(self) -> Dict[str, Any]:
+        """Navigate back in browser history."""
+        return self._bridge.send_request("browser", "go_back", {})
+
+    def go_forward(self) -> Dict[str, Any]:
+        """Navigate forward in browser history."""
+        return self._bridge.send_request("browser", "go_forward", {})
+
+    def reload(self, wait_until: str = "load") -> Dict[str, Any]:
+        """Reload the current page."""
+        return self._bridge.send_request("browser", "reload", {"wait_until": wait_until})
+
+    def new_tab(self, url: Optional[str] = None) -> Dict[str, Any]:
+        """Open a new tab (optionally navigating to URL) in this seat's isolated browser context."""
+        return self._bridge.send_request("browser", "new_tab", {"url": url})
+
+    def list_tabs(self) -> Dict[str, Any]:
+        """List open tabs in this seat's isolated browser context."""
+        return self._bridge.send_request("browser", "list_tabs", {})
+
+    def switch_tab(self, tab_id: str) -> Dict[str, Any]:
+        """Switch active tab by tab_id (e.g. 'tab_2')."""
+        return self._bridge.send_request("browser", "switch_tab", {"tab_id": tab_id})
+
+    def close_tab(self, tab_id: Optional[str] = None) -> Dict[str, Any]:
+        """Close a tab by tab_id (defaults to the active tab)."""
+        return self._bridge.send_request("browser", "close_tab", {"tab_id": tab_id})
+
+    def request_human(self, reason: str, url: Optional[str] = None) -> Dict[str, Any]:
+        """Ask the human Observer to open a visible browser window for manual login / 2FA / CAPTCHA."""
+        return self._bridge.send_request("browser", "request_human", {
+            "reason": reason,
+            "url": url,
+        })
+
+    def set_viewport(self, width: int, height: int) -> Dict[str, Any]:
+        """Resize the active browser viewport (320-3840 x 240-2160)."""
+        return self._bridge.send_request("browser", "set_viewport", {"width": int(width), "height": int(height)})
+
+    def emulate_media(self, media: Optional[str] = "print") -> Dict[str, Any]:
+        """Switch CSS media emulation ('screen', 'print', or None)."""
+        return self._bridge.send_request("browser", "emulate_media", {"media": media})
+
+    def pdf(
+        self,
+        path: str = "page.pdf",
+        format: str = "A4",
+        print_background: bool = True,
+        landscape: bool = False,
+    ) -> Dict[str, Any]:
+        """Render the current page to PDF inside /shared/ or /private/."""
+        return self._bridge.send_request("browser", "pdf", {
+            "path": path,
+            "format": format,
+            "print_background": bool(print_background),
+            "landscape": bool(landscape),
         })
 
     async def async_get_console(self, clear: bool = False) -> Dict[str, Any]:

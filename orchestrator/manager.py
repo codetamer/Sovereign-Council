@@ -961,6 +961,73 @@ class CouncilManager:
             "debrief": debrief,
         }
 
+    async def delete_council(self, session_id: str) -> Dict[str, Any]:
+        """Stop any active runtime/sandboxes and permanently delete a council workspace from disk."""
+        clean_sid = str(session_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", clean_sid):
+            raise ValueError(f"Invalid session_id '{session_id}'.")
+
+        ws_root = self.workspaces_dir.resolve()
+        raw_dir = self.workspaces_dir / clean_sid
+        if raw_dir.is_symlink():
+            raise ValueError(f"Refusing to delete symlinked workspace '{clean_sid}'.")
+        target_dir = raw_dir.resolve()
+        if target_dir == ws_root:
+            raise ValueError("Refusing to delete workspaces root.")
+        try:
+            target_dir.relative_to(ws_root)
+        except ValueError:
+            raise ValueError(f"Workspace path for '{clean_sid}' escapes workspaces_dir.")
+
+        runtime = self.get_council(clean_sid)
+        if runtime is None and not target_dir.exists():
+            raise FileNotFoundError(f"Council '{clean_sid}' not found.")
+
+        if runtime is not None:
+            runtime.is_shutting_down = True
+            try:
+                await self._cancel_and_await_session_tasks(runtime, clean_sid)
+                if hasattr(runtime.sandbox_runner, "kill_session_processes"):
+                    try:
+                        await runtime.sandbox_runner.kill_session_processes(clean_sid)
+                    except Exception as e:
+                        logger.debug(f"kill_session_processes error during delete {clean_sid}: {e}")
+            finally:
+                try:
+                    await runtime.ipc_broker.close()
+                except Exception as e:
+                    logger.warning(f"Error closing ipc_broker during delete {clean_sid}: {e}")
+                try:
+                    await mcp_gateway.reap_idle_servers()
+                except Exception as e:
+                    logger.debug(f"MCP idle server reap error during delete {clean_sid}: {e}")
+
+            if hasattr(runtime.engine, "cleanup_session_state"):
+                try:
+                    runtime.engine.cleanup_session_state(clean_sid, keep_wave_count=False)
+                except Exception as e:
+                    logger.debug(f"cleanup_session_state error during delete {clean_sid}: {e}")
+
+            # Close any cached sqlite handles cleanly before removing workspace directory
+            for attr in ("storage",):
+                st_obj = getattr(runtime, attr, None)
+                close_fn = getattr(st_obj, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+            self.councils.pop(clean_sid, None)
+            self._install_locks.pop(clean_sid, None)
+            self._session_subscribers.pop(clean_sid, None)
+
+        if target_dir.exists():
+            await asyncio.to_thread(shutil.rmtree, target_dir)
+
+        logger.info("Permanently deleted council workspace %s", clean_sid)
+        return {"status": "deleted", "session_id": clean_sid}
+
     async def _generate_debrief(
         self, runtime: CouncilRuntime, mode: str
     ) -> Dict[str, Any]:

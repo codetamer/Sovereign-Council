@@ -285,6 +285,165 @@ export function initChrome() {
     window.open(`/stage/${encodeURIComponent(state.currentSessionId)}/`, "_blank", "noopener");
   });
 
+  document.getElementById("btn-more-vault")?.addEventListener("click", () => {
+    closeAllPopovers();
+    if (!state.currentSessionId) {
+      showToast("Select a council first.", "warning");
+      return;
+    }
+    openSecretsVaultModal();
+  });
+
+  document.getElementById("vault-secret-injection")?.addEventListener("change", (e) => {
+    const val = e.target.value;
+    const hWrap = document.getElementById("vault-custom-header-wrap");
+    const pWrap = document.getElementById("vault-param-name-wrap");
+    if (hWrap) hWrap.hidden = val !== "header_custom";
+    if (pWrap) pWrap.hidden = val !== "query_param";
+  });
+
+  document.getElementById("btn-vault-save-secret")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const sid = state.currentSessionId;
+    if (!sid) return;
+    const name = (document.getElementById("vault-secret-name")?.value || "").trim();
+    const value = document.getElementById("vault-secret-value")?.value || "";
+    const domainsRaw = document.getElementById("vault-secret-domains")?.value || "";
+    const methodsRaw = document.getElementById("vault-secret-methods")?.value || "GET";
+    const injection = document.getElementById("vault-secret-injection")?.value || "header_bearer";
+    const writePolicy = document.getElementById("vault-secret-write-policy")?.value || "approve";
+    const headerName = (document.getElementById("vault-secret-header-name")?.value || "").trim() || null;
+    const paramName = (document.getElementById("vault-secret-param-name")?.value || "").trim() || null;
+    const seatsRaw = document.getElementById("vault-secret-seats")?.value || "";
+
+    const allowedDomains = domainsRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    const allowedMethods = methodsRaw.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+    const allowedSeats = seatsRaw.split(",").map((s) => s.trim()).filter(Boolean);
+
+    btn.disabled = true;
+    try {
+      await api.saveSessionSecret(sid, {
+        name,
+        value,
+        allowed_domains: allowedDomains,
+        allowed_methods: allowedMethods,
+        injection,
+        header_name: headerName,
+        param_name: paramName,
+        write_policy: writePolicy,
+        allowed_seats: allowedSeats,
+      });
+      const valEl = document.getElementById("vault-secret-value");
+      if (valEl) valEl.value = "";
+      const nameEl = document.getElementById("vault-secret-name");
+      if (nameEl) nameEl.value = "";
+      await refreshSecretsVaultList(sid);
+      showToast(`Saved secret '${name}' (write-only, 0600).`, "success");
+    } catch (err) {
+      showToast(`Failed to save secret: ${err.message}`, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("vault-secrets-list")?.addEventListener("click", async (e) => {
+    const delBtn = e.target.closest("[data-delete-secret]");
+    if (!delBtn) return;
+    const sid = state.currentSessionId;
+    const name = delBtn.dataset.deleteSecret;
+    if (!sid || !name) return;
+    try {
+      await api.deleteSessionSecret(sid, name);
+      await refreshSecretsVaultList(sid);
+      showToast(`Deleted secret '${name}'.`, "success");
+    } catch (err) {
+      showToast(`Delete failed: ${err.message}`, "error");
+    }
+  });
+
+  document.getElementById("btn-more-browser")?.addEventListener("click", () => {
+    closeAllPopovers();
+    if (!state.currentSessionId) {
+      showToast("Select a council first.", "warning");
+      return;
+    }
+    openBrowserProfileModal();
+  });
+
+  document.getElementById("btn-browser-open-handoff")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const sid = state.currentSessionId;
+    if (!sid) return;
+    const urlInput = document.getElementById("browser-handoff-url");
+    const url = (urlInput?.value || "").trim() || null;
+    btn.disabled = true;
+    try {
+      const status = await api.openBrowserHandoff(sid, { url });
+      renderBrowserProfileStatus(status);
+      showToast("Visible browser opened — sign in, then click Save & Close.", "info");
+    } catch (err) {
+      showToast(`Could not open browser: ${err.message}`, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-browser-save-handoff")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const sid = state.currentSessionId;
+    if (!sid) return;
+    btn.disabled = true;
+    try {
+      const status = await api.saveBrowserHandoff(sid);
+      renderBrowserProfileStatus(status);
+      showToast("Browser auth profile saved & loaded for headless seats.", "success");
+    } catch (err) {
+      showToast(`Save failed: ${err.message}`, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-browser-cancel-handoff")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const sid = state.currentSessionId;
+    if (!sid) return;
+    btn.disabled = true;
+    try {
+      const status = await api.cancelBrowserHandoff(sid);
+      renderBrowserProfileStatus(status);
+      showToast("Visible browser closed without saving.", "info");
+    } catch (err) {
+      showToast(`Cancel failed: ${err.message}`, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-browser-clear-profile")?.addEventListener("click", async () => {
+    const sid = state.currentSessionId;
+    if (!sid) return;
+    try {
+      const status = await api.clearBrowserProfile(sid);
+      renderBrowserProfileStatus(status);
+      showToast("Saved browser auth profile cleared.", "success");
+    } catch (err) {
+      showToast(`Clear failed: ${err.message}`, "error");
+    }
+  });
+
+  document.getElementById("btn-more-delete")?.addEventListener("click", () => {
+    closeAllPopovers();
+    if (!state.currentSessionId) {
+      showToast("Select a council to delete.", "warning");
+      return;
+    }
+    actions.deleteSession?.(state.currentSessionId, {
+      title: state.currentSession?.title,
+      status: state.currentSession?.status,
+    });
+  });
+
   // Firewall deep link inside telemetry popover
   document.getElementById("firewall-pill")?.addEventListener("click", () => {
     closeAllPopovers();
@@ -633,9 +792,15 @@ export function updateToolbarForView(viewName) {
   const forkItem = document.getElementById("btn-fork-modal");
   const hotAddItem = document.getElementById("btn-more-hot-add");
   const stageItem = document.getElementById("btn-more-stage-popout");
+  const browserItem = document.getElementById("btn-more-browser");
+  const vaultItem = document.getElementById("btn-more-vault");
+  const deleteItem = document.getElementById("btn-more-delete");
   if (forkItem) forkItem.disabled = !state.currentSessionId;
   if (hotAddItem) hotAddItem.disabled = !state.currentSessionId || isCompleted || isAwaitingReview;
   if (stageItem) stageItem.disabled = !state.currentSessionId;
+  if (browserItem) browserItem.disabled = !state.currentSessionId;
+  if (vaultItem) vaultItem.disabled = !state.currentSessionId;
+  if (deleteItem) deleteItem.disabled = !state.currentSessionId;
 
   const rosterHotAddBtn = document.getElementById("btn-hot-add-seat-trigger");
   if (rosterHotAddBtn) {
@@ -712,6 +877,9 @@ export function renderCouncilSwitcher() {
 
     for (const s of items) {
       const isSelected = s.id === state.currentSessionId;
+      const isArchivedBucket = containerId === "switcher-archived-list";
+      const row = document.createElement("div");
+      row.className = `switcher-item-row`;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `switcher-item${isSelected ? " active" : ""}`;
@@ -731,7 +899,24 @@ export function renderCouncilSwitcher() {
         closeAllPopovers();
         actions.selectSession?.(s.id);
       });
-      el.appendChild(btn);
+      row.appendChild(btn);
+
+      if (isArchivedBucket) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "switcher-item-delete";
+        delBtn.title = `Delete ${s.title || s.id}`;
+        delBtn.setAttribute("aria-label", `Delete council ${s.title || s.id}`);
+        delBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`;
+        delBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          closeAllPopovers();
+          actions.deleteSession?.(s.id, { title: s.title, status: s.status });
+        });
+        row.appendChild(delBtn);
+      }
+
+      el.appendChild(row);
     }
   };
 
@@ -1422,6 +1607,131 @@ export function renderMutationBadge(badgeData) {
     updateUnreadCoordBadge(true);
   }
   scrollCoordStreamToBottom();
+}
+
+async function refreshSecretsVaultList(sid) {
+  const listEl = document.getElementById("vault-secrets-list");
+  if (!listEl || !sid) return;
+  try {
+    const res = await api.listSessionSecrets(sid);
+    const items = Array.isArray(res?.secrets) ? res.secrets : [];
+    if (!items.length) {
+      listEl.innerHTML = `<div class="dim" style="font-size:12px;">No secrets stored yet.</div>`;
+      return;
+    }
+    listEl.innerHTML = items
+      .map((s) => {
+        const domains = (s.allowed_domains || []).join(", ");
+        const methods = (s.allowed_methods || []).join("/");
+        const seatNote = s.allowed_seats?.length ? ` · seats: ${s.allowed_seats.join(", ")}` : "";
+        const wpBadge = s.write_policy === "allow" ? "Auto writes" : "Approve writes";
+        return `
+          <div class="vault-secret-row">
+            <div class="vault-secret-meta">
+              <span class="vault-secret-name mono-num">${escapeHtml(s.name)} <span class="badge badge-dim">${escapeHtml(wpBadge)}</span></span>
+              <span class="vault-secret-scope mono-num">${escapeHtml(domains)} · ${escapeHtml(methods)}${escapeHtml(seatNote)}</span>
+            </div>
+            <button type="button" class="btn btn-xs btn-ghost" data-delete-secret="${escapeHtml(s.name)}" aria-label="Delete secret ${escapeHtml(s.name)}">Delete</button>
+          </div>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    listEl.innerHTML = `<div class="dim" style="font-size:12px;">Error loading secrets: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+export async function openSecretsVaultModal() {
+  const nameEl = document.getElementById("vault-secret-name");
+  const valEl = document.getElementById("vault-secret-value");
+  const listEl = document.getElementById("vault-secrets-list");
+  if (nameEl) nameEl.value = "";
+  if (valEl) valEl.value = "";
+  if (listEl) listEl.innerHTML = `<div class="dim" style="font-size:12px;">Loading secrets…</div>`;
+  openModal("secrets-vault-modal");
+  if (state.currentSessionId) {
+    await refreshSecretsVaultList(state.currentSessionId);
+  }
+}
+
+function renderBrowserProfileStatus(status) {
+  const box = document.getElementById("browser-profile-status-box");
+  const openBtn = document.getElementById("btn-browser-open-handoff");
+  const saveBtn = document.getElementById("btn-browser-save-handoff");
+  const cancelBtn = document.getElementById("btn-browser-cancel-handoff");
+  const clearBtn = document.getElementById("btn-browser-clear-profile");
+  if (!box) return;
+
+  const hasProf = Boolean(status?.has_profile);
+  const open = Boolean(status?.handoff_open);
+  const disp = Boolean(status?.display_available);
+  const tabs = Number(status?.total_tabs || 0);
+  const ctxs = Number(status?.seat_contexts || 0);
+
+  let html = "";
+  if (open) {
+    html = `<div><strong>Visible browser is open</strong>${status?.handoff_url ? ` · <code>${escapeHtml(status.handoff_url)}</code>` : ""}</div>`;
+  } else if (hasProf) {
+    html = `<div><strong>Signed-in profile saved</strong> (${Number(status?.size_bytes || 0).toLocaleString()} B${status?.updated_at ? ` · ${escapeHtml(String(status.updated_at).slice(0, 19).replace("T", " "))} UTC` : ""})</div>`;
+  } else {
+    html = `<div><strong>Clean / anonymous profile</strong> (no saved cookies or logins)</div>`;
+  }
+  html += `<div class="dim" style="font-size:11px; margin-top:4px;">${ctxs} seat context(s) · ${tabs} open tab(s) · Display: ${disp ? "Available" : "Headless host (no DISPLAY)"}</div>`;
+  box.innerHTML = html;
+
+  if (saveBtn) saveBtn.hidden = !open;
+  if (cancelBtn) cancelBtn.hidden = !open;
+  if (openBtn) {
+    openBtn.textContent = open ? "Focus / Navigate" : "Open Visible Browser";
+    openBtn.disabled = !disp && !open;
+  }
+  if (clearBtn) clearBtn.disabled = !hasProf;
+}
+
+export async function openBrowserProfileModal(prefillUrl = null) {
+  const urlInput = document.getElementById("browser-handoff-url");
+  if (urlInput) urlInput.value = prefillUrl || "";
+  openModal("browser-profile-modal");
+  const sid = state.currentSessionId;
+  if (!sid) return;
+  try {
+    const status = await api.getBrowserStatus(sid);
+    renderBrowserProfileStatus(status);
+  } catch (err) {
+    const box = document.getElementById("browser-profile-status-box");
+    if (box) box.textContent = `Could not load status: ${err.message}`;
+  }
+}
+
+export function renderBrowserHandoffRequest(payload) {
+  const container = document.getElementById("coordinator-petitions-container");
+  if (!container || !payload) return;
+  const sid = payload.session_id || state.currentSessionId || "";
+  const seatId = payload.seat_id || "seat";
+  const reason = payload.reason || "Seat requested manual browser sign-in or verification.";
+  const targetUrl = payload.url || "";
+
+  const card = document.createElement("div");
+  card.className = "petition-card";
+  card.innerHTML = `
+    <div class="petition-head">
+      <span class="badge badge-blue">Browser Handoff · ${escapeHtml(seatId)}</span>
+      <span class="mono-num dim">${escapeHtml(sid)}</span>
+    </div>
+    <div class="petition-summary">${escapeHtml(reason)}</div>
+    ${targetUrl ? `<div class="mono-num dim" style="font-size:11px; margin-top:4px; word-break:break-all;">${escapeHtml(targetUrl)}</div>` : ""}
+    <div class="petition-actions" style="margin-top:8px;">
+      <button type="button" class="btn btn-xs btn-primary btn-open-browser-handoff">Open Browser to Sign In…</button>
+    </div>
+  `;
+  card.querySelector(".btn-open-browser-handoff")?.addEventListener("click", async () => {
+    if (sid && sid !== state.currentSessionId) {
+      await actions.selectSession?.(sid);
+    }
+    openBrowserProfileModal(targetUrl || null);
+  });
+  container.prepend(card);
+  updateUnreadCoordBadge(true);
 }
 
 export function renderAssistancePetition(petition) {

@@ -4138,6 +4138,13 @@ class CouncilEngine:
         })
 
     async def _run_watchdog(self, session_id: str) -> None:
+        if not hasattr(self, "_watchdog_locks"):
+            self._watchdog_locks = {}
+        wlock = self._watchdog_locks.setdefault(session_id, asyncio.Lock())
+        async with wlock:
+            await self._run_watchdog_locked(session_id)
+
+    async def _run_watchdog_locked(self, session_id: str) -> None:
         pending_waves = self._pending_waves_count(session_id)
         sess_before = await self._get_session(session_id)
         prev_status = getattr(sess_before, "status", "") if sess_before else ""

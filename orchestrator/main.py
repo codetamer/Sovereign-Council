@@ -887,6 +887,12 @@ async def handle_manager_event(event: Dict[str, Any]) -> None:
         await hub.broadcast_coordinator(event)
         return
 
+    if ev_type == "BROWSER_HANDOFF_REQUESTED":
+        if session_id:
+            await hub.broadcast_to_session(session_id, event)
+        await hub.broadcast_coordinator(event)
+        return
+
     if ev_type in ("MUTATION_BADGE", "HANDOFF_CARD", "ASSISTANCE_PETITION", "LAUNCH_CARD", "COORDINATOR_MESSAGE"):
         await hub.broadcast_coordinator(event)
         return
@@ -903,12 +909,16 @@ def _ensure_runtime_event_wiring(mgr: Any, runtime: Any) -> None:
         mgr.event_broadcaster = handle_manager_event
     sid = runtime.session_id
     broker = getattr(runtime, "ipc_broker", None)
-    if broker is not None and getattr(broker, "event_callback", None) is None:
+    if broker is not None:
         cb = lambda ev: mgr._broadcast_event(sid, ev)
-        if hasattr(broker, "set_event_callback"):
-            broker.set_event_callback(cb)
-        else:
-            broker.event_callback = cb
+        if getattr(broker, "event_callback", None) is None:
+            if hasattr(broker, "set_event_callback"):
+                broker.set_event_callback(cb)
+            else:
+                broker.event_callback = cb
+        bh = getattr(broker, "browser_handler", None)
+        if bh is not None and getattr(bh, "handoff_callback", None) is None:
+            bh.handoff_callback = cb
 
 
 def get_council_manager():
@@ -1500,6 +1510,29 @@ async def get_session(session_id: str) -> Dict[str, Any]:
     if not summary:
         raise HTTPException(status_code=404, detail="Session not found")
     return summary
+
+
+@app.delete("/api/sessions/{session_id}")
+async def delete_session(session_id: str) -> Dict[str, Any]:
+    """Stop any live runtime and permanently delete a council workspace from disk."""
+    clean_sid = _validate_safe_id(session_id, "session_id")
+    mgr = get_council_manager()
+    try:
+        result = await mgr.delete_council(clean_sid)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Session not found")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("Failed to delete session '%s': %s", clean_sid, e)
+        raise HTTPException(status_code=500, detail="Failed to delete council.")
+
+    await hub.broadcast_coordinator({
+        "type": "COUNCIL_DELETED",
+        "session_id": clean_sid,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    })
+    return result
 
 
 @app.post("/api/sessions/{session_id}/pause")
@@ -2698,6 +2731,159 @@ async def upload_session_file(
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+class BrowserHandoffRequest(BaseModel):
+    url: Optional[str] = None
+    reason: Optional[str] = None
+
+
+@app.get("/api/sessions/{session_id}/browser/status")
+async def get_browser_status(session_id: str) -> Dict[str, Any]:
+    """Return persistent browser auth profile status and active visible handoff state."""
+    clean_sid = _validate_safe_id(session_id, "session_id")
+    if not get_db_path(clean_sid).exists():
+        raise HTTPException(status_code=404, detail="Session not found")
+    mgr = get_council_manager()
+    runtime = await mgr.ensure_runtime(clean_sid)
+    if not runtime or not getattr(runtime, "ipc_broker", None):
+        raise HTTPException(status_code=404, detail="Session runtime unavailable")
+    _ensure_runtime_event_wiring(mgr, runtime)
+    return runtime.ipc_broker.browser_handler.profile_status()
+
+
+@app.post("/api/sessions/{session_id}/browser/handoff/open")
+async def open_browser_handoff(session_id: str, req: BrowserHandoffRequest) -> Dict[str, Any]:
+    """Open a visible Chromium window on the host display for manual login / 2FA / CAPTCHA."""
+    clean_sid = _validate_safe_id(session_id, "session_id")
+    if not get_db_path(clean_sid).exists():
+        raise HTTPException(status_code=404, detail="Session not found")
+    mgr = get_council_manager()
+    runtime = await mgr.ensure_runtime(clean_sid)
+    if not runtime or not getattr(runtime, "ipc_broker", None):
+        raise HTTPException(status_code=404, detail="Session runtime unavailable")
+    _ensure_runtime_event_wiring(mgr, runtime)
+    res = await runtime.ipc_broker.browser_handler.open_human_handoff(url=req.url, reason=req.reason)
+    if res.get("status") == "error":
+        raise HTTPException(status_code=400, detail=res.get("error", "Could not open visible browser."))
+    return res
+
+
+@app.post("/api/sessions/{session_id}/browser/handoff/save")
+async def save_browser_handoff(session_id: str) -> Dict[str, Any]:
+    """Save visible browser auth state to .auth/browser_state.json (0600) and reload headless contexts."""
+    clean_sid = _validate_safe_id(session_id, "session_id")
+    if not get_db_path(clean_sid).exists():
+        raise HTTPException(status_code=404, detail="Session not found")
+    mgr = get_council_manager()
+    runtime = await mgr.ensure_runtime(clean_sid)
+    if not runtime or not getattr(runtime, "ipc_broker", None):
+        raise HTTPException(status_code=404, detail="Session runtime unavailable")
+    _ensure_runtime_event_wiring(mgr, runtime)
+    res = await runtime.ipc_broker.browser_handler.save_human_handoff()
+    if res.get("status") == "error":
+        raise HTTPException(status_code=400, detail=res.get("error", "Could not save browser profile."))
+    return res
+
+
+@app.post("/api/sessions/{session_id}/browser/handoff/cancel")
+async def cancel_browser_handoff(session_id: str) -> Dict[str, Any]:
+    """Close the visible handoff browser without saving profile changes."""
+    clean_sid = _validate_safe_id(session_id, "session_id")
+    if not get_db_path(clean_sid).exists():
+        raise HTTPException(status_code=404, detail="Session not found")
+    mgr = get_council_manager()
+    runtime = await mgr.ensure_runtime(clean_sid)
+    if not runtime or not getattr(runtime, "ipc_broker", None):
+        raise HTTPException(status_code=404, detail="Session runtime unavailable")
+    _ensure_runtime_event_wiring(mgr, runtime)
+    return await runtime.ipc_broker.browser_handler.cancel_human_handoff()
+
+
+@app.delete("/api/sessions/{session_id}/browser/profile")
+async def clear_browser_profile(session_id: str) -> Dict[str, Any]:
+    """Clear the saved browser auth profile and reset headless seat contexts."""
+    clean_sid = _validate_safe_id(session_id, "session_id")
+    if not get_db_path(clean_sid).exists():
+        raise HTTPException(status_code=404, detail="Session not found")
+    mgr = get_council_manager()
+    runtime = await mgr.ensure_runtime(clean_sid)
+    if not runtime or not getattr(runtime, "ipc_broker", None):
+        raise HTTPException(status_code=404, detail="Session runtime unavailable")
+    _ensure_runtime_event_wiring(mgr, runtime)
+    return await runtime.ipc_broker.browser_handler.clear_profile()
+
+
+class SecretUpsertRequest(BaseModel):
+    name: str
+    value: str
+    allowed_domains: List[str]
+    allowed_methods: List[str] = Field(default_factory=lambda: ["GET"])
+    injection: str = "header_bearer"
+    header_name: Optional[str] = None
+    header_prefix: str = ""
+    param_name: Optional[str] = None
+    write_policy: str = "approve"
+    allowed_seats: List[str] = Field(default_factory=list)
+    description: str = ""
+
+
+@app.get("/api/sessions/{session_id}/secrets")
+async def list_session_secrets(session_id: str) -> Dict[str, Any]:
+    """List Host Secrets Vault metadata for a session (never returns secret values)."""
+    from orchestrator.secrets_vault import SecretsVault
+    clean_sid = _validate_safe_id(session_id, "session_id")
+    if not get_db_path(clean_sid).exists():
+        raise HTTPException(status_code=404, detail="Session not found")
+    vault = SecretsVault(get_session_dir(clean_sid))
+    try:
+        return {"secrets": vault.list_secrets()}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/sessions/{session_id}/secrets")
+async def upsert_session_secret(session_id: str, req: SecretUpsertRequest) -> Dict[str, Any]:
+    """Store or update a scoped host-side secret in .auth/secrets.json (0600, never exposed to seats)."""
+    from orchestrator.secrets_vault import SecretsVault
+    clean_sid = _validate_safe_id(session_id, "session_id")
+    if not get_db_path(clean_sid).exists():
+        raise HTTPException(status_code=404, detail="Session not found")
+    vault = SecretsVault(get_session_dir(clean_sid))
+    try:
+        meta = vault.set_secret(
+            name=req.name,
+            value=req.value,
+            allowed_domains=req.allowed_domains,
+            allowed_methods=req.allowed_methods,
+            injection=req.injection,
+            header_name=req.header_name,
+            header_prefix=req.header_prefix,
+            param_name=req.param_name,
+            write_policy=req.write_policy,
+            allowed_seats=req.allowed_seats,
+            description=req.description,
+        )
+        return {"status": "saved", "secret": meta}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/sessions/{session_id}/secrets/{secret_name}")
+async def delete_session_secret(session_id: str, secret_name: str) -> Dict[str, Any]:
+    """Delete a secret from a session's Host Secrets Vault."""
+    from orchestrator.secrets_vault import SecretsVault
+    clean_sid = _validate_safe_id(session_id, "session_id")
+    if not get_db_path(clean_sid).exists():
+        raise HTTPException(status_code=404, detail="Session not found")
+    vault = SecretsVault(get_session_dir(clean_sid))
+    try:
+        deleted = vault.delete_secret(secret_name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Secret '{secret_name}' not found.")
+    return {"status": "deleted", "name": secret_name}
 
 
 @app.get("/api/sessions/{session_id}/tools")
